@@ -206,6 +206,34 @@ func seedPrompts(pg *db.DB) {
 // and缺省入参 get injected. MCP/skill/host tools have no row and pass through.
 func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool, extraSeeds ...agent.ToolSeed) {
 	agent.FindingTrafficBindingEnabled = func() bool { return pg.GetBool(settingAgentTrafficBinding, false) }
+	// 熔断拒绝与 panic 兜底都发生在 metering 外层（agent/assembly.go 的包装顺序），
+	// 它们不会自己产生账本行——于是 tool_usage 里 repeated_tool_error / panic 两个
+	// error_kind 在生产链路根本不可达。这里把它们补记成普通账本行：status=error、
+	// latency=0（确实没执行），args_digest 与 metering 同口径，便于和"真的执行失败"
+	// 区分开、也能看出是哪个工具 / 哪个 agent 在反复触发。
+	agent.ToolCallObserver = func(c agent.ToolCallShortCircuit) {
+		row := &db.ToolUsage{
+			ToolKey:       c.Tool,
+			AgentKey:      c.AgentKey,
+			TaskID:        c.Run.TaskID,
+			ExplorationID: c.Run.ExplorationID,
+			IntentID:      c.Run.IntentID,
+			SessionID:     c.Run.SessionID,
+			Status:        statusError,
+			ErrorKind:     c.ErrorKind,
+			ArgsDigest:    c.ArgsDigest,
+			LatencyMs:     c.LatencyMS,
+		}
+		if row.ErrorKind == "" {
+			row.Status = statusOK
+		}
+		if row.ArgsDigest == "" {
+			row.ArgsDigest = argsDigest(c.Args)
+		}
+		if err := pg.InsertToolUsage(row); err != nil {
+			log.Printf("[toolusage] insert %s (short-circuit): %v", c.Tool, err)
+		}
+	}
 	// Seed the built-in domain tools (first-insert only; DO NOTHING preserves edits).
 	// No startup prune: rows we didn't seed are left alone so future user-defined
 	// custom tools (system=false, added via the UI) survive restarts.

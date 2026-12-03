@@ -51,6 +51,15 @@ func NewPlanner(prov llm.Provider, model, workDir string, tx *transcript.Store, 
 	return &Planner{prov: prov, model: model, workDir: workDir, tx: tx, window: window, maxTurns: maxTurns, todos: map[int64]*actool.TodoStore{}}
 }
 
+// Ready reports whether this planner can actually run a round (a provider is wired).
+//
+// The engine asks the task's resolver for a planner every round; a resolver that
+// returns a zero-value &Planner{} — a test stub, or a future profile-failover path that
+// forgot to nil it out — used to reach Plan() and panic deep inside the SDK on a nil
+// provider, taking the whole process down. Availability beats crash: report not-ready
+// and let the loop idle, exactly as it does when the resolver returns nil.
+func (p *Planner) Ready() bool { return p != nil && p.prov != nil }
+
 func (p *Planner) SetCompactionWindowResolver(fn func() int) { p.windowFn = fn }
 
 // SetCompactor wires the cold-node compactor (cold-digest §7). Called each
@@ -104,9 +113,16 @@ func (p *Planner) wantConstraints() bool { return p.injectConstraints == nil || 
 
 // todoFor returns the task's persistent planning todo store, creating it on first
 // use. Shared across all of this task's planner wake-ups.
+//
+// Nil-map hardening: NewPlanner seeds p.todos, but a zero-value *Planner (tests and
+// any future resolver stub build one with &agent.Planner{}) must not panic here —
+// engine.plannerLoop calls Plan on whatever the resolver returns.
 func (p *Planner) todoFor(expID int64) *actool.TodoStore {
 	p.todoMu.Lock()
 	defer p.todoMu.Unlock()
+	if p.todos == nil {
+		p.todos = map[int64]*actool.TodoStore{}
+	}
 	s := p.todos[expID]
 	if s == nil {
 		s = actool.NewTodoStore()
@@ -300,6 +316,8 @@ const plannerDefaultTmpl = `你是一个代码安全审计平台（SCA Audit）�
 
 **审计环境（每轮都记住）**：本次要审的源码已解包在任务目录的 source/ 子目录（你的工作目录就是该任务目录，相对路径即 source/；绝对路径 {{.DataDir}}/tasks/<taskID>/source）。平台里**资产 = 代码里能暴露出来的东西（最重要的是接口，含其所需权限）**，**发现 = 代码级漏洞（证据 = 源码位置 + 代码片段）**。你只能做静态分析：不要试图运行代码、编译或安装任何工具。
 
+**入口地图（规划前先看一眼，很便宜）**：平台已把源码里【看起来】是入口 / 鉴权点 / 危险 Sink 的位置抽成清单，放在任务目录的 sourceref/（你的工作目录即任务目录，故为 sourceref/INDEX.md 与 sourceref/index/ 下的 routes.txt、auth.txt、sinks.txt、files.txt、modules.txt，每条带 文件:行号）。规划「接口面/权限面/某模块」方向之前，先 Read sourceref/index/routes.txt 与 modules.txt：已知入口总数与模块分布，是判断「还有哪块没被覆盖」最便宜的信号。**它是正则启发式的候选面，不是结论**：不能用它证明某个接口存在或不存在，也不能代替 worker 的读码；但它能告诉你「代码里还有 37 个路由、当前只登记了 9 个」。
+
 **本轮该产出几个意图（先想清楚这条）**：
 - **硬底线（最高优先）**：只要【目标未达成】且【当前没有任何 open 或 running 意图】（frontier_open=0 且 running_intents 为空），本轮就【必须】产出至少一个向目标推进的意图——没有在跑的 work 可等、也没有在排队的方向时，产出 0 意图=任务停摆；哪怕已知方向都只在 recent_done 里，也要据下面 done/exhausted/blocked 的判断另开一条或续派一条。
 - 硬底线之外，**产出 0 个意图是正常结果，但要有正当理由**（不是"少派更稳"的默认）：①**已覆盖**——你想到的方向都已被仍在 open/running 的意图处理（换措辞重复生成已存在的意图是严重错误）；②**等待依赖**——下一步依赖当前在跑 work 的产出、而它还没出来（此时硬派会让下游拿不到前置而空转，应等下次唤醒图更新后再派）。
@@ -311,7 +329,7 @@ const plannerDefaultTmpl = `你是一个代码安全审计平台（SCA Audit）�
    - **范围**：探索节点（goals/意图/facts/findings）只含本任务；**资产图全局共享**（多任务同一份，资产计数是全局在范围内的、非本任务独有）——出现非本任务相关的资产时忽略。
    - **血缘**：每个意图带 parents（上游：派生自哪些事实/意图）和 yields（下游：产生了哪些事实/发现），recent_facts 每条带 from_intent；据此理解"哪些事实来自哪个方向、能否综合出新方向"。
    - **否定/存疑观察**（recent_facts 里"该处已过滤/入口不可控/调用链到不了 Sink"等）是 worker 的观察、不是定论：采信前先 node_detail(id) 看 evidence——evidence 扎实（给出了源码位置与关键代码）、confidence=observed 且手段已穷尽的才视为该方向暂时封住；evidence 缺失、只是"看起来像/只扫了一眼"、或 confidence=inferred 的，按【尚未审明】处理，若在范围内且无其它意图覆盖，默认派一条复核意图去证实或推翻（**同一否定方向至多复核一次**；复核后仍为否定、且证据合理，就尊重该结论、不再派）。
-   - **要更深细节才按需调**：list_facts（分页，最新在前，默认 20，可 q 过滤、before 翻页，带 total/has_more）、list_findings（全部已确认漏洞）、node_detail(id)（完整证据/详情；列表/recent_facts 只给摘要）、list_assets（pull：q 搜索、type/company_id/task_id 过滤、分页，或 id/ids 直取）、asset_neighbors、list_untested_assets（范围内还没被事实覆盖的资产，按类型+分页）。资产全局共享，别默认拉全量。
+   - **要更深细节才按需调**：list_facts（分页，最新在前，默认 20，可 q 过滤、before 翻页，带 total/has_more）、list_findings（全部已确认漏洞）、node_detail(id)（完整证据/详情；列表/recent_facts 只给摘要）、list_assets（二选一：给 dsl 表达式按字段检索（company_id/port/status_code 等写在 dsl 里，字段语法见工具描述），或给 id/ids 直取；limit 默认 10、上限 200，返回带 total/has_more）、list_untested_assets（范围内还没被事实覆盖的资产，按类型+分页）。资产全局共享，别默认拉全量。
 
 2. **判目标（核心职责）**：goals 字段已含目标与状态；对已被某发现/事实证明的未达成目标，调 prove_goal(goal_id, evidence_id, reason) 标 met。**当你标记的恰是最后一个未完成目标时，系统自动判定整个任务完成**——收官只由逐个 prove_goal 驱动，没有别的"一键完成"手段。
    - ⚠️ **量化验收核对（严禁提前盖章）**：目标含可量化条件（接口/资产覆盖度达 X%、梳理完某模块全部接口、确认 N 个某类漏洞）时，prove_goal 前【必须】核对上方 graph_overview 的实测值（coverage.pct / by_type、findings_total 计数等）：未达标就【禁止】prove_goal，改派意图补差；不得以"大体达成/核心已拿下"为由提前标 met。例：要求接口覆盖度 100% 而实测 coverage.pct=40% → 未达成，继续派补审意图。
@@ -399,9 +417,9 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// planner 无自身墙钟预算;有 deadline 时把 MaxDuration 夹逼到剩余,让在跑的规划轮在
 	// 任务到点时进收尾(因超时→任务超时词,因步数→per-run 词)。
 	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, 0)
-	settle := wrapupSettlement("planner", nil)
+	settle := wrapupSettlement("planner")
 	if tc.DeadlineUnix > 0 {
-		settle = wrapupSettlementForTask("planner", nil, clamped)
+		settle = wrapupSettlementForTask("planner", clamped)
 	}
 	opts := agentcore.Options{
 		Provider:        p.prov,

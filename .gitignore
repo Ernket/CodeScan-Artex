@@ -24,6 +24,9 @@ web/next-env.d.ts
 *.swp
 *.swo
 
+# 本机 e2e 冒烟脚本（写死本地端口、管理员口令与开发库 DSN，不提交）
+.e2e_*.py
+
 # docs
 /docs/
 

@@ -805,8 +805,18 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 	heartbeat := time.NewTimer(interval)
 	defer heartbeat.Stop()
 
-	// runRound 跑一轮规划(含 debounce 合并 + 各 guard)。src 仅用于日志区分触发来源。
-	runRound := func(src string) {
+	// stallHeartbeat 是「探索已停摆」时的短心跳：一轮规划没产出意图、且当前没有任何
+	// open/running 意图——没有 worker 在跑、也没有排队方向。此时唯一还能推进任务的就是
+	// 下一轮规划，而正常心跳下限是 600s（db.MinPlanHeartbeatSeconds），等于把收敛速度钉死
+	// 在 10 分钟/次。stallRetryBudget 限制连续短心跳的轮数：LLM 连续给不出方向时退回正常
+	// 心跳，避免把一个真的卡住的任务变成每 20 秒烧一次 token 的加热器。
+	const stallHeartbeat = 20 * time.Second
+	const stallRetryBudget = 3
+	stallRetries := 0
+
+	// runRound 跑一轮规划(含 debounce 合并 + 各 guard)，返回本轮之后该用的心跳间隔
+	// （0 = 用默认 interval）。src 仅用于日志区分触发来源。
+	runRound := func(src string) time.Duration {
 		// debounce: coalesce a burst of changes into one planning round
 		timer := time.NewTimer(e.debounce)
 	drain:
@@ -818,25 +828,28 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 			}
 		}
 		planner, _ := e.snapshotFor(t)
-		if planner == nil {
-			return // idle until LLM configured
+		// Ready() 而不是 == nil：解析器可能返回一个零值 Planner（测试桩、或将来的
+		// failover 路径忘了置空），那种 planner 一进 Plan 就会在 SDK 里对 nil provider
+		// 解引用、把整个进程带走。宁可当作"还没配好 LLM"空转。
+		if !planner.Ready() {
+			return 0 // idle until LLM configured
 		}
 		if e.IsPaused(t.ID) {
-			return // user-paused: don't plan
+			return 0 // user-paused: don't plan
 		}
 		if e.IsDeleting(t.ID) {
-			return
+			return 0
 		}
 		// terminal task (goals all met → done, or failed): the run is over. A
 		// resume/nudge — e.g. auto-resume of the active task on restart — must NOT
 		// re-plan (it would burn an LLM round and re-confirm a settled result).
 		if isTerminalStatus(t.lifecycleSnapshot().Status) {
-			return
+			return 0
 		}
 		// 任务级超时收尾中:丢弃普通唤醒——worker 收尾写回、Resume 的 Notify 都不再
 		// 触发常规规划轮;终局那一轮由协调器(settleTask)直接驱动,不走这里。
 		if e.isSettling(t.ID) {
-			return
+			return 0
 		}
 		// goalless（人工直投）分支：任务已无 open 目标时 planner 不跑——跑了会重判
 		// met→cancelExec 杀掉用户经主 agent 直投的意图。是否结束改由 frontier 决定：
@@ -854,10 +867,10 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 						Summary: "目标已全部达成，直投意图已执行完毕，任务结束"})
 				}
 			}
-			return // goalless 分支永不进入 planner.Plan
+			return 0 // goalless 分支永不进入 planner.Plan
 		}
 		if !e.beginTaskOperation(t.ID) {
-			return
+			return 0
 		}
 		defer e.decInflight(t.ID)
 		e.stampFirstRun(t) // 首次真正规划 → 盖 first_run_at + 算 deadline(仅带 timeout 的任务)
@@ -865,7 +878,7 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		emit := func(r db.Activity) { e.emitActivity(t, r) }
 		ectx := e.clockCtx(e.execContextFor(ctx, t.ID), t, false) // cancellable by Pause; 带任务 deadline
 		if ectx.Err() != nil || e.IsDeleting(t.ID) {
-			return
+			return 0
 		}
 		log.Printf("[planner] task %s 规划中…(%s 触发)", t.ID, src)
 		// round marker: each Plan() is one planner round; emit a boundary so the
@@ -892,24 +905,46 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 			// 下一轮 worker 循环撞终态门就不再领新意图;被取消的这批走下方"任务已完成"分支
 			// 归为 stopped(而非 blocked)。
 			e.cancelExec(t.ID, agent.AbortGoalMet)
+			stallRetries = 0
+			return 0
 		default:
 			log.Printf("[planner] task %s 规划完成", t.ID)
 		}
 		e.touch(t.ID)
+		// 停摆检测：没判达成、但已经没有任何 open/running 意图 → 下一轮尽快来。
+		if err == nil && ectx.Err() == nil {
+			if active, aerr := t.Store.HasActiveIntent(); aerr == nil && !active {
+				if stallRetries < stallRetryBudget {
+					stallRetries++
+					log.Printf("[planner] task %s 规划后无任何 open/running 意图（探索停摆），"+
+						"心跳临时缩短到 %s 重试 %d/%d", t.ID, stallHeartbeat, stallRetries, stallRetryBudget)
+					return stallHeartbeat
+				}
+				log.Printf("[planner] task %s 连续 %d 轮规划都没能产出可执行方向，退回正常心跳 %s",
+					t.ID, stallRetryBudget, interval)
+			}
+		}
+		stallRetries = 0
+		return 0
 	}
 
 	for {
+		next := interval
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.notify:
-			runRound("edge") // worker 结束 / finding / kill / resume / seed 首轮
+			if hint := runRound("edge"); hint > 0 { // worker 结束 / finding / fact / kill / resume / seed 首轮
+				next = hint
+			}
 		case <-heartbeat.C:
 			// 周期兜底:死锁兜底 + 唤醒去监督飞行中的 worker(steer/kill) + 周期复查。
-			runRound("heartbeat")
+			if hint := runRound("heartbeat"); hint > 0 {
+				next = hint
+			}
 		}
 		// 每次唤醒(边沿或心跳)后重臂心跳:任意规划触发都重算这段静置计时。
-		resetPlannerTimer(heartbeat, interval)
+		resetPlannerTimer(heartbeat, next)
 	}
 }
 
@@ -921,7 +956,7 @@ func (e *Engine) workerLoop(ctx context.Context, t *Task, name string) {
 		default:
 		}
 		_, worker := e.snapshotFor(t)
-		if worker == nil {
+		if !worker.Ready() {
 			if sleepCtx(ctx, 1500*time.Millisecond) {
 				return
 			}
@@ -980,6 +1015,8 @@ func (e *Engine) runWorkerStep(ctx context.Context, t *Task, name string, worker
 // must already hold one task-operation admission for the whole sequence so a delete
 // cannot observe quiescence between the LLM return and the final DB writes.
 func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *agent.Worker, intent *db.Node, requestID, message string) bool {
+	// 人类对话续跑的 run：worker 回一段文字就是完整答复，不该被『零写回=没审到』判死。
+	humanTurn := strings.TrimSpace(requestID) != "" || strings.TrimSpace(message) != ""
 	hasChatMessage := message != ""
 	e.stampFirstRun(t) // 首次真正执行 → 盖 first_run_at + 算 deadline(仅带 timeout 的任务)
 	e.touch(t.ID)
@@ -1132,6 +1169,12 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	}
 	// terminal分流：撞步数上限 ≠ 完成。max_turns→exhausted（规划者据此知道这个方向
 	// 试过但没真正做完、需换角度，而非当成已覆盖永久跳过）；出错→blocked；正常→done。
+	//
+	// 另外：一条意图"跑完了但一条都没写回"同样不是 done。worker 提示词明确要求边发现边
+	// 写回（写进图才算数），零写回说明它既没产出结论也没留下观察；而 planner 把 done
+	// 一律当"已覆盖、不得重派"（prompt 的 done 分支），于是一个空转方向会被永久标记为
+	// 已审——方向静默丢失，而且没有任何日志以外的痕迹。归为 exhausted 让它按"中途没
+	// 善终、信息不全"处理，planner 会去看 trace 再决定续派或换审法。
 	state := "done"
 	switch {
 	case err != nil:
@@ -1142,6 +1185,13 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	case reason == harness.ReasonTimeout:
 		state = "exhausted"
 		log.Printf("[worker %s] intent %d 运行超时(exhausted)，收尾后写回 %s", name, intent.ID, wrote)
+	case wrote.Total() == 0 && !humanTurn:
+		// 零写回 ≠ 已覆盖（见上）。但**人类对话续跑**是例外：用户在任务里追问一句，
+		// worker 回一段文字就是完整答复，本来就不该往图里塞事实。把这种 run 判成
+		// exhausted，planner 会把它当"中途没善终"再重派同一方向，白烧一轮 worker。
+		state = "exhausted"
+		log.Printf("[worker %s] intent %d 正常结束但零写回(exhausted)：没有任何 fact/asset/finding 落库，"+
+			"不能当作已覆盖；planner 应查看 trace 后决定续派或换审法", name, intent.ID)
 	}
 	if state == "blocked" && isTaskLLMChainExhausted(err) {
 		_ = t.Store.SetIntentBlockedReason(intent.ID, db.IntentBlockedLLMQuota)
@@ -1179,7 +1229,7 @@ func (e *Engine) runDetachedIntent(ctx context.Context, t *Task, intentID int64,
 		}
 	}()
 	_, worker := e.snapshotFor(t)
-	if worker == nil {
+	if !worker.Ready() {
 		return fmt.Errorf("worker 尚未就绪")
 	}
 	node, err := t.Store.GetNode(intentID)

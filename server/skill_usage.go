@@ -39,6 +39,10 @@ func meterSkillTool(t actool.CoreTool, pg *db.DB, reg *skill.Registry, agentKey 
 	return &meteredSkill{CoreTool: t, pg: pg, reg: reg, agentKey: agentKey, ri: ri}
 }
 
+// AcceptsRawInput keeps the SDK's optional schema opt-out alive through the skill
+// metering wrapper (embedding actool.CoreTool does not forward it).
+func (m *meteredSkill) AcceptsRawInput() bool { return agent.AcceptsRawInput(m.CoreTool) }
+
 func (m *meteredSkill) Call(ctx context.Context, input json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
 	m.record(input)
 	return m.CoreTool.Call(ctx, input, tc)

@@ -3,13 +3,14 @@ package server
 import (
 	"context"
 	"fmt"
+	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/db"
 	"log"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
-
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
+	"time"
 )
 
 type goalSpec struct {
@@ -29,6 +30,9 @@ func (s *Server) launchTask(t *Task, seedText string, seedFirstIntent bool) {
 	if !s.engine.beginTaskOperation(t.ID) {
 		return
 	}
+	// 建索引要放在目标拆解与 engine.Run 之前：goal 拆解器与首个 worker 都可能立刻
+	// 需要"代码里有哪些入口"。这是一次纯本地文件遍历，best-effort，失败不影响任务。
+	s.EnsureSourceIndex(t)
 	s.seed(t, seedText)
 	if seedFirstIntent {
 		s.seedFirstIntent(t)
@@ -361,6 +365,27 @@ func (s *Server) reviveTask(t *Task) {
 	}
 }
 
+// goalDecomposeTimeout bounds the single goal-decomposition LLM call.
+//
+// 为什么需要上界：目标拆解是一次真实模型调用，端点不可用（403/黑洞/长时间重试）时它可能
+// 拖上几分钟——用户点了「开始」却看不到任何 goal，测试也会在 30s 窗口后判失败。给一个
+// **上界**后，超时就落到"原始目标当单目标"的回退，任务至少有一个可判定的目标。
+//
+// 默认 180s：正常的长上下文拆解（含排队）留足时间；可用环境变量
+// ARTEX_GOAL_DECOMPOSE_TIMEOUT（秒）覆盖，测试里调小以快速走回退分支。
+func goalDecomposeTimeout() time.Duration {
+	const def = 180 * time.Second
+	v := strings.TrimSpace(os.Getenv("ARTEX_GOAL_DECOMPOSE_TIMEOUT"))
+	if v == "" {
+		return def
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n <= 0 {
+		return def
+	}
+	return time.Duration(n) * time.Second
+}
+
 // createGoals materializes the goal node(s) under the task root (rel objective).
 // Decomposition is done ENTIRELY by the LLM (the project requires an LLM). There is
 // no rule-based fallback splitter — it only ever produced garbage (shredded URLs,
@@ -384,7 +409,13 @@ func (s *Server) createGoals(ctx context.Context, t *Task, emit func(db.Activity
 	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
 	s.engine.BeginLLMCall(t.ID)
 	goalRuntime := s.agentsForTask(t).runtime
-	decomposed := agent.DecomposeGoalsWithProvider(ctx, goalRuntime, s.m.dir, t.Goal, t.Description, as, t.Store, taskID, goalRuntime.nonStreaming(), goalRuntime.maxTokens(), emit)
+	// 有界：端点不可用时不要无限等（见 goalDecomposeTimeout 的说明）。
+	decCtx, decCancel := context.WithTimeout(ctx, goalDecomposeTimeout())
+	decomposed := agent.DecomposeGoalsWithProvider(decCtx, goalRuntime, s.m.dir, t.Goal, t.Description, as, t.Store, taskID, goalRuntime.nonStreaming(), goalRuntime.maxTokens(), emit)
+	if decCtx.Err() != nil {
+		log.Printf("[goals] task %s: 目标拆解在 %s 内没有返回（%v），走回退", t.ID, goalDecomposeTimeout(), decCtx.Err())
+	}
+	decCancel()
 	s.engine.EndLLMCall(t.ID)
 	for _, g := range decomposed {
 		if strings.TrimSpace(g.Text) != "" {

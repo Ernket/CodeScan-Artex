@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/Autumn-27/artex/db"
@@ -35,17 +36,40 @@ func RetestPacketSchema() map[string]any {
 		"description": "可选（非证据）：按【每个涉及接口一份】推演的复测报文数组。" +
 			"报文里写死了 Host、路径与参数，一份报文只对应一个接口，所以每一份都必须用 asset_id 声明它属于哪个接口——" +
 			"一个漏洞涉及 N 个接口就交 N 份，**不要只写一份代表全部**（那会让复测打错目标）。" +
-			"非 HTTP 漏洞省略该参数。",
+			"**单份超过 8 KiB（含完整响应正文时很容易超）请先提交主结论**，" +
+			"否则整次上报的参数可能被截断而丢掉漏洞本身。非 HTTP 漏洞省略该参数。",
 		"items": obj(map[string]any{
-			"asset_id": intp("这份报文对应哪个接口资产：传 asset_ids 里那个接口的 id（list_assets 返回的接口资产 id）。必填——服务端会拿它核对报文的方法/路径与该接口一致，并对不上时按「未指定接口」保存并标记。"),
-			"raw_request": str("依据源码推演、可直接粘贴复测的完整 HTTP/1.1 请求报文：起始行 + Host 等头部 + 空行 + 正文。路径与参数必须与 asset_id 指向的那个接口一致，字段取值必须有源码依据，凭证一律写 <占位符>。平台不抓包，这是**非证据**的复测用例，只是供人复测。"),
+			"asset_id":     intp("这份报文对应哪个接口资产：传 asset_ids 里那个接口的 id（list_assets 返回的接口资产 id）。必填——服务端会拿它核对报文的方法/路径与该接口一致，并对不上时按「未指定接口」保存并标记。"),
+			"raw_request":  str("依据源码推演、可直接粘贴复测的完整 HTTP/1.1 请求报文：起始行 + Host 等头部 + 空行 + 正文。路径与参数必须与 asset_id 指向的那个接口一致，字段取值必须有源码依据，凭证一律写 <占位符>。平台不抓包，这是**非证据**的复测用例，只是供人复测。"),
 			"raw_response": str("可选：同一请求的预期响应报文（同为推演产物，仅作参考）"),
 			"grounded_refs": map[string]any{"type": "array", "items": map[string]any{"type": "string"},
 				"description": "每条报文取值的源码依据，格式 文件:行号（例如 src/main/java/com/x/UserController.java:88）"},
 			"assumptions": map[string]any{"type": "array", "items": map[string]any{"type": "string"},
 				"description": "无法从源码确定、按假设填写的值（例如会话凭证、运行时生成的 ID）"},
-		}, "asset_id", "raw_request"),
+		}, "asset_id"),
 	}
+}
+
+// RelaxInlinePacketRequirements lets report_finding report a missing packet
+// body while keeping the attachment's interface association mandatory.
+func RelaxInlinePacketRequirements(schema map[string]any) bool {
+	props, _ := schema["properties"].(map[string]any)
+	packets, _ := props["retest_packets"].(map[string]any)
+	items, _ := packets["items"].(map[string]any)
+	required, _ := items["required"].([]any)
+	rest := slices.DeleteFunc(slices.Clone(required), func(value any) bool {
+		name, _ := value.(string)
+		return name == "raw_request"
+	})
+	if len(rest) == len(required) {
+		return false
+	}
+	if len(rest) == 0 {
+		delete(items, "required")
+	} else {
+		items["required"] = rest
+	}
+	return true
 }
 
 // saveRetestPackets 逐接口保存推演报文，返回给模型的状态与说明。
@@ -54,13 +78,7 @@ func RetestPacketSchema() map[string]any {
 // 失败都不应该让 report_finding 失败——否则模型会因为一个可选字段丢掉整个漏洞。
 // 逐份保存还保证「一个接口失败」不会连带丢掉其它接口已经写好的报文。
 func (t *ToolSet) saveRetestPackets(ctx context.Context, findingID int64, findingAssetIDs []int64, pkts []retestPacketArg) (string, string) {
-	submitted := 0
-	for _, p := range pkts {
-		if strings.TrimSpace(p.RawRequest) != "" {
-			submitted++
-		}
-	}
-	if submitted == 0 {
+	if len(pkts) == 0 {
 		return "", ""
 	}
 	if t.ts == nil {
@@ -73,9 +91,6 @@ func (t *ToolSet) saveRetestPackets(ctx context.Context, findingID int64, findin
 		failed  []string
 	)
 	for _, p := range pkts {
-		if strings.TrimSpace(p.RawRequest) == "" {
-			continue
-		}
 		assetID := pid(p.AssetID)
 		v, err := t.ts.SaveRetestPacket(ctx, findingID, assetID, findingAssetIDs, db.RetestPacketInput{
 			AssetID:      assetID,
@@ -115,7 +130,8 @@ func (t *ToolSet) saveRetestPackets(ctx context.Context, findingID int64, findin
 	case len(failed) > 0:
 		return "error", fmt.Sprintf("已保存 %d 份复测报文，另有 %d 份保存失败：%s", saved, len(failed), strings.Join(failed, "；"))
 	default:
-		return "saved", fmt.Sprintf("已按接口保存 %d 份复测报文并通过校验。每份只对应它声明的那个接口；"+
+		note := fmt.Sprintf("已按接口保存 %d 份复测报文并通过校验。每份只对应它声明的那个接口；"+
 			"它们是按源码推演的复测用例、不是抓包证据，不能替代 evidence 里的源码结论。", saved)
+		return "saved", note
 	}
 }

@@ -1,4 +1,4 @@
-// SCA Audit domain model — types used across the UI.
+// CodeScan Artex domain model — types used across the UI.
 // Derived from the functional spec (section 7: 关键数据形状).
 
 export type TaskStatus = "created" | "queued" | "running" | "paused" | "done" | "failed" | "timeout";
@@ -1325,6 +1325,18 @@ export interface Tool {
   exec?: Record<string, any>; // 自定义工具执行规格(kind!=builtin)
   deferred?: boolean; // schema 延迟(SearchExtraTools/ExecuteExtraTool)
   calls?: number; // persistent runtime invocation count (older APIs may omit it)
+  // 与 calls 同源（tool_usage 账本）：失败次数与成功调用平均耗时。老 API / 无历史
+  // 数据时可能是 undefined，页面要显示 "—" 而不是 0（0 次失败 ≠ 没有数据）。
+  errors?: number;
+  outcome_calls?: number;
+  avg_latency_ms?: number;
+}
+
+export interface ToolUsageStat {
+  calls: number;
+  outcome_calls: number;
+  errors: number;
+  avg_latency_ms?: number;
 }
 
 // ---- Stats ----

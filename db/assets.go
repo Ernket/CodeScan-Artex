@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"regexp"
 	"sort"
 	"strings"
 )
@@ -55,6 +56,13 @@ type Asset struct {
 	// Permission 是接口所需权限（代码审计核心产出）：公开/注册用户/登录用户/管理员权限/
 	// 内部接口/其他。仅 type='endpoint' 使用，其余类型为空串。
 	Permission string `json:"permission,omitempty"`
+	// SourceFile / SourceLine 是接口在【被测源码】里的位置。代码审计的每一条结论都要能
+	// 回到源码，而此前 endpoint 只有 url+method，接口与代码之间没有可机读的桥：
+	// 覆盖率算不到模块、报告里贴不上"这个接口在哪一行"、复核也没法只读证据就核对定位。
+	// worker 提示词早就要求填 file/line（agent/worker.go），但 insert_assets 的 schema
+	// 从来没有这两个字段，填了会被静默丢弃。
+	SourceFile string `json:"source_file,omitempty"`
+	SourceLine int    `json:"source_line,omitempty"`
 	// meta
 	Extra             map[string]any `json:"extra,omitempty"`
 	LastSeen          string         `json:"last_seen"`
@@ -176,6 +184,102 @@ func normalizeURL(raw string) string {
 		s = strings.TrimSuffix(s, "/")
 	}
 	return s
+}
+
+// reLeadingMethod matches a verb glued onto the front of an endpoint url, e.g.
+// "POST /api/user/register" — the worker prompt explicitly allows that form.
+var reLeadingMethod = regexp.MustCompile(`(?i)^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(\S.*)$`)
+
+// templateEndpointPath collapses ONLY high-entropy path segments into placeholders.
+//
+// Deliberately narrower than nkey.TemplatePath, because this value becomes part of the
+// endpoint UNIQUE KEY (assets.url, method): a wrong collapse does not merely group
+// statistics, it MERGES two real interfaces into one row and silently drops one side's
+// permission/params/source location. Measured hazards of the generic version:
+//   - numeric segments collapse `/api/2/users` with `/api/3/users` (numeric versions,
+//     years, tenant ids) — real distinct interfaces;
+//   - the 24+ alnum rule turns ordinary slugs into `{token}`.
+//
+// So: no numeric, no slug templating. UUIDs and long hex blobs stay placeholders —
+// those really are instances of one interface.
+func templateEndpointPath(p string) string {
+	if p == "" {
+		return "/"
+	}
+	segs := strings.Split(p, "/")
+	for i, s := range segs {
+		switch {
+		case s == "":
+			continue
+		case reUUID.MatchString(s):
+			segs[i] = "{uuid}"
+		case reHex.MatchString(s):
+			segs[i] = "{hex}"
+		}
+	}
+	return strings.Join(segs, "/")
+}
+
+// NormalizeEndpointURL reduces an agent-supplied endpoint url to the canonical path
+// form that the (url, method) unique index keys on.
+//
+// Why this exists: `assets.url` is the dedupe key for endpoints (uq_av2_endpoint),
+// but normalizeURL only lowercases scheme/host. A model that writes the same
+// interface as "/api/user/1", "POST /api/user/1", "https://host/api/user/1?x=1"
+// or "/api/user/1/" therefore produced FOUR rows — splitting one interface's
+// permission verdict, its coverage contribution and its findings across four ids.
+//
+// Rules (all conservative — they only merge things that cannot be different
+// interfaces):
+//   - a leading HTTP verb is moved into the method (an explicit method wins);
+//   - scheme/host are dropped: for a source-code audit the interface identity is
+//     path+method, and the host is captured separately in domain/ip;
+//   - query string and fragment are dropped;
+//   - duplicate and trailing slashes are collapsed;
+//   - high-cardinality path segments become placeholders via TemplatePath
+//     (/api/user/1 -> /api/user/{id}).
+//
+// Returns the normalized path (always starting with "/") and the upper-cased method.
+func NormalizeEndpointURL(raw, method string) (normURL, normMethod string) {
+	normMethod = strings.ToUpper(strings.TrimSpace(method))
+	s := strings.TrimSpace(raw)
+	if m := reLeadingMethod.FindStringSubmatch(s); m != nil {
+		verb := strings.ToUpper(m[1])
+		if normMethod == "" {
+			normMethod = verb
+		}
+		s = strings.TrimSpace(m[2])
+	}
+	if s == "" {
+		return "", normMethod
+	}
+	// Query/fragment never identify an interface.
+	if i := strings.IndexAny(s, "?#"); i >= 0 {
+		s = s[:i]
+	}
+	if u, err := url.Parse(s); err == nil && u.Host != "" {
+		// EscapedPath, not Path: %2F must stay distinguishable from a real separator,
+		// otherwise "/api/user%2Fadmin" silently folds into "/api/user/admin" and two
+		// different interfaces become one key. SplitURL (nkey.go) uses EscapedPath for
+		// exactly this reason.
+		s = u.EscapedPath()
+		if s == "" {
+			s = "/"
+		}
+	}
+	if !strings.HasPrefix(s, "/") {
+		s = "/" + s
+	}
+	for strings.Contains(s, "//") {
+		s = strings.ReplaceAll(s, "//", "/")
+	}
+	if len(s) > 1 {
+		s = strings.TrimRight(s, "/")
+	}
+	if s == "" {
+		s = "/"
+	}
+	return templateEndpointPath(s), normMethod
 }
 
 // parseURL extracts domain, port, service_name from a URL.
@@ -962,15 +1066,22 @@ type UpsertEndpointReq struct {
 	Permission string
 	IP         string // optional
 	TaskID     int64
+	// SourceFile / SourceLine 指向该接口在被测源码中的位置（可选）。空值同样不覆盖
+	// 已登记的值——接口常常先被发现、再补坐标。
+	SourceFile string
+	SourceLine int
 }
 
 // UpsertEndpoint inserts or merges an endpoint asset. Domain, port, root_domain
 // are auto-extracted from the URL.
 func (s *AssetStore) UpsertEndpoint(req UpsertEndpointReq) (int64, error) {
-	if req.URL == "" {
+	if strings.TrimSpace(req.URL) == "" {
 		return 0, fmt.Errorf("url is required")
 	}
-	if req.Method == "" {
+	// 归一化后再校验：模型常常把方法写进 url（"POST /api/x"），也常常写绝对地址。
+	// 归一化会把这些形式收敛到同一个 key，顺带把 url 里的方法提到 method 上。
+	normURL, method := NormalizeEndpointURL(req.URL, req.Method)
+	if method == "" {
 		return 0, fmt.Errorf("method is required")
 	}
 	if err := ValidateAssetIP(req.IP); err != nil {
@@ -981,9 +1092,8 @@ func (s *AssetStore) UpsertEndpoint(req UpsertEndpointReq) (int64, error) {
 			return scoped.UpsertEndpoint(req)
 		})
 	}
-	method := strings.ToUpper(req.Method)
-	normURL := normalizeURL(req.URL)
-	domain, port, _ := parseURL(normURL)
+	// host/port/root_domain 从【原始】写法里取：归一化后的 url 只有路径，拿不到主机。
+	domain, port, _ := parseURL(strings.TrimSpace(req.URL))
 	rootDomain, _ := RootDomain(domain)
 	if rootDomain == "" {
 		rootDomain = domain
@@ -1021,23 +1131,55 @@ func (s *AssetStore) UpsertEndpoint(req UpsertEndpointReq) (int64, error) {
 		csegVal = cseg
 	}
 
+	// 兼容存量行：规范化上线前登记的 endpoint 存的是绝对 URL（实测线上库 13/13 全是）。
+	// 同一个接口再登记一次时，归一化后的 key 与老行不相等，ON CONFLICT 命中不了，于是
+	// 新插一行 —— permission/params/source_file 被劈成两份，正是这次要消灭的重复。
+	// 这里只做一件保守的事：把老行的 url 就地改写成归一化形态，让它参与同一套 upsert
+	// 合并。不删除、不跨行合并；若归一化形态已存在（clash）就什么都不做，宁留一条陈旧
+	// 行，也不做破坏性合并。
+	if legacy := strings.TrimSpace(req.URL); legacy != "" && legacy != normURL {
+		var legacyID int64
+		if qerr := s.tx.QueryRow(`SELECT id FROM assets WHERE type='endpoint' AND method=$1 AND url=$2 ORDER BY id LIMIT 1`,
+			method, legacy).Scan(&legacyID); qerr == nil && legacyID > 0 {
+			var clash bool
+			_ = s.tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM assets WHERE type='endpoint' AND method=$1 AND url=$2)`,
+				method, normURL).Scan(&clash)
+			if !clash {
+				_, _ = s.tx.Exec(`UPDATE assets SET url=$1 WHERE id=$2`, normURL, legacyID)
+			}
+		}
+	}
+
 	var id int64
 	err = s.tx.QueryRow(`
 INSERT INTO assets(
     type, url, method, domain, ip, port, root_domain,
-    params, permission, company_id, company_source, task_ids, c_segment
+    params, permission, company_id, company_source, task_ids, c_segment,
+    source_file, source_line
 )
-VALUES ('endpoint', $1, $2, $3, $4, $5, $6, $7::jsonb[], $8, $9, 'scope', $10::bigint[], $11::cidr)
+VALUES ('endpoint', $1, $2, $3, $4, $5, $6, $7::jsonb[], $8, $9, 'scope', $10::bigint[], $11::cidr, $12, $13)
 ON CONFLICT (url, method) WHERE type = 'endpoint' DO UPDATE SET
+    -- 参数合并：同一 (location,name) 保留【最后写进来的那一份】。
+    -- 原实现按 elem::text DESC 取字典序最大的那条，与"最新登记"无关：后一次修正过的
+    -- 参数（比如把 value 改对、把 type 从 string 改成 int）可能被旧值覆盖，参数清单因此
+    -- 会悄悄失真。WITH ORDINALITY 给出拼接后的顺序，取 ord 最大者即 EXCLUDED 侧的新值。
     params     = (
         SELECT ARRAY(
-            SELECT DISTINCT ON ((elem->>'location'), (elem->>'name')) elem
-            FROM unnest(assets.params || EXCLUDED.params) AS elem
-            ORDER BY (elem->>'location'), (elem->>'name'), elem::text DESC
+            -- 去重键必须把「缺失 location」算进来：NULL 之间不相等，原来用 (elem->>'location')
+            -- 直接做 DISTINCT ON 时，两个都没写 location 的同名参数不会被判定为同一个，
+            -- 但 NULL 又参与排序比较，实测结果是两条塌成一条并只留其中一个值 —— 参数静默丢失。
+            -- 这里把 location 归一成空串再比较，并把"是否缺 location"纳入排序键，行为可预期。
+            SELECT DISTINCT ON (COALESCE(elem->>'location',''), COALESCE(elem->>'name',''))
+                   elem
+            FROM unnest(assets.params || EXCLUDED.params) WITH ORDINALITY AS t(elem, ord)
+            ORDER BY COALESCE(elem->>'location',''), COALESCE(elem->>'name',''), t.ord DESC
         )
     ),
     -- 权限只在本次提供了非空值时更新，避免后来的「补登记参数」把已判定的权限清空。
     permission = COALESCE(NULLIF(EXCLUDED.permission, ''), assets.permission),
+    -- 源码坐标同理：先登记接口、后补位置是常态，空值不能把已有坐标抹掉。
+    source_file = COALESCE(NULLIF(EXCLUDED.source_file, ''), assets.source_file),
+    source_line = COALESCE(NULLIF(EXCLUDED.source_line, 0), assets.source_line),
     ip         = COALESCE(EXCLUDED.ip,        assets.ip),
     c_segment  = COALESCE(EXCLUDED.c_segment, assets.c_segment),
     task_ids   = (SELECT ARRAY(SELECT DISTINCT unnest(assets.task_ids || EXCLUDED.task_ids))),
@@ -1054,6 +1196,7 @@ ON CONFLICT (url, method) WHERE type = 'endpoint' DO UPDATE SET
 RETURNING id`,
 		normURL, method, domainVal, ipVal, nullableInt(port), rootDomainVal,
 		paramsJSON, strings.TrimSpace(req.Permission), companyID, taskIDs, csegVal,
+		strings.TrimSpace(req.SourceFile), max(req.SourceLine, 0),
 	).Scan(&id)
 	if err != nil {
 		return 0, err
@@ -1089,7 +1232,7 @@ SELECT id, type, company_id, array_to_json(task_ids)::text,
        COALESCE(url,''), COALESCE(service_type,''), COALESCE(service_name,''),
        COALESCE(favicon_mmh3,''), status_code, content_length,
        COALESCE(page_title,''), array_to_json(technologies)::text, array_to_json(auth)::text,
-       COALESCE(method,''), COALESCE(permission,''), array_to_json(params)::text, extra, last_seen::text
+       COALESCE(method,''), COALESCE(permission,''), array_to_json(params)::text, extra, COALESCE(source_file,''), COALESCE(source_line,0), last_seen::text
 FROM assets
 WHERE type = $1
 ORDER BY last_seen DESC, id DESC
@@ -1120,7 +1263,7 @@ func (s *AssetStore) QueryByCompany(companyID int64, typ string, limit, offset i
        COALESCE(url,''), COALESCE(service_type,''), COALESCE(service_name,''),
        COALESCE(favicon_mmh3,''), status_code, content_length,
        COALESCE(page_title,''), array_to_json(technologies)::text, array_to_json(auth)::text,
-       COALESCE(method,''), COALESCE(permission,''), array_to_json(params)::text, extra, last_seen::text
+       COALESCE(method,''), COALESCE(permission,''), array_to_json(params)::text, extra, COALESCE(source_file,''), COALESCE(source_line,0), last_seen::text
 FROM assets WHERE company_id = $1`
 	args := []any{companyID}
 	if typ != "" {
@@ -1172,7 +1315,7 @@ func (s *AssetStore) QueryByTask(taskID int64, typ string, limit, offset int) ([
        COALESCE(url,''), COALESCE(service_type,''), COALESCE(service_name,''),
        COALESCE(favicon_mmh3,''), status_code, content_length,
        COALESCE(page_title,''), array_to_json(technologies)::text, array_to_json(auth)::text,
-       COALESCE(method,''), COALESCE(permission,''), array_to_json(params)::text, extra, last_seen::text
+       COALESCE(method,''), COALESCE(permission,''), array_to_json(params)::text, extra, COALESCE(source_file,''), COALESCE(source_line,0), last_seen::text
 FROM assets WHERE $1 = ANY(task_ids)`
 	args := []any{taskID}
 	if typ != "" {
@@ -1370,7 +1513,7 @@ const assetSelectCols = `SELECT id, type, company_id, array_to_json(task_ids)::t
        COALESCE(url,''), COALESCE(service_type,''), COALESCE(service_name,''),
        COALESCE(favicon_mmh3,''), status_code, content_length,
        COALESCE(page_title,''), array_to_json(technologies)::text, array_to_json(auth)::text,
-       COALESCE(method,''), COALESCE(permission,''), array_to_json(params)::text, extra, last_seen::text
+       COALESCE(method,''), COALESCE(permission,''), array_to_json(params)::text, extra, COALESCE(source_file,''), COALESCE(source_line,0), last_seen::text
 FROM assets`
 
 // GetByIDs returns assets with the given ids (order preserved by id array order).
@@ -1493,7 +1636,7 @@ func scanAssets(rows *sql.Rows) ([]*Asset, error) {
 			&a.URL, &a.ServiceType, &a.ServiceName,
 			&a.FaviconMMH3, &statusCode, &contentLength,
 			&a.PageTitle, &techsRaw, &authRaw,
-			&a.Method, &a.Permission, &paramsRaw, &extraRaw, &a.LastSeen,
+			&a.Method, &a.Permission, &paramsRaw, &extraRaw, &a.SourceFile, &a.SourceLine, &a.LastSeen,
 		); err != nil {
 			return nil, err
 		}

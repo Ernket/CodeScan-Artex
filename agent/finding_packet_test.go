@@ -236,9 +236,9 @@ func TestReportFindingRetestPacketSchema(t *testing.T) {
 			t.Fatalf("retest_packets 的元素缺少 %s", key)
 		}
 	}
-	// asset_id 与 raw_request 是元素内必填：不声明接口的报文会被当成「覆盖全部资产」。
+	// 报文必须声明接口。请求正文缺失由上报函数逐份报告，主结论仍可保存。
 	required, _ := item["required"].([]any)
-	if len(required) != 2 || required[0] != "asset_id" || required[1] != "raw_request" {
+	if len(required) != 1 || required[0] != "asset_id" {
 		t.Fatalf("retest_packets.items.required = %v", required)
 	}
 	topRequired, _ := schema["required"].([]any)

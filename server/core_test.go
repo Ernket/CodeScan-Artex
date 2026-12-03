@@ -18,6 +18,10 @@ import (
 // TestCoreTaskLifecyclePG exercises the migrated core (tasks/exploration on PG)
 // through the real HTTP mux: create → goal nodes seeded → list → delete cascade.
 func TestCoreTaskLifecyclePG(t *testing.T) {
+	// 目标拆解是一次真实模型调用：本机端点不可用（403/黑洞）时，它会一直重试到
+	// goalDecomposeTimeout（默认 180s）才走"原始目标当单目标"的回退——超过下面 30s 的
+	// 轮询窗口就会误判。把上界调小，让回退在窗口内必然发生；断言本身不放宽。
+	t.Setenv("ARTEX_GOAL_DECOMPOSE_TIMEOUT", "5")
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
@@ -85,13 +89,18 @@ func TestCoreTaskLifecyclePG(t *testing.T) {
 	}
 
 	// the exploration owns goal node(s) — goal seeding is async, poll briefly
+	//
+	// 轮询窗口给到 30s：目标拆解是一次真实 LLM 调用，只有它返回之后才会落库（LLM 无产出时
+	// 走"原始目标当单目标"的回退，但回退同样在调用返回之后）。本机没有真实可用的模型端点时，
+	// 这个调用要等到连接失败/超时才返回——3s 的窗口会让这个用例在负载高或端点黑洞时随机失败，
+	// 而失败原因与产品行为无关。断言本身不放松，只是不再用超时当断言。
 	var goals []*db.Node
 	for i := 0; i < 30; i++ {
 		goals, err = m.pg.Exploration(expID).ListByKind("goal", 10)
 		if err != nil || len(goals) > 0 {
 			break
 		}
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(1 * time.Second)
 	}
 	if err != nil {
 		t.Fatal(err)

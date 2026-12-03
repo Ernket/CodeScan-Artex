@@ -26,7 +26,7 @@ import (
 // contiguous run is coalesced into a single record so the trace shows whole
 // messages, not dozens of fragments.
 func captureRun(ctx context.Context, opts agentcore.Options, input string, emit func(db.Activity)) (string, harness.TerminalReason, error) {
-	s := agentcore.NewSession(opts)
+	s := newCapturedSession(opts)
 	defer s.Close() // release the session's background-task manager (temp dir + processes)
 	return captureRunSession(ctx, s, input, emit)
 }
@@ -34,7 +34,16 @@ func captureRun(ctx context.Context, opts agentcore.Options, input string, emit 
 // captureRunSession is captureRun over an existing session, so a caller can run
 // multiple prompts on the SAME conversation (e.g. a settlement round that reuses
 // the worker's accumulated context after the main run hit max_turns).
-func captureRunSession(ctx context.Context, s *agentcore.Session, input string, emit func(db.Activity)) (string, harness.TerminalReason, error) {
+func captureRunSession(ctx context.Context, s *capturedSession, input string, emit func(db.Activity)) (string, harness.TerminalReason, error) {
+	dispatch := &toolDispatch{
+		guard: s.guard, run: RunInfoFrom(ctx), disabled: s.disabled,
+		pending: make(map[string]*toolAttempt), problems: make(map[string]*toolInputProblem),
+	}
+	if s.guard != nil {
+		dispatch.agentKey = s.guard.agentKey
+	}
+	ctx = context.WithValue(ctx, toolDispatchKey{}, dispatch)
+	defer dispatch.finish()
 	ctx, auditTrace := intercept.WithTrace(ctx, input, approvalHistory(s.Messages()))
 	defer auditTrace.Finish()
 	var reason harness.TerminalReason
@@ -95,7 +104,7 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 			}
 			flush()
 			toolNames[ev.ToolUse.ID] = ev.ToolUse.Name
-			in := string(ev.ToolUse.Input)
+			in := dispatch.begin(ev.ToolUse)
 			lastTool.start(ev.ToolUse.ID, ev.ToolUse.Name, in)
 			auditTrace.Start(ev.ToolUse.ID, ev.ToolUse.Name, ev.ToolUse.Input)
 			rec(db.Activity{Kind: "tool_use", Tool: ev.ToolUse.Name, ToolUseID: ev.ToolUse.ID,
@@ -105,7 +114,7 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 				continue
 			}
 			flush()
-			out := blocksText(ev.ToolResult.Content)
+			out := dispatch.result(ev.ToolResult, blocksText(ev.ToolResult.Content))
 			lastTool.done(ev.ToolResult.ToolUseID)
 			auditTrace.Complete(ev.ToolResult.ToolUseID, out, ev.ToolResult.IsError)
 			rec(db.Activity{Kind: "tool_result", Tool: toolNames[ev.ToolResult.ToolUseID], ToolUseID: ev.ToolResult.ToolUseID,
@@ -129,7 +138,7 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 		case harness.KindResult:
 			if ev.Terminal != nil {
 				if ev.Terminal.Reason != harness.ReasonAbortedStreaming {
-					sidequestion.Finish(ctx, ev.Terminal.Messages)
+					sidequestion.Finish(ctx, toolHistoryForProvider(llm.CompletionRequest{Messages: ev.Terminal.Messages}).Messages)
 				}
 				finalText = ev.Terminal.Text
 				reason = ev.Terminal.Reason

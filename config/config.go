@@ -3,8 +3,10 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -318,7 +320,15 @@ func Load() Config {
 	if err != nil {
 		return c
 	}
-	_ = json.Unmarshal(b, &c)
+	// 容忍 UTF-8 BOM：Windows 上记事本 / PowerShell 5.1 的 `Set-Content -Encoding UTF8`
+	// 都会写出 EF BB BF 前缀，而 encoding/json 遇到 BOM 直接报错。原实现把错误丢掉，
+	// 于是配置文件明明存在、字段也填了，程序却报「未提供 database」—— 排查成本极高，
+	// 而这不是用户的错。
+	b = bytes.TrimPrefix(b, []byte{0xEF, 0xBB, 0xBF})
+	if err := json.Unmarshal(b, &c); err != nil {
+		// 解析失败不能再静默：把原因写进日志，否则现象还是「配置没生效」。
+		log.Printf("[config] %s 解析失败（将按未配置处理）: %v", Path(), err)
+	}
 	return c
 }
 

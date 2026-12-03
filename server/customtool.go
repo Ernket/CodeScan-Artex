@@ -183,9 +183,23 @@ func (s *Server) pgTestCustomTool(w http.ResponseWriter, r *http.Request) {
 const settingPythonInterp = "python_interpreter"
 
 // detectPython finds a python interpreter absolute path (python3 preferred).
+// detectPython returns the first interpreter that is on PATH **and actually runs**.
+//
+// LookPath alone is not enough on Windows: "python3" usually resolves to the Microsoft
+// Store app-execution alias — a 0-byte reparse stub that exits 9009. Returning it means
+// every Python custom tool fails with a meaningless "exit status 9009" for the user,
+// while the platform claims Python is available. Probe with --version (one short-lived
+// process) and fall through to the next candidate.
 func detectPython() string {
 	for _, c := range []string{"python3", "python"} {
-		if p, err := exec.LookPath(c); err == nil {
+		p, err := exec.LookPath(c)
+		if err != nil {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		err = exec.CommandContext(ctx, p, "--version").Run()
+		cancel()
+		if err == nil {
 			return p
 		}
 	}

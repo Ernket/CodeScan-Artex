@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -17,6 +18,65 @@ import (
 	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/norma/llm"
 )
+
+// contentOnlyInterceptTools 是「输入是被写下的正文」而不是「被执行的命令/被发出的请求」
+// 的工具。拦截规则按【序列化的 tool_input】做正则匹配，把这类工具放进去，等于对审计笔记
+// 的正文做内容审查：写 SQL 注入报告必然出现 "DROP TABLE"、写命令注入报告必然出现
+// "rm -rf" —— 都会命中 deny 规则，把本平台最高频的两类发现直接锁死。
+//
+// 代码审计侧只保留只读/本地写工具，没有任何执行与出网能力（见 agent/codeaudit_tools.go
+// 与 codeAuditDeniedTools），所以把它们移出拦截层不会让任何有破坏力的动作漏网。
+var contentOnlyInterceptTools = []string{"Write", "Edit", "MultiEdit"}
+
+// pruneContentInterceptTools 把 contentOnlyInterceptTools 从【持久化的】
+// intercept_enabled_tools 里一次性移除。只改代码默认值不够：老库 settings 表里已经存了
+// 含这三个工具的名单，loadLocked 会优先用它。
+//
+// 幂等：没有该设置（从未保存过）→ 什么都不做（那时生效的是代码默认值）；
+// 已收敛过（flag）→ 直接返回；用户自行添加的其它工具名原样保留。
+func (s *Server) pruneContentInterceptTools() {
+	const flag = "intercept_prune_content_tools_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	raw, ok, err := s.m.pg.GetSetting("intercept_enabled_tools")
+	if err != nil {
+		log.Printf("[intercept] 读取 intercept_enabled_tools 失败: %v", err)
+		return
+	}
+	if !ok {
+		_ = s.m.pg.SetSetting(flag, "true")
+		return // 从未持久化：代码默认值已经不含这三个工具
+	}
+	var cur []string
+	if err := json.Unmarshal([]byte(raw), &cur); err != nil {
+		log.Printf("[intercept] intercept_enabled_tools 不是字符串数组，跳过收敛: %v", err)
+		_ = s.m.pg.SetSetting(flag, "true")
+		return
+	}
+	drop := make(map[string]bool, len(contentOnlyInterceptTools))
+	for _, n := range contentOnlyInterceptTools {
+		drop[n] = true
+	}
+	kept := make([]string, 0, len(cur))
+	removed := 0
+	for _, n := range cur {
+		if drop[n] {
+			removed++
+			continue
+		}
+		kept = append(kept, n)
+	}
+	if removed > 0 {
+		if err := s.m.interceptor.SetEnabledTools(kept); err != nil {
+			log.Printf("[intercept] 收敛 intercept_enabled_tools 失败，留待下次启动重试: %v", err)
+			return
+		}
+		log.Printf("[intercept] 已从拦截层移除 %d 个纯写入工具 %v（余下 %v）：它们的输入是审计笔记正文，"+
+			"按内容匹配会误杀 SQL 注入 / 命令注入报告", removed, contentOnlyInterceptTools, kept)
+	}
+	_ = s.m.pg.SetSetting(flag, "true")
+}
 
 // judgeWorkerLane is the usage-ledger "worker" label for intercept fallback-judge
 // calls, so judge spend can be queried apart from the worker/planner/main lanes.

@@ -329,12 +329,21 @@ type RecordFindingInput struct {
 	TaskID, ExplorationID, IntentID                      int64
 	VulnClass, Name, Severity, Summary, Evidence, Worker string
 	AssetIDs                                             []int64
+	// DedupeKey 是可选的幂等键（由调用方按"漏洞类别 + 证据"算好）。非空时同一任务内
+	// 同键只保留一条漏洞：重复上报返回已有记录（RecordedFinding.Deduped=true），
+	// 并把这次带来的新资产锚点补并进去。
+	DedupeKey string
+	// SeverityRaw 由 RecordFindingTx 填写（模型原始等级，仅在 severity 被收敛时非空），
+	// 调用方不需要设置。
+	SeverityRaw string
 }
 
 type RecordedFinding struct {
 	FindingID int64           `json:"finding_id,string"`
 	NodeID    int64           `json:"finding_node_id,string"`
 	Traffic   *FindingTraffic `json:"traffic"`
+	// Deduped=true 表示本次没有新建漏洞，返回的是已存在的那一条。
+	Deduped bool `json:"deduped,omitempty"`
 }
 
 // ctx 由调用方传入本次事务所用的上下文（而非在内部取 context.Background）：
@@ -361,6 +370,26 @@ func RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput, pre
 			return nil, errors.New("intent_id 必须是本任务的意图（关联任务意图只读）")
 		}
 	}
+	// 收敛等级：severity 是自由文本列，模型可能写 "严重"/"High "/"blocker"。
+	// 列表排序把未知值当 0（见 findings.go 的 ORDER BY CASE），不收敛就等于让乱填的
+	// 高危漏洞沉到报告末尾。原始值留在 severity_raw 里备查。
+	in.Severity, in.SeverityRaw = NormalizeSeverity(in.Severity)
+	// 幂等：同一任务 + 同一 DedupeKey 只留一条漏洞。重复上报不新建节点、不再发推送，
+	// 但会把这次带来的新资产锚点补并进去（同一缺陷在更多接口可达时，覆盖面不会因为
+	// 被判定为重复而缩小）。
+	if key := strings.TrimSpace(in.DedupeKey); key != "" {
+		existing, hit, err := findingByDedupeKeyTx(tx, in.TaskID, key)
+		if err != nil {
+			return nil, err
+		}
+		if hit {
+			if err := mergeFindingAssetsTx(tx, existing.FindingID, existing.NodeID, in.AssetIDs); err != nil {
+				return nil, err
+			}
+			existing.Deduped = true
+			return existing, nil
+		}
+	}
 	payload, _ := json.Marshal(map[string]any{"vulnclass": in.VulnClass, "name": in.Name, "severity": in.Severity, "summary": in.Summary, "evidence": map[string]any{"by": in.Worker, "poc": in.Evidence}})
 	out := &RecordedFinding{}
 	if err := tx.QueryRow(`INSERT INTO exploration_nodes(exploration_id,kind,payload,priority,state,origin)
@@ -382,8 +411,14 @@ VALUES($1,'finding',$2,9,'confirmed',$3) RETURNING id`, in.ExplorationID, string
 		assets = []int64{}
 	}
 	raw, _ := json.Marshal(assets)
-	if err := tx.QueryRow(`INSERT INTO findings(task_id,node_id,vulnclass,name,severity,summary,evidence,worker,asset_ids)
-VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`, in.TaskID, out.NodeID, in.VulnClass, in.Name, in.Severity, in.Summary, in.Evidence, in.Worker, string(raw)).Scan(&out.FindingID); err != nil {
+	if err := tx.QueryRow(`INSERT INTO findings(task_id,node_id,vulnclass,name,severity,severity_raw,summary,evidence,worker,asset_ids,dedupe_key)
+VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,$10,NULLIF($11,'')) RETURNING id`, in.TaskID, out.NodeID, in.VulnClass, in.Name, in.Severity, in.SeverityRaw, in.Summary, in.Evidence, in.Worker, string(raw), strings.TrimSpace(in.DedupeKey)).Scan(&out.FindingID); err != nil {
+		// 并发下同一键会撞唯一索引（idx_findings_dedupe）。整个事务（含刚建的节点）随之
+		// 回滚，不留半条记录；调用方拿到明确原因，可用 list_findings 确认已有那条。
+		if strings.Contains(err.Error(), "idx_findings_dedupe") {
+			return nil, fmt.Errorf("同一漏洞正在被并发上报（dedupe_key=%s），本次未新建；请用 list_findings 确认已有记录后再决定是否补充材料",
+				strings.TrimSpace(in.DedupeKey))
+		}
 		return nil, err
 	}
 	// 在**同一事务**里登记一条推送事件：提交即保证「漏洞落库」与「推送任务存在」
@@ -405,6 +440,80 @@ VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`, in.TaskID, out.NodeI
 	var err error
 	out.Traffic, err = FindingTrafficTx(tx, out.FindingID)
 	return out, err
+}
+
+// findingByDedupeKeyTx looks up an existing finding by (task, dedupe key) inside the
+// caller's transaction. task_id may be NULL (orphan findings), so the comparison is
+// NULL-safe via IS NOT DISTINCT FROM.
+func findingByDedupeKeyTx(tx *sql.Tx, taskID int64, key string) (*RecordedFinding, bool, error) {
+	if strings.TrimSpace(key) == "" {
+		return nil, false, nil
+	}
+	var out RecordedFinding
+	err := tx.QueryRow(`
+SELECT id, COALESCE(node_id,0) FROM findings
+WHERE task_id IS NOT DISTINCT FROM NULLIF($1,0) AND dedupe_key = $2`, taskID, key).Scan(&out.FindingID, &out.NodeID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	return &out, true, nil
+}
+
+// mergeFindingAssetsTx folds this submission's asset ids into an existing finding:
+// the same defect reachable on more endpoints should widen the finding's coverage,
+// not create a second finding. Anchors are added to the finding's graph node too so
+// coverage/资产覆盖图 stay consistent with findings.asset_ids.
+func mergeFindingAssetsTx(tx *sql.Tx, findingID, nodeID int64, add []int64) error {
+	if len(add) == 0 || findingID <= 0 {
+		return nil
+	}
+	var raw []byte
+	if err := tx.QueryRow(`SELECT asset_ids FROM findings WHERE id=$1`, findingID).Scan(&raw); err != nil {
+		return err
+	}
+	merged := map[int64]bool{}
+	var ordered []int64
+	if len(raw) > 0 {
+		var cur []int64
+		if err := json.Unmarshal(raw, &cur); err == nil {
+			for _, id := range cur {
+				if !merged[id] {
+					merged[id] = true
+					ordered = append(ordered, id)
+				}
+			}
+		}
+	}
+	var fresh []int64
+	for _, id := range add {
+		if id <= 0 || merged[id] {
+			continue
+		}
+		merged[id] = true
+		ordered = append(ordered, id)
+		fresh = append(fresh, id)
+	}
+	if len(fresh) == 0 {
+		return nil
+	}
+	out, err := json.Marshal(ordered)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE findings SET asset_ids=$2::jsonb WHERE id=$1`, findingID, string(out)); err != nil {
+		return err
+	}
+	if nodeID > 0 {
+		for _, id := range fresh {
+			if _, err := tx.Exec(`INSERT INTO exploration_anchors(node_id,asset_id) VALUES($1,$2) ON CONFLICT DO NOTHING`, nodeID, id); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // RecordFinding is the atomic legacy/no-recorder path used by tools and tests.

@@ -88,7 +88,7 @@ func TestFindingGroupsReturnsTaskBucketsAndNormalizesPagination(t *testing.T) {
 	request := httptest.NewRequest(http.MethodGet,
 		"/api/exploration/findings/groups?vulnclass="+marker+"&sort=severity&page=1&limit=1", nil)
 	recorder := httptest.NewRecorder()
-	s.findingGroups(recorder, request)
+	s.findingGroups(recorder, deepenAsAdmin(request))
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("groups status=%d body=%s", recorder.Code, recorder.Body.String())
 	}
@@ -113,7 +113,7 @@ func TestFindingGroupsReturnsTaskBucketsAndNormalizesPagination(t *testing.T) {
 	request = httptest.NewRequest(http.MethodGet,
 		"/api/exploration/findings/groups?vulnclass="+marker+"&q=finding+2&page=1&limit=10", nil)
 	recorder = httptest.NewRecorder()
-	s.findingGroups(recorder, request)
+	s.findingGroups(recorder, deepenAsAdmin(request))
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("searched groups status=%d body=%s", recorder.Code, recorder.Body.String())
 	}
@@ -135,7 +135,7 @@ func TestFindingGroupsReturnsTaskBucketsAndNormalizesPagination(t *testing.T) {
 	request = httptest.NewRequest(http.MethodGet,
 		"/api/exploration/findings/groups?vulnclass="+marker+"&page=-4&limit=0", nil)
 	recorder = httptest.NewRecorder()
-	s.findingGroups(recorder, request)
+	s.findingGroups(recorder, deepenAsAdmin(request))
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("normalized groups status=%d body=%s", recorder.Code, recorder.Body.String())
 	}

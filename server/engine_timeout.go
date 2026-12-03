@@ -234,7 +234,9 @@ func (e *Engine) runFinalPlannerRound(ctx context.Context, t *Task) (met bool) {
 		return false
 	}
 	planner, _ := e.snapshotFor(t)
-	for planner == nil {
+	// Ready() 而不是 == nil：解析器可能给回一个零值 Planner（测试桩 / failover 路径），
+	// 那种 planner 一进 Plan 就会在 SDK 里对 nil provider 解引用。
+	for !planner.Ready() {
 		if sleepCtx(ctx, deadlinePollInterval) {
 			return false
 		}

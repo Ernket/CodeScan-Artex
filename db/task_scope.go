@@ -275,7 +275,13 @@ type CoverageByType struct {
 
 // Coverage is a task's rough asset test coverage — a reference figure for the agent,
 // NOT a precise metric. Denominator = assets matching any active task_scope row;
-// Tested = those anchored to at least one fact node in the exploration.
+// Tested = those anchored to at least one fact/finding node in the exploration.
+//
+// Routes* is a DIFFERENT metric and deliberately independent of what the agent wrote:
+// RoutesExpected comes from the generated source index (candidate entrypoints found by
+// regex in the code), RoutesRegistered is how many endpoint assets are in scope. That
+// pair answers "did we even look at every interface?", which the asset-based pct cannot:
+// a missed controller shrinks the asset denominator too, so pct stays healthy.
 type Coverage struct {
 	Enabled     bool             `json:"enabled"`     // 资产覆盖度功能是否开启；false 时其余字段为零值
 	ScopeRows   int              `json:"scope_rows"`  // 0 → 范围未锚定
@@ -283,6 +289,16 @@ type Coverage struct {
 	Tested      int              `json:"tested"`      // 已测(约)
 	Pct         *float64         `json:"pct"`         // 覆盖度；分母 0 时 null
 	ByType      []CoverageByType `json:"by_type"`     // 按资产类型的 总数/已测
+
+	// 接口对账（独立分母）。RoutesExpected=0 表示该任务还没建源码索引。
+	RoutesExpected   int      `json:"routes_expected"`
+	RoutesRegistered int      `json:"routes_registered"`
+	RoutePct         *float64 `json:"route_pct"` // 分母 0 时 null
+
+	// RoutesOverflow 是 registered - expected 的正数部分：>0 说明"已登记接口数超过索引
+	// 识别到的路由数"（历史资产 / 模板化合并 / 索引被截断）。它不影响 RoutePct（已封顶
+	// 1.0），但必须让上层看见，否则一个 300% 的对账率会被当成"覆盖得非常好"。
+	RoutesOverflow int `json:"routes_overflow,omitempty"`
 }
 
 // CoverageEnabled reports whether a task has the asset-coverage feature turned on
@@ -316,11 +332,13 @@ target AS (
        ))
   )
 ),
+-- tested = 已被审过的资产（fact 或 finding 锚点）。与 contextCoverageCTE 保持同一口径：
+-- 只认 fact 会让「报出漏洞」反而拉低覆盖率（finding 锚点在分母里、不在分子里）。
 tested AS (
   SELECT DISTINCT ea.asset_id
   FROM exploration_anchors ea
   JOIN exploration_nodes en ON en.id = ea.node_id
-  WHERE en.exploration_id = $2 AND en.kind = 'fact'
+  WHERE en.exploration_id = $2 AND en.kind IN ('fact','finding')
 )`
 
 // TaskCoverage computes rough per-type coverage for a task. taskID indexes

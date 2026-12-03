@@ -119,6 +119,10 @@ type assetInputItem struct {
 	// Permission 是接口所需权限（代码审计核心产出）：公开/注册用户/登录用户/管理员权限/
 	// 内部接口/其他。endpoint 可选，但强烈建议填。
 	Permission string `json:"permission"`
+	// File / Line 是接口在被测源码中的位置（endpoint 可选）。代码审计的每条结论都要能回到
+	// 源码，这两个字段以前只写在提示词里、schema 里没有，填了会被静默丢弃。
+	File string `json:"file"`
+	Line int    `json:"line"`
 }
 
 // insertAssets is the unified insert_assets agent tool.
@@ -127,7 +131,7 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 		"insert_assets",
 		"批量登记新发现的资产，一次可混合多种类型（type 见枚举）。\n"+
 			"各类型必填字段：root_domain→domain；ip→ip（须为 IPv4/IPv6，非主机名）；subdomain→domain；app→app_name；service(HTTP)→url；service(非HTTP)→service_name+port（ip/domain 至少填一个）；endpoint→url+method。其余字段含义见各自说明。\n"+
-			"代码审计场景下最常用的类型是 endpoint（接口）：url 填接口路径（如 /api/user/register），method 填 HTTP 方法，params 填参数，permission 填该接口【所需权限】（公开/注册用户/登录用户/管理员权限/内部接口/其他）——权限判定是审计的核心产出，请尽量填。\n"+
+			"代码审计场景下最常用的类型是 endpoint（接口）：url 填接口路径（如 /api/user/register），method 填 HTTP 方法，params 填参数，permission 填该接口【所需权限】（公开/注册用户/登录用户/管理员权限/内部接口/其他）——权限判定是审计的核心产出，请尽量填；同时用 file/line 标注它在源码里的位置，这是接口与代码之间唯一的机读桥。\n"+
 			"auth/technologies/params 为追加合并(append)，不覆盖原值。\n"+
 			"返回：{results:[{index,id,type}], errors:[{index,error}]}",
 		obj(map[string]any{
@@ -202,6 +206,8 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 						"items":       map[string]any{"type": "object"},
 					},
 					"permission": str("接口所需权限（endpoint 建议填）：公开/注册用户/登录用户/管理员权限/内部接口/其他。依据是源码里的鉴权注解、路由分组、中间件或网关配置；判定依据写在 finding 证据里"),
+					"file":       str("接口在被测源码中的文件路径（endpoint 建议填），如 src/main/java/com/x/UserController.java"),
+					"line":       intp("接口在该文件中的行号（endpoint 建议填，与 file 配套）"),
 				}, "type"),
 			},
 		}, "assets"),
@@ -212,8 +218,8 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 			var a struct {
 				Assets []assetInputItem `json:"assets"`
 			}
-			if err := json.Unmarshal(in, &a); err != nil {
-				return actool.Errorf("invalid input: " + err.Error()), nil
+			if res, ok := decodeToolArgs("insert_assets", in, &a); !ok {
+				return res, nil
 			}
 			// task_id 由程序权威赋值(worker: SetTaskID)，不接受模型传入——避免模型漏传/错传
 			// 导致资产未归任务或归错任务。无任务上下文的调用方(auto/pentest/chat)其 t.taskID=0。
@@ -332,6 +338,8 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 						Permission: item.Permission,
 						IP:         item.ServiceIP,
 						TaskID:     taskID,
+						SourceFile: item.File,
+						SourceLine: item.Line,
 					})
 
 				default:
@@ -404,8 +412,8 @@ func (t *ToolSet) addCompanyScope() actool.CoreTool {
 				Reason  string `json:"reason"`
 				Logo    string `json:"logo"`
 			}
-			if err := json.Unmarshal(in, &a); err != nil {
-				return actool.Errorf(err.Error()), nil
+			if res, ok := decodeToolArgs("add_company_scope", in, &a); !ok {
+				return res, nil
 			}
 			if strings.TrimSpace(a.Company) == "" {
 				return actool.Errorf("company 不能为空"), nil
@@ -464,7 +472,9 @@ func (t *ToolSet) addTaskScope() actool.CoreTool {
 				scopeEntry              // 单条模式
 				Reason     string       `json:"reason"`
 			}
-			_ = json.Unmarshal(in, &a)
+			if res, ok := decodeToolArgs("add_task_scope", in, &a); !ok {
+				return res, nil
+			}
 			items := a.Entries
 			if len(items) == 0 {
 				items = []scopeEntry{a.scopeEntry}
@@ -513,7 +523,9 @@ func (t *ToolSet) listUntestedAssets() actool.CoreTool {
 				Page     int    `json:"page"`
 				PageSize int    `json:"page_size"`
 			}
-			_ = json.Unmarshal(in, &a)
+			if res, ok := decodeToolArgs("list_untested_assets", in, &a); !ok {
+				return res, nil
+			}
 			if a.Page <= 0 {
 				a.Page = 1
 			}
@@ -546,7 +558,7 @@ func (t *ToolSet) listAssets() actool.CoreTool {
 			"type":   str("资产类型过滤：root_domain|ip|subdomain|app|service|endpoint（独立字段，可与 dsl 叠加；单独 type 不足以查询，仍需 dsl）"),
 			"id":     intp("直接按单个资产 id 取（可选，与 dsl/type 互斥）"),
 			"ids":    map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "直接按多个资产 id 取（可选，与 dsl/type 互斥）"},
-			"limit":  intp("返回上限，默认 10（可选）"),
+			"limit":  intp("返回上限，默认 10，最大 200（可选）；返回里的 total / has_more 告诉你还有多少没看"),
 			"offset": intp("分页偏移，默认 0（可选）"),
 		}),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
@@ -561,9 +573,16 @@ func (t *ToolSet) listAssets() actool.CoreTool {
 				Limit  int     `json:"limit"`
 				Offset int     `json:"offset"`
 			}
-			_ = json.Unmarshal(in, &a)
+			if res, ok := decodeToolArgs("list_assets", in, &a); !ok {
+				return res, nil
+			}
 			if a.Limit <= 0 {
 				a.Limit = 10
+			}
+			// 上限 200：再大也只会被工具的 30000 字符输出预算截掉，不如让模型自己翻页，
+			// 并且明确告知还有多少没看（total / has_more）。
+			if a.Limit > 200 {
+				a.Limit = 200
 			}
 
 			var assets []*db.Asset
@@ -581,10 +600,18 @@ func (t *ToolSet) listAssets() actool.CoreTool {
 			if err != nil {
 				return actool.Errorf("DSL 错误: " + err.Error()), nil
 			}
-			return jsonResult(map[string]any{
+			out := map[string]any{
 				"count":  len(assets),
 				"assets": assets,
-			})
+			}
+			// total 只对 DSL 查询有意义（id/ids 直取时 count 就是总数）。
+			if a.DSL != "" {
+				if total, cerr := t.as.CountDSLInScope(a.DSL, a.Type, t.taskID); cerr == nil {
+					out["total"] = total
+					out["has_more"] = a.Offset+len(assets) < total
+				}
+			}
+			return jsonResult(out)
 		},
 	)
 }
@@ -606,7 +633,9 @@ func (t *ToolSet) listCompanies() actool.CoreTool {
 			var a struct {
 				Search string `json:"search"`
 			}
-			_ = json.Unmarshal(in, &a)
+			if res, ok := decodeToolArgs("list_companies", in, &a); !ok {
+				return res, nil
+			}
 			cos, err := t.cs.ListCompanies()
 			if err != nil {
 				return actool.Errorf("查询公司失败: " + err.Error()), nil
@@ -652,6 +681,10 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		// list_findings 保留：报漏洞前先查本任务已确认漏洞，避免重复上报同一漏洞。
 		t.listFindings(),
 		t.addFinding(), t.recordFact(),
+		// attach_retest_packet：把一份推演报文单独挂到已登记的漏洞上。存在的唯一目的是
+		// 让「主结论」与「大体量报文」分成两次调用——报文里带完整 HTTP 请求/响应正文时，
+		// 塞进 report_finding 会让单次参数过大（正是第 2 轮见过的截断形态）。
+		t.attachRetestPacket(),
 		// asset management (handlers guard nil store internally)。
 		// add_company_scope 不给 worker：定义企业资产范围属规划/主控/Auto 的职责，worker 只执行探索。
 		t.insertAssets(), t.listAssets(),

@@ -63,6 +63,9 @@ func findingWorkflowTools(agentKey string, tools []actool.CoreTool) ([]actool.Co
 				var schema map[string]any
 				if json.Unmarshal(raw, &schema) == nil {
 					stripTrafficParameters(schema)
+					if tool.Name() == "report_finding" {
+						RelaxInlinePacketRequirements(schema)
+					}
 					tool = DecorateTool(tool, tool.Description(), schema)
 				}
 			}

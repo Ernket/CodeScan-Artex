@@ -1,35 +1,20 @@
 package evidence
 
 import (
-	"context"
 	"os"
 	"testing"
 
-	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/internal/testdb"
 )
 
-// Initialize an explicitly configured fresh database before taking the same
-// suite lock as db, agent and server. Hold it on one pinned connection.
+// TestMain gives this package its own PostgreSQL database (see internal/testdb) so a
+// `go test ./...` run does not make db/agent/server/evidence tests contend for one
+// database. Previously these packages serialized on a shared advisory lock, which made
+// the suite slow and sensitive to what other packages had written.
 func TestMain(m *testing.M) {
-	if os.Getenv("ARTEX_PG_DSN") == "" {
-		os.Exit(m.Run())
+	if _, err := testdb.Isolate("evidence"); err != nil {
+		println(err.Error())
+		os.Exit(1)
 	}
-	os.Exit(runEvidenceSuite(m))
-}
-func runEvidenceSuite(m *testing.M) int {
-	pg, err := db.Open(os.Getenv("ARTEX_PG_DSN"))
-	if err != nil {
-		panic(err)
-	}
-	defer pg.Close()
-	conn, err := pg.Conn(context.Background())
-	if err != nil {
-		panic(err)
-	}
-	defer conn.Close()
-	if _, err = conn.ExecContext(context.Background(), `SELECT pg_advisory_lock(7337741002)`); err != nil {
-		panic(err)
-	}
-	defer conn.ExecContext(context.Background(), `SELECT pg_advisory_unlock(7337741002)`)
-	return m.Run()
+	os.Exit(m.Run())
 }

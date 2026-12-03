@@ -543,6 +543,22 @@ func (s *Server) taskRuntimeAvailable(t *Task, agentKeys ...string) bool {
 	return true
 }
 
+// notifyTaskByID nudges the task's planner by its live *Task instance. Used by
+// callbacks that outlive the task object they were built for (e.g. a cached agent
+// bundle), so they must re-resolve the current Task rather than close over it.
+// Task.Notify is non-blocking, so this is safe to call from any goroutine.
+func (s *Server) notifyTaskByID(id string) {
+	if s == nil || s.m == nil || id == "" {
+		return
+	}
+	s.m.mu.RLock()
+	t := s.m.tasks[id]
+	s.m.mu.RUnlock()
+	if t != nil {
+		t.Notify()
+	}
+}
+
 func (s *Server) invalidateTaskAgents() {
 	s.taskAgentMu.Lock()
 	s.taskAgents = map[string]*taskAgentBundle{}
@@ -571,6 +587,10 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	wk.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	wk.SetWebSearch(s.webSearchFor("worker"))
 	wk.SetConstraintInject(s.constraintInjectWorker) // 操作约束注入 worker(可配置,默认开)
+	// record_fact 的通用唤醒：每次调用都按 taskID 现取 Task，避免 bundle 缓存里绑到
+	// 已被替换的 *Task 实例（Task 的 notify channel 是实例字段）。Notify 本身是
+	// cap=1 + debounce，这里的多一次唤醒不会放大 LLM 调用。
+	wk.SetNotify(func() { s.notifyTaskByID(t.ID) })
 	pl := agent.NewPlanner(plannerRuntime, "task-router", s.m.dir, tx, plannerRuntime.CompactionWindow(), s.agentMaxTurns("planner"))
 	pl.SetFindingRecorder(s.evidenceStore())
 	pl.SetCompactionWindowResolver(plannerRuntime.CompactionWindow)

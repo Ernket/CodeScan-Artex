@@ -31,8 +31,11 @@ func TestReportFindingOptionalTrafficWithoutCapture(t *testing.T) {
 	ts.SetFindingRecorder(evidence.New(d, nil, t.TempDir()))
 	notices := 0
 	ts.notifyFinding = func(int64, string) { notices++ }
-	for _, refs := range []string{"", `,"traffic_refs":[]`, `,"traffic_refs":null`} {
-		res, err := ts.addFinding().Call(t.Context(), json.RawMessage(`{"vulnclass":"TCP","severity":"low","summary":"verified TCP fixture","evidence":"command output proves the finding"`+refs+`}`), nil)
+	for i, refs := range []string{"", `,"traffic_refs":[]`, `,"traffic_refs":null`} {
+		// 每次上报带不同的 evidence：同一任务里「同类别 + 同证据」会被幂等去重（见
+		// findingDedupeKey），而本用例要验的是 traffic_refs 的三种写法都能被接受。
+		evidence := fmt.Sprintf("command output proves the finding #%d", i)
+		res, err := ts.addFinding().Call(t.Context(), json.RawMessage(`{"vulnclass":"TCP","severity":"low","summary":"verified TCP fixture","evidence":"`+evidence+`"`+refs+`}`), nil)
 		if err != nil || !strings.HasPrefix(res.Flatten(), "finding recorded: ") {
 			t.Fatalf("optional traffic rejected: %v %s", err, res.Flatten())
 		}
@@ -41,7 +44,7 @@ func TestReportFindingOptionalTrafficWithoutCapture(t *testing.T) {
 			t.Fatal(err)
 		}
 		f, err := d.GetFinding(out.FindingID)
-		if err != nil || f == nil || len(out.Traffic.Bindings) != 0 || f.Evidence != "command output proves the finding" {
+		if err != nil || f == nil || len(out.Traffic.Bindings) != 0 || f.Evidence != evidence {
 			t.Fatalf("lost non-HTTP evidence: %+v %v", f, err)
 		}
 	}
@@ -78,14 +81,14 @@ func TestReportFindingAtomicContract(t *testing.T) {
 		return res.Flatten()
 	}
 	ts.SetFindingRecorder(failingFindingRecorder{})
-	if got := call(`{"vulnclass":"TEST","summary":"fail","severity":"low","traffic_refs":[{"traffic_id":"x"}]}`); !strings.Contains(got, "persistence failed") {
+	if got := call(`{"vulnclass":"TEST","summary":"fail","severity":"low","evidence":"src/A.java:1","traffic_refs":[{"traffic_id":"x"}]}`); !strings.Contains(got, "persistence failed") {
 		t.Fatal(got)
 	}
 	if notices != 0 || ts.writes.Findings != 0 {
 		t.Fatal("notified before commit")
 	}
 	ts.SetFindingRecorder(nil)
-	got := call(`{"vulnclass":"TEST","summary":"legacy report","severity":"low"}`)
+	got := call(`{"vulnclass":"TEST","summary":"legacy report","severity":"low","evidence":"src/A.java:2"}`)
 	lines := strings.SplitN(got, "\n", 2)
 	if len(lines) != 2 {
 		t.Fatal(got)
@@ -103,7 +106,7 @@ func TestReportFindingAtomicContract(t *testing.T) {
 	}
 	// 带 traffic_refs 的上报不再因「流量未登记」失败：该参数已从契约里移除，
 	// 传了也被忽略（不会写入任何绑定），漏洞本身照常落库。
-	got = call(`{"vulnclass":"TEST","summary":"traffic refs ignored","severity":"low","traffic_refs":[{"traffic_id":"x"}]}`)
+	got = call(`{"vulnclass":"TEST","summary":"traffic refs ignored","severity":"low","evidence":"src/A.java:3","traffic_refs":[{"traffic_id":"x"}]}`)
 	if !strings.HasPrefix(got, "finding recorded: ") {
 		t.Fatalf("traffic_refs 应被忽略而不是拒绝: %s", got)
 	}

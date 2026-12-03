@@ -315,7 +315,7 @@ func TestInsertAssetsMixedBatch(t *testing.T) {
 		domain IN ('batch-sub.batch-test.org','batch-test.org') OR
 		ip='55.66.77.88' OR
 		url='https://batch-test.org/api' OR
-		(type='endpoint' AND url='https://batch-test.org/api/users')`)
+		(type='endpoint' AND url='/api/users')`)
 
 	out := callInsertAssets(t, ts, map[string]any{
 		"assets": []any{
@@ -351,7 +351,10 @@ func TestInsertAssetsMixedBatch(t *testing.T) {
 		case "service":
 			d.QueryRow(`SELECT COUNT(*) FROM assets WHERE type=$1 AND url='https://batch-test.org/api'`, typ).Scan(&cnt)
 		case "endpoint":
-			d.QueryRow(`SELECT COUNT(*) FROM assets WHERE type=$1 AND url='https://batch-test.org/api/users'`, typ).Scan(&cnt)
+			// endpoint 的 url 会被 NormalizeEndpointURL 归一成「只有路径」的形式
+			// （去协议/主机/查询串、参数模板化），(url, method) 才是它的唯一键。
+			// 绝对地址只是登记时的一种写法，不该成为去重键的一部分。
+			d.QueryRow(`SELECT COUNT(*) FROM assets WHERE type=$1 AND url='/api/users' AND method='GET'`, typ).Scan(&cnt)
 		}
 		if cnt != 1 {
 			t.Errorf("mixed batch: %s not found in DB", typ)

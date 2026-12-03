@@ -58,9 +58,13 @@ func (d *DB) ListActiveFindingRetests(ctx context.Context, scope FindingScope) (
 	conds := []string{"r.status IN ('pending','running')", "r.conversation_id IS NOT NULL"}
 	args := []any{}
 	conds, args = scope.apply(conds, args)
+	// LEFT JOIN tasks：findings.task_id 是 ON DELETE SET NULL 的，任务被删（或漏洞从未
+	// 关联任务）后 task_id 为 NULL。INNER JOIN 会让这类复核对【管理员】也彻底消失
+	// （全平台视图本该看得见）；而按部门/账号收敛时 t.* 为 NULL 使 scope 条件恒不成立，
+	// 所以改成 LEFT JOIN 不会把任何行泄漏给受限账号。
 	rows, err := d.QueryContext(ctx, `SELECT r.id, r.finding_id, r.conversation_id, r.status FROM finding_retests r
 	JOIN findings f ON f.id = r.finding_id
-	JOIN tasks t ON t.id = f.task_id
+	LEFT JOIN tasks t ON t.id = f.task_id
 	WHERE `+strings.Join(conds, " AND ")+` ORDER BY r.id`, args...)
 	if err != nil {
 		return nil, err

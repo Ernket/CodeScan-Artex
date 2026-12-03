@@ -80,13 +80,40 @@ func TestShellQuote(t *testing.T) {
 	}
 }
 
+// workingPythonInterpreter returns the first interpreter that is on PATH *and* actually
+// runs. LookPath alone is not enough on Windows: "python3" commonly resolves to the
+// Microsoft Store app-execution alias, a 0-byte reparse stub that exits 9009. Probing
+// --version costs one process and turns a confusing failure into an honest skip (or
+// falls through to a real "python").
+func workingPythonInterpreter() (string, bool) {
+	for _, name := range []string{"python3", "python"} {
+		p, err := exec.LookPath(name)
+		if err != nil {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		err = exec.CommandContext(ctx, p, "--version").Run()
+		cancel()
+		if err == nil {
+			return p, true
+		}
+	}
+	return "", false
+}
+
 // TestExecPython runs a real Python script end-to-end: it must read params from
 // stdin JSON and the mirrored env var, then print — verifying the whole script
-// param-passing path. Skips if no python3.
+// param-passing path.
+//
+// Interpreter discovery is deliberately more careful than LookPath alone: on Windows
+// "python3" usually resolves to the Microsoft Store app-execution alias, which EXISTS
+// on PATH but exits 9009 when run. A plain LookPath therefore selects a broken shim and
+// the test fails with "output missing ... exit status 9009" instead of testing anything.
+// Probe each candidate by actually running --version, and skip honestly when none works.
 func TestExecPython(t *testing.T) {
-	interp, err := exec.LookPath("python3")
-	if err != nil {
-		t.Skip("python3 unavailable")
+	interp, ok := workingPythonInterpreter()
+	if !ok {
+		t.Skip("no usable python interpreter (python3/python)")
 	}
 	code := `import json,sys,os
 a = json.load(sys.stdin)

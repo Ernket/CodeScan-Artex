@@ -216,6 +216,92 @@ VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
 	return id, tx.Commit()
 }
 
+// FindingAssetIDsOwned returns the asset ids a finding was reported against, and
+// whether that finding belongs to THIS exploration (ownership check for write paths
+// like attach_retest_packet, where the id comes straight from the model).
+func (s *ExplorationStore) FindingAssetIDsOwned(findingID int64) (assetIDs []int64, owned bool, err error) {
+	if findingID <= 0 {
+		return nil, false, nil
+	}
+	var raw []byte
+	err = s.db.QueryRow(`
+SELECT f.asset_ids
+FROM findings f
+JOIN exploration_nodes n ON n.id = f.node_id
+WHERE f.id = $1 AND n.exploration_id = $2`, findingID, s.expID).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	var ids []int64
+	if len(raw) > 0 {
+		if uerr := json.Unmarshal(raw, &ids); uerr != nil {
+			// asset_ids 坏掉不该让调用方失败：按"没有锚定接口"处理，校验会退化为
+			// 「未指定接口」并给出警告。
+			return nil, true, nil
+		}
+	}
+	return ids, true, nil
+}
+
+// AddFactDeduped inserts a fact node, or returns the existing one when dedupeKey
+// already exists for this exploration.
+//
+// 为什么需要：worker 提示词要求"只写增量"，但这只是提示词纪律。真实运行里同一份
+// 结论会被反复提交（重试、上下文回放、同一意图被重复领取），于是图里长出多条一模
+// 一样的 fact——既膨胀上下文，又让"覆盖度/写回量"虚高。dedupeKey 由调用方按
+// （意图 + 摘要 + 证据）算好，服务端只负责"同一个键只留一行"。
+//
+// 语义边界：
+//   - dedupeKey 为空 = 不去重（其它节点类型与历史行为完全不变）；
+//   - 命中已有行时**不新建节点**，但会把本次的锚点补并上去（覆盖率不因去重而变差）；
+//   - 唯一性由部分唯一索引兜底（并发两个 worker 同时提交也只会留下一行）。
+func (s *ExplorationStore) AddFactDeduped(payload map[string]any, priority int, state, origin string, anchors []int64, dedupeKey string) (id int64, deduped bool, err error) {
+	if dedupeKey == "" {
+		id, err = s.AddNode(KindFact, payload, priority, state, origin, anchors)
+		return id, false, err
+	}
+	raw, _ := json.Marshal(payload)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, false, err
+	}
+	defer tx.Rollback()
+
+	err = tx.QueryRow(`
+INSERT INTO exploration_nodes(exploration_id, kind, payload, priority, state, origin, dedupe_key)
+VALUES ($1, $2, $3, $4, $5, $6, $7)
+ON CONFLICT (exploration_id, dedupe_key) WHERE dedupe_key IS NOT NULL AND dedupe_key <> ''
+DO NOTHING
+RETURNING id`,
+		s.expID, KindFact, string(raw), priority, state, origin, dedupeKey).Scan(&id)
+	switch {
+	case err == nil:
+		deduped = false
+	case errors.Is(err, sql.ErrNoRows):
+		// 已有同一份结论：取它的 id，不新建节点。
+		if err := tx.QueryRow(`SELECT id FROM exploration_nodes WHERE exploration_id=$1 AND dedupe_key=$2`,
+			s.expID, dedupeKey).Scan(&id); err != nil {
+			return 0, false, err
+		}
+		deduped = true
+	default:
+		return 0, false, err
+	}
+	// 锚点对两种情形都补并：同一结论这次可能带来了新的接口归属。
+	for _, a := range anchors {
+		if _, err := tx.Exec(`INSERT INTO exploration_anchors(node_id, asset_id) VALUES ($1,$2) ON CONFLICT DO NOTHING`, id, a); err != nil {
+			return 0, false, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, false, err
+	}
+	return id, deduped, nil
+}
+
 // AddIntent is a convenience: an open intent.
 func (s *ExplorationStore) AddIntent(payload map[string]any, priority int, anchors []int64, origin string) (int64, error) {
 	if origin == "" {

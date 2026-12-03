@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -122,5 +123,29 @@ func TestGitHubSettingsDefaultsAndEnv(t *testing.T) {
 	t.Setenv("ARTEX_GITHUB_IMPORT", "on")
 	if GitHubSettings().Disabled {
 		t.Error("on 不该判定为关闭")
+	}
+}
+
+// TestLoadToleratesUTF8BOM pins a Windows-specific footgun: 记事本 / PowerShell 5.1 的
+// `Set-Content -Encoding UTF8` 会写出 EF BB BF 前缀，而 encoding/json 遇到 BOM 直接报错。
+// 原实现把错误丢掉，于是"配置文件在、字段也填了"，程序却报「未提供 database」。
+// 打包冒烟测试正是踩到这个坑才发现的。
+func TestLoadToleratesUTF8BOM(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	body := `{"database":{"host":"127.0.0.1","port":5433,"user":"artex","password":"p","dbname":"artex"}}`
+	withBOM := append([]byte{0xEF, 0xBB, 0xBF}, []byte(body)...)
+	if err := os.WriteFile(cfgPath, withBOM, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ARTEX_CONFIG", cfgPath)
+	t.Setenv("ARTEX_PG_DSN", "") // 确保走配置文件分支
+
+	dsn, source, err := PostgresDSN()
+	if err != nil {
+		t.Fatalf("带 BOM 的 config.json 应该能读: %v", err)
+	}
+	if !strings.Contains(dsn, "5433") || !strings.Contains(dsn, "artex") {
+		t.Fatalf("dsn=%q 未反映配置内容（source=%s）", dsn, source)
 	}
 }

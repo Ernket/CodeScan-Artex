@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -181,7 +183,28 @@ func (s *Server) findingRetestTools() []actool.CoreTool {
 						}
 					}
 				}
-				return jsonResult(map[string]any{"retest": r, "current_constraints": constraints})
+				out := map[string]any{"retest": r, "current_constraints": constraints}
+				// 把"源码在哪"直接交到复核 Agent 手里。
+				//
+				// 复核提示词一直要求"回到源码逐项核对"，但快照里只有漏洞文本与资产，
+				// 会话 CWD 又在 <data>/sessions/conv-N/ —— 源码在 <data>/tasks/<id>/source，
+				// 中间没有任何一处告诉它这个路径。结果是复核退化成"读原证据再复述一遍"。
+				// 这里给绝对路径（而不是相对路径）：会话目录层级会变，绝对路径永远可用。
+				if f != nil && f.TaskID != nil {
+					if task, ok := s.m.Task(strconv.FormatInt(*f.TaskID, 10)); ok {
+						out["task_id"] = *f.TaskID
+						if abs, ok := s.taskSourceAbs(task); ok {
+							out["source_root"] = abs
+							idx := filepath.Join(filepath.Dir(abs), SourceRefDirName, "INDEX.md")
+							if fi, err := os.Stat(idx); err == nil && !fi.IsDir() {
+								out["source_index"] = idx
+							}
+							out["source_hint"] = "核对漏洞必须用 Read/Grep 打开 source_root 下的真实源码：触发路径是否可达、输入是否可控、校验是否缺失、原证据的文件:行号是否真的存在。" +
+								"source_index（若存在）是平台生成的候选入口/鉴权点/Sink 清单，可先看它定位，但它是启发式候选、必须以源码为准。"
+						}
+					}
+				}
+				return jsonResult(out)
 			}),
 		wrTool("record_finding_retest_result", "为当前复核会话保存唯一结论；原漏洞证据与报告保持不变。会话成功结束且结论为 confirmed 时，系统自动把漏洞状态改为「已确认」；refuted 改为「误报」；inconclusive 保留原状态。必须提供基于源码的复核依据，无法确认时写明阻塞原因。",
 			objSchema(map[string]any{
@@ -212,8 +235,8 @@ func (s *Server) findingRetestTools() []actool.CoreTool {
 				"取值必须有源码依据（grounded_refs 用「文件:行号」），无法从源码确定的值写进 assumptions，Cookie / Authorization 等凭证一律写 <占位符>——绝不编造看起来真实的凭证，也不要为了写报文去真正发起请求、连接目标或编译运行代码。"+
 				"报文始终是复测用例、不是证据：修订它不改变漏洞结论，也不能替代 record_finding_retest_result 里的证据。服务端会解析校验，未通过也会保存并标记为不可信。",
 			objSchema(map[string]any{
-				"asset_id": map[string]any{"type": "integer", "description": "这份报文对应哪个接口：传 get_finding_retest_context 快照里 assets 中该接口的 id，必须是本漏洞锚定的接口（对不上的 id 会被拒绝，避免复测打错目标）。"},
-				"raw_request": strParam("完整、可直接粘贴复测的 HTTP/1.1 请求报文：起始行 + Host 等头部 + 空行 + 正文。路径与参数必须与 asset_id 指向的那个接口一致，凭证一律 <占位符>。"),
+				"asset_id":     map[string]any{"type": "integer", "description": "这份报文对应哪个接口：传 get_finding_retest_context 快照里 assets 中该接口的 id，必须是本漏洞锚定的接口（对不上的 id 会被拒绝，避免复测打错目标）。"},
+				"raw_request":  strParam("完整、可直接粘贴复测的 HTTP/1.1 请求报文：起始行 + Host 等头部 + 空行 + 正文。路径与参数必须与 asset_id 指向的那个接口一致，凭证一律 <占位符>。"),
 				"raw_response": strParam("可选：同一请求的预期响应报文（同为推演产物，仅作参考）"),
 				"grounded_refs": map[string]any{"type": "array", "items": map[string]any{"type": "string"},
 					"description": "每条报文取值的源码依据，格式 文件:行号（例如 src/main/java/com/x/UserController.java:88）"},

@@ -96,6 +96,7 @@ import type {
   TokenTotal,
   TokenUsage,
   Tool,
+  ToolUsageStat,
   ToolStat,
   TrafficDetail,
   TrafficEvidenceRef,
@@ -1358,6 +1359,7 @@ export const api = {
 
   // ---- tools (内置工具目录) ----
   tools: () => get<{ tools: Tool[] }>("/tools").then((r) => arr(r.tools)),
+  toolCatalog: () => get<{ tools: Tool[]; uncatalogued_usage?: Record<string, ToolUsageStat> | null }>("/tools"),
   saveTool: (key: string, patch: Pick<Tool, "description" | "schema" | "agents" | "enabled">) =>
     put<{ ok: boolean }>(`/tools/${key}`, patch),
   resetTool: (key: string) => post<{ ok: boolean }>(`/tools/${key}/reset`, {}),

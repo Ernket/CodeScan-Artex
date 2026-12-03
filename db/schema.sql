@@ -75,6 +75,11 @@ CREATE TABLE IF NOT EXISTS assets (
     auth            JSONB[] NOT NULL DEFAULT '{}',
     method          TEXT,
     params          JSONB[] NOT NULL DEFAULT '{}',
+    -- 接口在被测源码里的位置（代码审计专用）。endpoint 的话 url/method 只是接口标识，
+    -- 没有源码坐标就无法把「接口 ↔ 代码 ↔ 漏洞」三方对上账：覆盖率算不到模块、
+    -- 报告贴不上出处、复核也无从回到那一行。空串/0 表示未登记。
+    source_file     TEXT NOT NULL DEFAULT '',
+    source_line     INTEGER NOT NULL DEFAULT 0,
     extra           JSONB   NOT NULL DEFAULT '{}',
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     last_seen       TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -89,6 +94,11 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_av2_service_http ON assets(url) WHERE type 
 CREATE UNIQUE INDEX IF NOT EXISTS uq_av2_service_other
     ON assets(COALESCE(domain,''), COALESCE(ip,''), port, service_name) WHERE type = 'service' AND service_type = 'other';
 CREATE UNIQUE INDEX IF NOT EXISTS uq_av2_endpoint     ON assets(url, method) WHERE type = 'endpoint';
+-- 老库补列：source_file/source_line 是后加的，CREATE TABLE IF NOT EXISTS 不会改已存在的表。
+ALTER TABLE assets ADD COLUMN IF NOT EXISTS source_file TEXT NOT NULL DEFAULT '';
+ALTER TABLE assets ADD COLUMN IF NOT EXISTS source_line INTEGER NOT NULL DEFAULT 0;
+-- 按源码位置反查接口（报告里贴 file:line、复核时定位接口都要用）。
+CREATE INDEX IF NOT EXISTS idx_av2_source_file  ON assets(source_file) WHERE source_file <> '';
 CREATE INDEX IF NOT EXISTS idx_av2_company      ON assets(company_id)       WHERE company_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_av2_company_type ON assets(company_id, type) WHERE company_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_av2_task_ids     ON assets USING GIN(task_ids);
@@ -204,6 +214,9 @@ ALTER TABLE exploration_nodes ADD COLUMN IF NOT EXISTS delete_reason TEXT;
 -- a node most recently went from "has a live downstream branch" to none (NULL = hot).
 ALTER TABLE exploration_nodes ADD COLUMN IF NOT EXISTS content_version  INT    NOT NULL DEFAULT 0;
 ALTER TABLE exploration_nodes ADD COLUMN IF NOT EXISTS cold_since_round BIGINT;
+-- 事实去重键（见 db/exploration.go 的 AddFactDeduped）：由调用方按（意图 + 摘要 + 证据）
+-- 算好，同键只保留一行。历史行为 NULL，不回填，也不影响其它节点类型。
+ALTER TABLE exploration_nodes ADD COLUMN IF NOT EXISTS dedupe_key TEXT;
 -- ck_node_kind: existing installs predate the 'digest' kind — recreate to allow it.
 DO $$
 BEGIN
@@ -243,6 +256,10 @@ BEGIN
     END IF;
 END $$;
 CREATE INDEX IF NOT EXISTS idx_expnodes_part     ON exploration_nodes(exploration_id, kind);
+-- 并发下同一份结论只留一行：部分唯一索引（只约束带 dedupe_key 的行）。
+CREATE UNIQUE INDEX IF NOT EXISTS idx_expnodes_dedupe
+    ON exploration_nodes(exploration_id, dedupe_key)
+    WHERE dedupe_key IS NOT NULL AND dedupe_key <> '';
 CREATE INDEX IF NOT EXISTS idx_expnodes_frontier ON exploration_nodes(exploration_id, priority DESC)
     WHERE kind='intent' AND state='open';
 DROP TRIGGER IF EXISTS trg_expnodes_upd ON exploration_nodes;
@@ -550,6 +567,12 @@ ALTER TABLE tasks ADD COLUMN IF NOT EXISTS queued BOOLEAN NOT NULL DEFAULT false
 -- 给 agent 开放 add_task_scope/list_untested_assets;false=全部关闭(见 task_scope.go)。
 -- 存量任务默认 true 保持原行为;company 关联(task_scope kind=company)不受此开关影响。
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS coverage_enabled BOOLEAN NOT NULL DEFAULT true;
+-- routes_expected = 源码索引（sourceref/index/routes.txt）里的候选入口条数。
+-- 它是【独立于 Agent 的】分母：coverage 原来的分母由 Agent 自己 insert_assets 累积，
+-- 漏报会同时缩小分子与分母，百分比永远看起来健康。有了这一列，"接口覆盖度"才第一次
+-- 变成可对账的数字（已登记 endpoint / 代码里实际有多少路由）。
+-- 0 = 该任务还没建索引（或源码里确实没识别到路由），此时不参与对账。
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS routes_expected INTEGER NOT NULL DEFAULT 0;
 -- queued_at makes admission FIFO reflect the actual enqueue order rather than the
 -- task creation order. queue_mode distinguishes first bootstrap from resuming an
 -- exploration that already owns goals/history.
@@ -918,8 +941,10 @@ CREATE TABLE IF NOT EXISTS skill_usage (
 CREATE INDEX IF NOT EXISTS idx_skill_usage_skill ON skill_usage(skill, ts DESC);
 CREATE INDEX IF NOT EXISTS idx_skill_usage_task  ON skill_usage(task_id);
 
--- 工具调用账本（见 db/tool_usage.go）。一次实际 CoreTool.Call 一行，只记归属维度，
--- 不保存工具参数或返回内容。刻意不设外键，任务、会话或自定义工具删除后仍保留统计。
+-- 工具调用账本（见 db/tool_usage.go）。一次实际 CoreTool.Call 一行：归属维度 + 结果维度
+-- （status / 耗时 / 入参摘要 / 错误分类）。刻意不保存工具参数或返回内容——入参里常年带
+-- 源码片段与证据文本，落库等于把审计材料复制进统计表；摘要只用于识别"同一份入参"。
+-- 刻意不设外键，任务、会话或自定义工具删除后仍保留统计。
 CREATE TABLE IF NOT EXISTS tool_usage (
     id             BIGSERIAL PRIMARY KEY,
     ts             TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -928,8 +953,19 @@ CREATE TABLE IF NOT EXISTS tool_usage (
     task_id        BIGINT,
     exploration_id BIGINT,
     intent_id      BIGINT,
-    session_id     TEXT
+    session_id     TEXT,
+    -- ok | error；老库（本列出现之前）的行保持 ''，不 backfill 成 ok
+    status         TEXT NOT NULL DEFAULT '',
+    latency_ms     INTEGER NOT NULL DEFAULT 0,
+    -- 入参 sha256 前 12 位：用于"同工具 + 同参数"识别，不含正文
+    args_digest    TEXT,
+    -- args_invalid_json | args_wrong_type | tool_error | transport | panic | repeated_tool_error
+    error_kind     TEXT
 );
+ALTER TABLE tool_usage ADD COLUMN IF NOT EXISTS status      TEXT NOT NULL DEFAULT '';
+ALTER TABLE tool_usage ADD COLUMN IF NOT EXISTS latency_ms  INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tool_usage ADD COLUMN IF NOT EXISTS args_digest TEXT;
+ALTER TABLE tool_usage ADD COLUMN IF NOT EXISTS error_kind  TEXT;
 CREATE INDEX IF NOT EXISTS idx_tool_usage_tool ON tool_usage(tool_key, ts DESC);
 CREATE INDEX IF NOT EXISTS idx_tool_usage_task ON tool_usage(task_id);
 
@@ -1106,6 +1142,19 @@ CREATE TABLE IF NOT EXISTS findings (
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'pending';
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS name   TEXT NOT NULL DEFAULT '';
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS report TEXT NOT NULL DEFAULT '';
+-- severity_raw 保存模型原始填写的等级。severity 本身被收敛到 critical/high/medium/low
+-- 四档（见 db.NormalizeSeverity）；溢出值降级为 medium 并在这里留底，既能排序可信，
+-- 又不丢模型原话，便于事后判断是模型乱填还是我们的映射有问题。
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS severity_raw TEXT NOT NULL DEFAULT '';
+-- 漏洞幂等键（见 db/finding_traffic.go 的 RecordFindingTx）：由调用方按「漏洞类别 + 证据」
+-- 算好，同一任务内同键只留一条。历史行为 NULL，不回填。
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS dedupe_key TEXT;
+-- 并发下同一缺陷只留一条：部分唯一索引（只约束带 dedupe_key 的行）。
+-- task_id 可能为 NULL（孤儿漏洞），PostgreSQL 的唯一索引把 NULL 视为互不相等，
+-- 因此它们不会互相冲突，符合预期（没有任务的漏洞谈不上"同一任务内重复"）。
+CREATE UNIQUE INDEX IF NOT EXISTS idx_findings_dedupe
+    ON findings(task_id, dedupe_key)
+    WHERE dedupe_key IS NOT NULL AND dedupe_key <> '';
 CREATE INDEX IF NOT EXISTS idx_findings_task ON findings(task_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_findings_time ON findings(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_findings_status ON findings(status, created_at DESC);

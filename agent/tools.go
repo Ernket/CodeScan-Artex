@@ -2,8 +2,12 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -265,11 +269,26 @@ func pidList(raw []json.RawMessage) []int64 {
 func obj(props map[string]any, required ...string) map[string]any {
 	m := map[string]any{"type": "object", "properties": props}
 	if len(required) > 0 {
-		m["required"] = required
+		req := make([]any, len(required))
+		for i, name := range required {
+			req[i] = name
+		}
+		m["required"] = req
 	}
 	return m
 }
 func str(desc string) map[string]any { return map[string]any{"type": "string", "description": desc} }
+
+// strMax 同 str，但额外声明 maxLength。
+//
+// 口径要说清：SDK 的 tool.ValidateInput 只校验 object/required/primitive type，**不认
+// maxLength**（norma/tool/schema.go），所以这不是"校验闸门"，而是给模型看的体量提示：
+// 各家服务端/推理引擎（含 constrained decoding）会按 schema 约束生成长度，从而显著降低
+// "字段写太长 → 本次参数被 max_tokens 截断 → 整次调用丢失"的概率。正文体量的真正硬
+// 约束在 capInlinePackets（报文）与拆工具（报文走 attach_retest_packet）上。
+func strMax(desc string, maxLen int) map[string]any {
+	return map[string]any{"type": "string", "description": desc, "maxLength": maxLen}
+}
 func intp(desc string) map[string]any {
 	return map[string]any{"type": "integer", "description": desc}
 }
@@ -535,6 +554,15 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 						m["status"] = "范围未锚定"
 					} else {
 						m["pct"] = cov.Pct
+					}
+					// 接口对账：分母来自源码索引（与 Agent 自己写了什么无关），所以它是
+					// 「有没有漏掉整片接口」唯一可信的信号。routes_expected=0 表示还没建索引，
+					// 此时 route_pct 为 null，不能当作 0% 或 100%。
+					m["routes_expected"] = cov.RoutesExpected
+					m["routes_registered"] = cov.RoutesRegistered
+					m["route_pct"] = cov.RoutePct
+					if cov.RoutesExpected > 0 {
+						m["routes_note"] = "接口对账：routes_expected 是源码索引里识别到的候选路由条数（独立于你登记了什么），routes_registered 是范围内已登记的 endpoint 数。两者差距大 = 还有整片接口没被登记/没审；目标要求接口覆盖度时，route_pct 未达标就不要 prove_goal。索引在任务目录的 sourceref/index/routes.txt，可直接 Read/Grep 复核。"
 					}
 				}
 			}
@@ -899,10 +927,30 @@ func compactFinding(n *db.Node) map[string]any {
 }
 
 func (t *ToolSet) listFindings() actool.CoreTool {
-	return t.readExpTool("list_findings", "列本任务及直接关联任务的【确认漏洞】(紧凑：id+task_id+intent_id+vulnclass+severity+摘要+状态)。关联任务条目带 source_task_id/inherited=true 且只读。这里只含漏洞；普通探索事实用 list_facts，详情用 node_detail(id)。",
-		obj(map[string]any{}),
-		func(context.Context, json.RawMessage) (actool.Result, error) {
-			f, _ := t.ts.ListByKindWithSources(db.KindFinding, 500)
+	return t.readExpTool("list_findings", "列本任务及直接关联任务的【确认漏洞】(紧凑：id+task_id+intent_id+vulnclass+severity+摘要+状态)。关联任务条目带 source_task_id/inherited=true 且只读。这里只含漏洞；普通探索事实用 list_facts，详情用 node_detail(id)。\n"+
+		"漏洞很多时用 limit/before 翻页：返回仍是一个数组，把这一页里最小的 id 作为下一次的 before 传进来即可继续往前翻（before 是探索节点 id，不是 finding_id）。",
+		obj(map[string]any{
+			"limit":  intp("返回条数上限，默认 500，最大 2000（可选）"),
+			"before": intp("只返回 id 小于该值的漏洞（探索节点 id 游标，可选；翻页时传上一页最小的 id）"),
+		}),
+		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+			var a struct {
+				Limit  int   `json:"limit"`
+				Before int64 `json:"before"`
+			}
+			if res, ok := decodeToolArgs("list_findings", in, &a); !ok {
+				return res, nil
+			}
+			limit := a.Limit
+			if limit <= 0 {
+				limit = 500
+			}
+			if limit > 2000 {
+				limit = 2000
+			}
+			// 复用已有的分页实现（带 hasMore/total），只是保持返回仍是一个数组：
+			// 改形状会动提示词契约与既有断言，收益不值这个风险。
+			f, _, _, _ := t.ts.ListByKindPageWithSources(db.KindFinding, a.Before, limit, "")
 			if err := t.ts.PopulateFindingTrafficIDs(f); err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
@@ -949,7 +997,9 @@ func (t *ToolSet) listFacts() actool.CoreTool {
 				Before int64  `json:"before"`
 				Q      string `json:"q"`
 			}
-			_ = json.Unmarshal(in, &a)
+			if res, ok := decodeToolArgs("list_facts", in, &a); !ok {
+				return res, nil
+			}
 			limit := a.Limit
 			if limit <= 0 {
 				limit = factsPageSize
@@ -990,13 +1040,15 @@ func compactFact(n *db.Node) map[string]any {
 }
 
 func (t *ToolSet) nodeDetail() actool.CoreTool {
-	return t.readExpTool("node_detail", "按 id 取本任务或直接关联任务的【探索图节点】完整内容。继承节点带 source_task_id/inherited=true 且只读。仅限 list_facts/list_findings/graph_overview 返回的探索节点 id；资产请用 list_assets/asset_neighbors。",
+	return t.readExpTool("node_detail", "按 id 取本任务或直接关联任务的【探索图节点】完整内容。继承节点带 source_task_id/inherited=true 且只读。仅限 list_facts/list_findings/graph_overview 返回的探索节点 id；资产请用 list_assets。",
 		obj(map[string]any{"id": idp("探索图节点 id(非资产 id)")}, "id"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
 				ID json.RawMessage `json:"id"`
 			}
-			_ = json.Unmarshal(in, &a)
+			if res, ok := decodeToolArgs("node_detail", in, &a); !ok {
+				return res, nil
+			}
 			id := pid(a.ID)
 			if id <= 0 {
 				return actool.Errorf("id 必填"), nil
@@ -1006,7 +1058,7 @@ func (t *ToolSet) nodeDetail() actool.CoreTool {
 				return actool.Errorf(err.Error()), nil
 			}
 			if n == nil {
-				return actool.Errorf(fmt.Sprintf("未找到探索节点 %d。若你想查的是资产，请用 list_assets / asset_neighbors（资产与探索节点是不同的 id 空间，资产 id 不能传给 node_detail）。", id)), nil
+				return actool.Errorf(fmt.Sprintf("未找到探索节点 %d。若你想查的是资产，请用 list_assets（资产与探索节点是不同的 id 空间，资产 id 不能传给 node_detail）。", id)), nil
 			}
 			if err := t.ts.PopulateFindingTrafficIDs([]*db.Node{n}); err != nil {
 				return actool.Errorf(err.Error()), nil
@@ -1103,7 +1155,9 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 				Intents    []intentItem `json:"intents"`
 				intentItem              // 单条模式：顶层 summary/asset_ids/parent_ids/priority
 			}
-			_ = json.Unmarshal(in, &a)
+			if res, ok := decodeToolArgs("add_intent", in, &a); !ok {
+				return res, nil
+			}
 			batch := len(a.Intents) > 0
 			items := a.Intents
 			if !batch {
@@ -1167,7 +1221,9 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 				EvidenceID json.RawMessage `json:"evidence_id"`
 				Reason     string          `json:"reason"`
 			}
-			_ = json.Unmarshal(in, &a)
+			if res, ok := decodeToolArgs("prove_goal", in, &a); !ok {
+				return res, nil
+			}
 			goal, ev := pid(a.GoalID), pid(a.EvidenceID)
 			if goal == 0 || ev == 0 {
 				return actool.Errorf("goal_id 和 evidence_id 必填"), nil
@@ -1179,6 +1235,12 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 			evidenceNode, err := t.ts.GetNodeWithSources(ev)
 			if err != nil || evidenceNode == nil || (evidenceNode.Kind != db.KindFact && evidenceNode.Kind != db.KindFinding) {
 				return actool.Errorf("evidence_id 必须是本任务或直接关联任务的事实/漏洞节点"), nil
+			}
+			// 量化验收的机械拦口：目标里写了「接口覆盖度 100%」这类数字时，服务端拿实测值
+			// 对一遍。pct 只写在提示词里时拦不住——模型说"大体达成"就盖章了，而覆盖度本身
+			// 又是它自己写出来的。能拦就拦，拦不了（指标不可测）就放行并把实测值说清楚。
+			if violation, ok := t.coverageClaimViolation(goalNode); ok {
+				return actool.Errorf(violation), nil
 			}
 			_ = t.ts.Link(ev, db.RelProves, goal)
 			_ = t.ts.SetNodeState(goal, "met")
@@ -1202,12 +1264,109 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 		})
 }
 
+// reCoverageClaim matches a percentage claim in a goal's text, e.g. "接口覆盖度达 100%" or
+// "coverage 99.5%". Decimals matter: without the fractional part "99.9%" parsed as 9 and
+// the gate then passed almost any measurement.
+var reCoverageClaim = regexp.MustCompile(`(\d{1,3}(?:\.\d+)?)\s*%`)
+
+// reCoverageKeyword decides whether a goal talks about coverage at all. English wording
+// must count too — "reach 100% API coverage" is exactly the case this gate exists for.
+var reCoverageKeyword = regexp.MustCompile(`(?i)覆盖|coverage|covered`)
+
+// coverageClaimViolation reports (message, true) when a goal states a coverage
+// percentage that the measured numbers do not support.
+//
+// Why mechanical: the planner prompt already forbids marking a quantitative goal met
+// without checking coverage, but that clause is only as good as the model's honesty —
+// and coverage itself used to be produced by what the model wrote down. With the
+// source-index denominator (routes_expected) there is now an independent number, so the
+// platform can refuse the seal itself.
+//
+// Deliberately conservative — it only fires when ALL of these hold:
+//   - the goal text mentions 覆盖 (a stray "%" elsewhere must not block completion);
+//   - the text carries a numeric percentage;
+//   - the relevant metric is measurable (routes_expected>0 for 接口/路由 goals, or an
+//     asset denominator for the rest);
+//   - the measurement is strictly below the claim.
+//
+// When the metric is unmeasurable it stays silent: turning "no data" into a hard block
+// would strand tasks whose source index could not be built.
+func (t *ToolSet) coverageClaimViolation(goal *db.Node) (string, bool) {
+	if goal == nil || t.as == nil || t.taskID <= 0 {
+		return "", false
+	}
+	var payload struct {
+		Text string `json:"text"`
+	}
+	_ = json.Unmarshal(goal.Payload, &payload)
+	text := payload.Text
+	if !reCoverageKeyword.MatchString(text) {
+		return "", false
+	}
+	m := reCoverageClaim.FindStringSubmatch(text)
+	if m == nil {
+		return "", false
+	}
+	wantF, err := strconv.ParseFloat(m[1], 64)
+	if err != nil || wantF <= 0 || wantF > 100 {
+		return "", false
+	}
+	cov, err := t.as.TaskCoverageWithSources(t.taskID)
+	if err != nil || cov == nil {
+		return "", false
+	}
+	// 接口与资产两个口径都可能被写进同一句目标（"接口覆盖 100%，资产覆盖 100%"），
+	// 只验一个等于给另一个开后门：接口通过后继续往下验资产，不提前 return。
+	mentionsRoutes := strings.Contains(text, "接口") || strings.Contains(text, "路由") ||
+		strings.Contains(text, "endpoint") || strings.Contains(text, "API")
+	mentionsAssets := strings.Contains(text, "资产") || strings.Contains(text, "主机") ||
+		strings.Contains(text, "站点") || strings.Contains(text, "asset")
+	if cov.RoutesExpected > 0 && (mentionsRoutes || !mentionsAssets) {
+		got := float64(cov.RoutesRegistered) * 100 / float64(cov.RoutesExpected)
+		if got+1e-9 < wantF {
+			return fmt.Sprintf("拒绝标记 met：目标要求接口覆盖度 %s%%，而源码索引实测 routes_registered=%d / routes_expected=%d = %.1f%%。"+
+				"未达标就 prove_goal 属于提前盖章。请先派意图补齐缺口（索引清单在 sourceref/index/routes.txt，可 Grep 出还没登记的路由），达标后再标记。",
+				m[1], cov.RoutesRegistered, cov.RoutesExpected, got), true
+		}
+	}
+	if cov.Denominator > 0 && cov.Pct != nil {
+		if got := *cov.Pct * 100; got+1e-9 < wantF {
+			return fmt.Sprintf("拒绝标记 met：目标要求覆盖度 %s%%，而实测 tested=%d / denominator=%d = %.1f%%。"+
+				"未达标就 prove_goal 属于提前盖章；请先补审范围内未测资产（list_untested_assets）后再标记。",
+				m[1], cov.Tested, cov.Denominator, got), true
+		}
+	}
+	return "", false
+}
+
 func (t *ToolSet) goalMet() actool.CoreTool {
 	return writeTool("goal_met", "【立即结束整个任务】——仅当你确认任务的【全部目标都已真正达成、整体收官】时才调（注意是任务【整体】完成；仅仅达成了其中某一个目标/某一个 flag/某一个漏洞【不算】——那种情况用 prove_goal 标记该目标即可）。⚠️它不是用来“结束本轮规划”的：本轮没有新意图要派、或在等 worker 产出，都【直接结束本轮即可，不要调本工具】（0 个意图是完全正常的）。正常判定优先用 prove_goal 逐个证明目标；goal_met 只是绕过逐个证明、直接从全局收官的手段。",
 		obj(map[string]any{"reason": str("达成理由（必须是目标真正达成的证据，不能是“本轮无新方向”这类结束本轮的理由）")}, "reason"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct{ Reason string }
-			_ = json.Unmarshal(in, &a)
+			if res, ok := decodeToolArgs("goal_met", in, &a); !ok {
+				return res, nil
+			}
+			// 同一个量化闸门必须也装在 goal_met 上。
+			//
+			// goal_met 是"从全局宣布整个任务完成"，而 prove_goal 才是逐目标标记；闸门只装
+			// 在 prove_goal 上，模型只要改调 goal_met 就绕过去了 —— 那等于这道门不存在。
+			// 这里遍历本任务所有未达成目标，任何一条的量化声明没达标就拒绝收官。
+			//
+			// t.ts 必须判空：ToolsSurviveNilStores 那组用例会拿 nil store 调每个领域工具，
+			// 这里直接解引用就会 panic（它抓到的正是这次改动）。
+			if t.ts != nil {
+				if goals, err := t.ts.ListByKind(db.KindGoal, 1000); err == nil {
+					for _, g := range goals {
+						if g == nil || g.State == "met" {
+							continue
+						}
+						if violation, ok := t.coverageClaimViolation(g); ok {
+							return actool.Errorf("拒绝收官：还有未达成目标存在量化覆盖声明未通过校验。" + violation), nil
+						}
+					}
+				}
+			}
 			t.GoalMet = true
 			t.Reason = a.Reason
 			return actool.Text("acknowledged: goal marked met"), nil
@@ -1217,15 +1376,15 @@ func (t *ToolSet) goalMet() actool.CoreTool {
 // --- worker write tools ---
 
 func (t *ToolSet) addFinding() actool.CoreTool {
-	return writeTool("report_finding", "记录确认的漏洞，用 evidence 提供命令输出、日志等可验证证据。任务上下文传当前 intent_id。返回的 finding_id 是独立漏洞记录 ID，finding_node_id 是探索节点 ID（第一行保留该节点编号）。确认漏洞位于 HTTP 接口时，可在 retest_packets 附【每个涉及接口一份】依据源码推演的复测报文（非证据，供漏洞详情页展示复测用例）。", obj(map[string]any{
+	return writeTool("report_finding", "记录确认的代码级漏洞。evidence 必须是【可复核的源码位置 + 代码片段】（形如 src/main/java/com/x/UserController.java:88 后接该行代码）；本平台不发起任何请求、不执行任何命令，因此不接受命令输出、日志、请求响应等运行时证据。任务上下文传当前 intent_id。返回的 finding_id 是独立漏洞记录 ID，finding_node_id 是探索节点 ID（第一行保留该节点编号）。确认漏洞位于 HTTP 接口时，可在 retest_packets 附【每个涉及接口一份】依据源码推演的复测报文（非证据，供漏洞详情页展示复测用例）。", obj(map[string]any{
 		"vulnclass": str("漏洞类别"), "name": str("漏洞名称"), "severity": str("critical|high|medium|low"), "summary": str("发现摘要"),
 		"intent_id": idp("当前任务的意图 id"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "受影响资产 id。**只填你确实读过其源码/配置、确认受同一缺陷影响的资产**，不要把同域/同指纹的资产一并塞进来——每条资产都要能在源码里指出它为什么受影响。同一段代码在多个接口可达时，这些接口都算受影响，各自会需要一份复测报文（见 retest_packets）。"},
-		"evidence":         str("证据/PoC 文本"),
+		"evidence":         strMax("证据/PoC 文本：源码位置（文件:行号）+ 该处代码片段，一条一处，不要把整份文件贴进来", maxEvidenceChars),
 		"evidence_hint_id": idp("可选：本任务中对应此漏洞的提示节点 ID，自动携带其结构化 traffic_refs；不能引用继承提示或其他漏洞的提示"),
 		"retest_packets":   RetestPacketSchema(),
 		"traffic_refs": map[string]any{"type": "array", "description": "可选；HTTP/HTTPS 漏洞先检索并逐条核实请求/响应确实支持漏洞结论，再按复现顺序填写真实 ID。TCP 等非 HTTP 漏洞、未采集或找不到确切记录时省略或传 []，不阻止上报；可在 evidence 说明原因并提供其他可验证证据。不要猜测 ID、按域名/时间推定关联或仅为补包重复探测。用途 baseline 正常对照 / proof 漏洞证明 / verification 补充验证 / supporting 辅助证据。",
 			"items": obj(map[string]any{"traffic_id": str("traffic_search 返回的真实流量 ID"), "role": map[string]any{"type": "string", "enum": []string{"baseline", "proof", "verification", "supporting"}}, "note": str("该流量如何支持漏洞结论")}, "traffic_id")},
-	}, "vulnclass", "severity", "summary"), func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+	}, "vulnclass", "severity", "summary", "evidence"), func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 		var a struct {
 			VulnClass, Name, Severity, Summary, Evidence string
 			IntentID                                     json.RawMessage   `json:"intent_id"`
@@ -1237,8 +1396,8 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			// 仍可能发它，丢掉一份已经写好的报文比兼容它更糟。它没有接口归属，按「未指定接口」保存。
 			RetestPacket *retestPacketArg `json:"retest_packet"`
 		}
-		if err := json.Unmarshal(in, &a); err != nil {
-			return actool.Errorf(err.Error()), nil
+		if res, ok := decodeToolArgs("report_finding", in, &a); !ok {
+			return res, nil
 		}
 		if t.ts == nil {
 			return actool.Errorf("report_finding 需要任务上下文；平台对话请通过 add_task_hint 向对应任务交接漏洞，并在提示中携带已有的 traffic_refs，由任务 Agent 登记。已登记漏洞可用 bind_finding_traffic 补绑。"), nil
@@ -1258,7 +1417,11 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		if err != nil {
 			return actool.Errorf(err.Error()), nil
 		}
-		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: pidList(a.AssetIDs)}
+		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: pidList(a.AssetIDs),
+			// 幂等键：同一任务内「漏洞类别 + 证据」相同的上报只留一条。提示词一直要求
+			// "报之前先 list_findings 查重"，但那只是纪律；重试/回放会让同一处缺陷被报两次，
+			// 报告里于是出现重复条目、覆盖度也虚高。
+			DedupeKey: findingDedupeKey(a.VulnClass, a.Evidence)}
 		var recorded *db.RecordedFinding
 		if t.findingRecorder != nil {
 			recorded, err = t.findingRecorder.Record(ctx, input, refs)
@@ -1270,27 +1433,45 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		if err != nil {
 			return actool.Errorf(err.Error()), nil
 		}
-		if t.notifyFinding != nil {
+		if t.notifyFinding != nil && !recorded.Deduped {
 			iid := input.IntentID
 			if iid <= 0 {
 				iid = t.ownerNode
 			}
 			t.notifyFinding(iid, a.Summary)
-		} else if t.notify != nil {
+		} else if t.notify != nil && !recorded.Deduped {
 			t.notify()
 		}
-		t.writes.Findings++
+		// 去重命中不算写回：重复提交不能被当成"这一轮产出了漏洞"。
+		if !recorded.Deduped {
+			t.writes.Findings++
+		}
 		// 复测报文是可选辅助产物：独立于漏洞入库写入，校验不通过也保存并标记，
 		// 绝不反过来让已确认的漏洞上报失败。按接口逐份保存（每份绑定一个接口）。
 		packets := a.RetestPackets
 		if a.RetestPacket != nil {
 			packets = append(packets, *a.RetestPacket)
 		}
-		packetStatus, packetNote := t.saveRetestPackets(ctx, recorded.FindingID, input.AssetIDs, packets)
+		inlinePackets, skippedPackets := capInlinePackets(packets)
+		packetStatus, packetNote := t.saveRetestPackets(ctx, recorded.FindingID, input.AssetIDs, inlinePackets)
+		if len(skippedPackets) > 0 {
+			skippedStatus, skippedNote := packetSkipNote(ctx, skippedPackets)
+			if packetNote == "" {
+				packetNote = skippedNote
+			} else {
+				packetNote += "另外，" + skippedNote
+			}
+			if packetStatus == "" {
+				packetStatus = skippedStatus
+			}
+		}
 		// Keep the first line's node-ID contract for existing reporter triggers.
-		for i := range recorded.Traffic.Bindings {
-			recorded.Traffic.Bindings[i].Snapshot.ReqHead = ""
-			recorded.Traffic.Bindings[i].Snapshot.RespHead = ""
+		// 去重命中时 Traffic 为 nil（没有新建记录），必须先判空。
+		if recorded.Traffic != nil {
+			for i := range recorded.Traffic.Bindings {
+				recorded.Traffic.Bindings[i].Snapshot.ReqHead = ""
+				recorded.Traffic.Bindings[i].Snapshot.RespHead = ""
+			}
 		}
 		result := struct {
 			*db.RecordedFinding
@@ -1299,7 +1480,13 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			PacketStatus   string `json:"packet_status,omitempty"`
 			PacketNote     string `json:"packet_note,omitempty"`
 		}{RecordedFinding: recorded, EvidenceStatus: "bound", PacketStatus: packetStatus, PacketNote: packetNote}
-		if len(recorded.Traffic.Bindings) == 0 {
+		switch {
+		case recorded.Deduped:
+			// 同一缺陷已存在：不要让它看起来像一次新的证据交接。
+			result.EvidenceStatus = "deduplicated"
+			result.EvidenceNote = "本次未新建记录：同一缺陷（漏洞类别 + 证据相同）已登记过。要补充流量证据或推演报文，" +
+				"请针对已有 finding_id 用 bind_finding_traffic / attach_retest_packet，不要重复上报。"
+		case recorded.Traffic == nil || len(recorded.Traffic.Bindings) == 0:
 			result.EvidenceStatus = "not_bound"
 			result.EvidenceNote = "漏洞已保存，未绑定流量。TCP/无包情形可正常继续；若已有核实的 HTTP 流量，请用可用的 bind_finding_traffic 或漏洞页面补绑，再完成证据交接。不要重复创建漏洞。"
 			if !findingTrafficBindingEnabled() {
@@ -1307,8 +1494,23 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			}
 		}
 		raw, _ := json.Marshal(result)
+		if recorded.Deduped {
+			// 没有新建记录：明确告知，且第一行仍是 node ID 契约（沿用已有节点）。
+			return actool.Text(fmt.Sprintf("finding already reported (deduplicated): %d\n%s", recorded.NodeID, raw)), nil
+		}
 		return actool.Text(fmt.Sprintf("finding recorded: %d\n%s", recorded.NodeID, raw)), nil
 	})
+}
+
+// findingDedupeKey builds the idempotency key for one finding report: same task +
+// same vuln class + same evidence ⇒ same defect. 类别统一小写、证据做空白规范化，
+// 这样"High"/"high"或换行差异不会绕过去重。
+func findingDedupeKey(vulnClass, evidence string) string {
+	h := sha256.New()
+	h.Write([]byte(strings.ToLower(normalizeFactText(vulnClass))))
+	h.Write([]byte{0})
+	h.Write([]byte(normalizeFactText(evidence)))
+	return hex.EncodeToString(h.Sum(nil))[:16]
 }
 
 // recordFact writes a general exploration RESULT/conclusion (not a vuln, not a
@@ -1328,9 +1530,14 @@ type factItem struct {
 
 // recordOneFact 写一条 fact 节点并连到意图（intent→yields→fact）。defaultIntent 为
 // 批量时的默认意图（本条未给 intent_id 时用）。
-func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, error) {
+//
+// 去重：同一意图 + 同一份内容（summary/evidence/detail 规范化后相同）只落一行。
+// 提示词要求"只写增量"，但重试、上下文回放、同一意图被重复领取都会让模型原样再交一次；
+// 没有服务端去重时，图里会长出一模一样的多份 fact（膨胀上下文、写回量虚高）。命中已有
+// 节点时返回 deduped=true，且**不计入写回量**——"重复提交"不能被当成有效进展。
+func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (id int64, deduped bool, err error) {
 	if strings.TrimSpace(it.Summary) == "" {
-		return 0, fmt.Errorf("summary 不能为空")
+		return 0, false, fmt.Errorf("summary 不能为空")
 	}
 	payload := map[string]any{"summary": it.Summary}
 	if it.Detail != "" {
@@ -1346,47 +1553,93 @@ func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, error)
 	if intent <= 0 {
 		intent = defaultIntent
 	}
+	var intentNode *db.Node
 	if intent > 0 {
-		node, err := t.ts.GetNode(intent)
-		if err != nil || node == nil || node.Kind != db.KindIntent {
-			return 0, fmt.Errorf("intent_id 必须是本任务的意图（关联任务意图只读）")
+		node, getErr := t.ts.GetNode(intent)
+		if getErr != nil || node == nil || node.Kind != db.KindIntent {
+			return 0, false, fmt.Errorf("intent_id 必须是本任务的意图（关联任务意图只读）")
 		}
+		intentNode = node
+	}
+	// 覆盖度的分子只认 fact 锚点（db/task_assets_context.go 的 tested CTE），而
+	// record_fact 的 asset_ids 是可选参数 —— 模型不传，"已审过的接口"就永远算未测，
+	// planner 于是按 coverage.pct 反复补审同一批资产（还顺手把预算烧掉）。
+	// 意图本身带着 planner 指定的目标资产，所以缺省时直接继承：语义上"这条意图产出的
+	// 结论覆盖了它要审的那些资产"，不需要模型再多填一次。
+	anchors := pidList(it.AssetIDs)
+	if len(anchors) == 0 && intentNode != nil {
+		anchors = intentAssetIDs(intentNode)
 	}
 	// a fact is its OWN node kind (distinct from a vuln finding).
-	id, err := t.ts.AddNode(db.KindFact, payload, 5, "confirmed", t.worker, pidList(it.AssetIDs))
+	key := factDedupeKey(intent, it)
+	id, deduped, err = t.ts.AddFactDeduped(payload, 5, "confirmed", t.worker, anchors, key)
 	if err != nil {
-		return 0, err
+		return 0, false, err
+	}
+	if deduped {
+		// 已有同一份结论：不新建节点、不重复连边、不算写回。
+		return id, true, nil
 	}
 	if intent > 0 {
 		_ = t.ts.Link(intent, db.RelYields, id) // chain: intent -> fact
 	}
 	t.writes.Facts++
-	return id, nil
+	// 事实也是"图变了"：不叫醒 planner，长 run 中途读到的关键结论就只能等这条意图
+	// 整条跑完才被采纳（server/engine.go 的 NotifyDone 在 run 结束时才触发）。
+	// notify 是 cap=1 的 channel + 800ms debounce，批量写也只合并成一轮规划。
+	if t.notify != nil {
+		t.notify()
+	}
+	return id, false, nil
+}
+
+// factDedupeKey builds the idempotency key for one fact: same intent + same content
+// ⇒ same key. 内容取 summary/evidence/detail 的规范化文本（去首尾空白、压缩连续
+// 空白），不含 confidence —— 它是标注而不是结论本身。
+//
+// 刻意把 detail 也算进去：宁可"改写措辞就不去重"，也不要把补充了细节的新材料当成
+// 重复吞掉。
+func factDedupeKey(intent int64, it factItem) string {
+	h := sha256.New()
+	fmt.Fprintf(h, "intent=%d\n", intent)
+	for _, part := range []string{it.Summary, it.Evidence, it.Detail} {
+		h.Write([]byte(normalizeFactText(part)))
+		h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))[:16]
+}
+
+// normalizeFactText collapses whitespace so trivial reformatting (换行/缩进/多余空格)
+// still dedupes, while any wording change keeps the fact distinct.
+func normalizeFactText(s string) string {
+	return strings.Join(strings.Fields(s), " ")
 }
 
 func (t *ToolSet) recordFact() actool.CoreTool {
-	return t.writeExpTool("record_fact", "把探索【事实/结论】写入探索图，连到产生它的意图（intent_id）。用于记录探索结果——包括指纹/枚举等【正向结论】，和'端口关闭'/'参数不可注入'/'未发现登录入口'等【否定结论】。\n"+
-		"⚠️一次探索的多个观察要【汇总成一条事实】，不要拆成多条，可以合并成一条事实的就尽量用一条事实表示：summary=对本次结论的总结性一句话，detail=相关细节（可含多个具体项）。例：指纹意图→一条事实 {summary:'识别了 X 站点的技术栈与响应特征', detail:'nginx 1.25 / Vue3 / 200 / title=.. / body_len=..'}，而不是状态码、指纹、标题各记一条。一条意图通常只产出一条事实，拆太碎会让图谱无限膨胀。\n"+
+	return t.writeExpTool("record_fact", "把探索【事实/结论】写入探索图，连到产生它的意图（intent_id）。用于记录探索结果——包括读码得到的【正向结论】（入口在哪、鉴权怎么做的、参数怎么流到哪），和'该处有参数化查询'/'调用链到不了 Sink'/'该分支是死代码'等【否定结论】。\n"+
+		"⚠️一次探索的多个观察要【汇总成一条事实】，不要拆成多条，可以合并成一条事实的就尽量用一条事实表示：summary=对本次结论的总结性一句话，detail=相关细节（可含多个具体项）。例：某模块鉴权面→一条事实 {summary:'X 模块的 5 个接口均无鉴权注解，由网关白名单放行', detail:'...'}，而不是每个接口各记一条。一条意图通常只产出一条事实，拆太碎会让图谱无限膨胀。\n"+
 		"★facts 数组用于一次写多条【彼此不同】的结论（每条可省略 intent_id，默认用顶层 intent_id）。返回 ids 数组，与 facts 等长同序。\n"+
-		"⚠️只写你在工具输出里【真实看到】的结论，不要脑补。evidence 与 confidence 用来防止不准确的结论污染图谱：\n"+
-		"  · evidence=支撑本结论的【一行】关键证据（命令+最能证明的那一两行输出），**务必简洁**——细节已在 detail，这里不要再粘大段输出。\n"+
-		"  · confidence=observed（输出里直接看到）| inferred（据现象推断）。\n"+
-		"  · **否定类结论**（不可注入/端口关闭/未发现入口等）只写\"观察 + 试探性读法\"——陈述你实际看到什么，方向是否放弃由规划者综合全局定；务必给 evidence，手段没穷尽或证据弱（含只探一次、看起来像）标 inferred，确已穷尽且直接看到才标 observed。",
+		"⚠️只写你【在源码里真实读到】的结论，不要脑补。evidence 与 confidence 用来防止不准确的结论污染图谱：\n"+
+		"  · evidence=支撑本结论的【一行】关键证据（文件:行号 + 最能证明结论的那一两行代码），**务必简洁**——细节已在 detail。本平台不做运行时验证，不要写请求/响应/命令输出。\n"+
+		"  · confidence=observed（直接读到代码）| inferred（据代码推断）。\n"+
+		"  · **否定类结论**（此处不可注入/不可控/路径不可达）只写\"观察 + 试探性读法\"——陈述你实际看到的代码，方向是否放弃由规划者综合全局定；务必给 evidence，手段没穷尽或证据弱（只扫了一眼、只看到一个名字像）标 inferred，确已穷尽且直接读到才标 observed。",
 		obj(map[string]any{
 			"facts":      map[string]any{"type": "array", "description": "【有多条不同结论时用】事实数组，元素字段同下方顶层字段（summary/detail/evidence/confidence/intent_id/asset_ids）；省略 intent_id 则用顶层 intent_id。返回 ids 与本数组等长、同序。", "items": map[string]any{"type": "object"}},
 			"summary":    str("对本次探索结论的【总结性一句话】（是对 detail 的概括）"),
 			"intent_id":  idp("产生本事实的意图 id（你领到的意图；批量时作为各条默认）"),
 			"detail":     str("本事实的相关细节：把这次探索的多个观察事实都写进这里"),
-			"evidence":   str("【一行】关键证据：命令 + 最能证明结论的那一两行输出。务必简洁，不要粘大段输出（细节放 detail）。"),
-			"confidence": str("observed（输出里直接看到）| inferred（据现象推断）。否定结论务必如实标注。"),
-			"asset_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "相关资产 id（可选，0/1/多个）：该事实涉及哪些资产"},
+			"evidence":   str("【一行】关键证据：文件:行号 + 最能证明结论的那一两行代码。务必简洁，不要粘大段代码（细节放 detail）。"),
+			"confidence": str("observed（直接读到代码）| inferred（据代码推断）。否定结论务必如实标注。"),
+			"asset_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "相关资产 id（可选，0/1/多个）：该事实涉及哪些资产。**省略时会自动继承本意图的 asset_ids**——这决定该资产算不算『已测』，所以方向围绕接口时请显式传。"},
 		}),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
 				Facts    []factItem `json:"facts"`
 				factItem            // 单条模式 + 批量默认 intent_id
 			}
-			_ = json.Unmarshal(in, &a)
+			if res, ok := decodeToolArgs("record_fact", in, &a); !ok {
+				return res, nil
+			}
 			batch := len(a.Facts) > 0
 			items := a.Facts
 			if !batch {
@@ -1396,24 +1649,41 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 
 			ids := make([]int64, len(items))
 			errs := map[string]string{}
+			deduped := map[string]bool{}
 			for i, it := range items {
-				id, err := t.recordOneFact(it, defaultIntent)
+				id, dup, err := t.recordOneFact(it, defaultIntent)
 				if err != nil {
 					errs[strconv.Itoa(i)] = err.Error()
 					continue
 				}
 				ids[i] = id
+				if dup {
+					deduped[strconv.Itoa(i)] = true
+				}
 			}
 
-			if !batch { // 单条：保持原返回
+			if !batch { // 单条：保持原返回（命中已有节点时明确告知，不再算一次写回）
 				if e, bad := errs["0"]; bad {
 					return actool.Errorf(e), nil
+				}
+				if deduped["0"] {
+					return actool.Text(fmt.Sprintf("fact already recorded (deduplicated, no new node): %d", ids[0])), nil
 				}
 				return actool.Text(fmt.Sprintf("fact recorded: %d", ids[0])), nil
 			}
 			out := map[string]any{"ids": ids}
 			if len(errs) > 0 {
 				out["errors"] = errs
+			}
+			if len(deduped) > 0 {
+				// 去重命中的下标：ids 仍然给出已有节点 id，但调用方与日志能看出
+				// "这几条没有产生新节点"（不计入写回量）。
+				keys := make([]string, 0, len(deduped))
+				for k := range deduped {
+					keys = append(keys, k)
+				}
+				sort.Strings(keys)
+				out["deduplicated_indexes"] = keys
 			}
 			return jsonResult(out)
 		})
@@ -1503,7 +1773,9 @@ func (t *ToolSet) setGoals() actool.CoreTool {
 				Goals    []goalItem `json:"goals"`
 				goalItem            // 单条模式:顶层 text/vulnclass
 			}
-			_ = json.Unmarshal(in, &a)
+			if res, ok := decodeToolArgs("set_goals", in, &a); !ok {
+				return res, nil
+			}
 			batch := len(a.Goals) > 0
 			items := a.Goals
 			if !batch {
@@ -1597,7 +1869,9 @@ func (t *ToolSet) setConstraints() actool.CoreTool {
 				Constraints    []constraintItem `json:"constraints"`
 				constraintItem                  // 单条模式:顶层 text/type
 			}
-			_ = json.Unmarshal(in, &a)
+			if res, ok := decodeToolArgs("set_constraints", in, &a); !ok {
+				return res, nil
+			}
 			batch := len(a.Constraints) > 0
 			items := a.Constraints
 			if !batch {
@@ -1641,7 +1915,9 @@ func (t *ToolSet) addHint() actool.CoreTool {
 				Hints    []hintItem `json:"hints"`
 				hintItem            // 单条模式：顶层 text/asset_ids
 			}
-			_ = json.Unmarshal(in, &a)
+			if res, ok := decodeToolArgs("add_hint", in, &a); !ok {
+				return res, nil
+			}
 			batch := len(a.Hints) > 0
 			items := a.Hints
 			if !batch {
@@ -1697,7 +1973,9 @@ func (t *ToolSet) killWorkTool() actool.CoreTool {
 			var a struct {
 				IntentID json.RawMessage `json:"intent_id"`
 			}
-			_ = json.Unmarshal(in, &a)
+			if res, ok := decodeToolArgs("kill_work", in, &a); !ok {
+				return res, nil
+			}
 			id := pid(a.IntentID)
 			if id <= 0 {
 				return actool.Errorf("intent_id 必填"), nil
@@ -1731,7 +2009,9 @@ func (t *ToolSet) steerWorkTool() actool.CoreTool {
 				IntentID json.RawMessage `json:"intent_id"`
 				Message  string          `json:"message"`
 			}
-			_ = json.Unmarshal(in, &a)
+			if res, ok := decodeToolArgs("steer_work", in, &a); !ok {
+				return res, nil
+			}
 			id := pid(a.IntentID)
 			if id <= 0 {
 				return actool.Errorf("intent_id 必填"), nil
@@ -1758,7 +2038,9 @@ func (t *ToolSet) getWorkerOutput() actool.CoreTool {
 			var a struct {
 				IntentID json.RawMessage `json:"intent_id"`
 			}
-			_ = json.Unmarshal(in, &a)
+			if res, ok := decodeToolArgs("get_worker_output", in, &a); !ok {
+				return res, nil
+			}
 			id := pid(a.IntentID)
 			if id <= 0 {
 				return actool.Errorf("intent_id 必填"), nil
@@ -1837,12 +2119,12 @@ func (t *ToolSet) getWorkerTrace() actool.CoreTool {
 		"查看某条意图(work)的【执行过程】（区别于 get_worker_output 只给最终结论）。三种用法：\n"+
 			"① 只传 intent_id → 返回该 work 每一步的摘要流（summary≤100字，含 step_id；只是动作轮廓，不含完整输出）；\n"+
 			"② intent_id + q → 只返回命中关键字的步骤摘要（在摘要和完整输出里都搜；仍只给 summary，要看内容用③）；\n"+
-			"③ intent_id + step_ids → 返回这些步骤的完整内容(detail)；一次最多取 5 个，超出只返回前 5 个并在 notice/omitted_step_ids 里告知未取的。\n"+
+			"③ intent_id + step_ids → 返回这些步骤的完整内容(detail)；一次最多取 20 个，超出只返回前 20 个并在 notice/omitted_step_ids 里告知未取的。\n"+
 			"典型流程：先①/②定位可疑步骤的 step_id，再用③取其完整输出。不含思考(thinking)步骤。支持直接关联任务的历史 trace；其结果带 source_task_id/inherited=true 且只读。",
 		obj(map[string]any{
 			"intent_id": idp("意图 id（= work 句柄）"),
 			"q":         str("关键字：只返回摘要/完整输出命中它的步骤（可选；与 step_ids 互斥）"),
-			"step_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "要取完整内容的 step_id（来自①/②返回；一次最多取 5 个，多传只返回前 5 个，其余在 omitted_step_ids 里列出）"},
+			"step_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "要取完整内容的 step_id（来自①/②返回；一次最多取 20 个，多传只返回前 20 个，其余在 omitted_step_ids 里列出）"},
 			"limit":     intp("摘要流/检索的返回上限（可选）"),
 		}, "intent_id"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
@@ -1852,7 +2134,9 @@ func (t *ToolSet) getWorkerTrace() actool.CoreTool {
 				StepIDs  []json.RawMessage `json:"step_ids"`
 				Limit    int               `json:"limit"`
 			}
-			_ = json.Unmarshal(in, &a)
+			if res, ok := decodeToolArgs("get_worker_trace", in, &a); !ok {
+				return res, nil
+			}
 			id := pid(a.IntentID)
 			if id <= 0 {
 				return actool.Errorf("intent_id 必填"), nil
@@ -1871,7 +2155,7 @@ func (t *ToolSet) getWorkerTrace() actool.CoreTool {
 				// cap bounds one tool result; over the cap we serve the first N and
 				// tell the model exactly which ids were deferred, instead of erroring
 				// and forcing it to re-plan the call.
-				const maxStepIDs = 5
+				const maxStepIDs = 20
 				var ids []int64
 				seen := make(map[int64]bool)
 				for _, raw := range a.StepIDs {
@@ -1955,7 +2239,9 @@ func (t *ToolSet) searchAllWorkerTraces() actool.CoreTool {
 				Q     string `json:"q"`
 				Limit int    `json:"limit"`
 			}
-			_ = json.Unmarshal(in, &a)
+			if res, ok := decodeToolArgs("search_all_worker_traces", in, &a); !ok {
+				return res, nil
+			}
 			if strings.TrimSpace(a.Q) == "" {
 				return actool.Errorf("q 必填"), nil
 			}
@@ -2004,7 +2290,9 @@ func (t *ToolSet) listWorkerTraces() actool.CoreTool {
 				Q     string `json:"q"`
 				Limit int    `json:"limit"`
 			}
-			_ = json.Unmarshal(in, &a)
+			if res, ok := decodeToolArgs("list_worker_traces", in, &a); !ok {
+				return res, nil
+			}
 			limit := a.Limit
 			if limit <= 0 {
 				limit = 50

@@ -1,30 +1,19 @@
 package agent
 
 import (
-	"database/sql"
 	"os"
 	"testing"
 
-	"github.com/Autumn-27/artex/db"
-	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/Autumn-27/artex/internal/testdb"
 )
 
-// TestMain acquires a PostgreSQL advisory lock (7337741002) for the entire
-// agent test suite so cross-package DELETE cleanup races with db/server
-// packages are avoided when running `go test ./...`.
+// TestMain gives this package its own PostgreSQL database (see internal/testdb) so a
+// `go test ./...` run does not make db/agent/server tests contend for one database.
+// Tests that need PG still skip themselves when no DSN is set.
 func TestMain(m *testing.M) {
-	dsn, _, err := db.DSN()
-	if err != nil {
-		os.Exit(m.Run())
+	if _, err := testdb.Isolate("agent"); err != nil {
+		println(err.Error())
+		os.Exit(1)
 	}
-	conn, err := sql.Open("pgx", dsn)
-	if err != nil || conn.Ping() != nil {
-		os.Exit(m.Run())
-	}
-	defer conn.Close()
-	if _, err := conn.Exec(`SELECT pg_advisory_lock(7337741002)`); err != nil {
-		os.Exit(m.Run())
-	}
-	defer conn.Exec(`SELECT pg_advisory_unlock(7337741002)`) //nolint:errcheck
 	os.Exit(m.Run())
 }

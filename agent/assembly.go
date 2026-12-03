@@ -64,10 +64,22 @@ func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) 
 	// 无论它来自 SDK 默认集、DB 绑定、MCP 还是自定义工具。
 	out = stripCodeAuditDeniedTools(out)
 	out, def.FindingGuidance = findingWorkflowTools(agentKey, out)
-	for i, t := range out {
-		out[i] = guardPanic(t)
+	// 每次 AugmentTools 调用 = 一次 run：这里创建该 run 专属的重复失败熔断器，
+	// 并把它套在所有工具最外层（连 panic 兜底之后，覆盖 domain/SDK/MCP/skill）。
+	// 见 repeatguard.go：同一 (工具, 参数) 连续失败 3 次后停止探索、只放行写回。
+	// 熔断拒绝与 panic 兜底都在 metering 外层，故必须带上 RunInfo 才能补记账本。
+	return guardTools(ctx, agentKey, out), def, cleanup
+}
+
+func guardTools(ctx context.Context, agentKey string, tools []actool.CoreTool) []actool.CoreTool {
+	ri := RunInfoFrom(ctx)
+	breaker := newRepeatGuardFor(agentKey, ri)
+	breaker.setTools(tools)
+	guarded := make([]actool.CoreTool, len(tools))
+	for i, t := range tools {
+		guarded[i] = breaker.guard(guardPanicFor(t, agentKey, ri))
 	}
-	return out, def, cleanup
+	return guarded
 }
 
 // guardPanic turns a panicking tool handler into an ordinary tool error. The
@@ -77,13 +89,33 @@ func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) 
 // last, so it covers every tool the agent can reach: domain, SDK, MCP and skill.
 func guardPanic(t actool.CoreTool) actool.CoreTool { return &guardedTool{CoreTool: t} }
 
-type guardedTool struct{ actool.CoreTool }
+// guardPanicFor is guardPanic for a real run: it carries the attribution so a
+// recovered panic can still produce a ledger row (see toolcall_observer.go).
+func guardPanicFor(t actool.CoreTool, agentKey string, ri RunInfo) actool.CoreTool {
+	return &guardedTool{CoreTool: t, agentKey: agentKey, ri: ri}
+}
+
+type guardedTool struct {
+	actool.CoreTool
+	agentKey string
+	ri       RunInfo
+}
+
+// AcceptsRawInput forwards the SDK's optional schema opt-out. guardPanic is applied
+// LAST (see GuardedTools), so without this method the outermost wrapper would report
+// false and every inner tool's RawInput would be dead. See AcceptsRawInput in
+// toolflags.go.
+func (g *guardedTool) AcceptsRawInput() bool { return AcceptsRawInput(g.CoreTool) }
 
 func (g *guardedTool) Call(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (res actool.Result, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("[tools] %s panic: %v\n%s", g.Name(), r, debug.Stack())
-			res, err = actool.Errorf(fmt.Sprintf("工具 %s 内部错误：%v（本次调用已失败，可换个参数或改用别的工具）", g.Name(), r)), nil
+			// 这次调用在 meteredTool 之前就 panic 了，账本里没有它的行 → 补记一行。
+			if ClaimToolUsage(ctx, tc) {
+				observeShortCircuit(ToolCallShortCircuit{AgentKey: g.agentKey, Run: g.ri, Tool: g.Name(), Args: in, ErrorKind: ErrorKindPanic})
+			}
+			res, err = actool.Errorf(PanicErrorMarker+fmt.Sprintf("工具 %s 内部错误：%v（本次调用已失败，可换个参数或改用别的工具）", g.Name(), r)), nil
 		}
 	}()
 	return g.CoreTool.Call(ctx, in, tc)

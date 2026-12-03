@@ -10,16 +10,25 @@ import (
 // (structure read-only, per-param description/default editable), agent binding,
 // and the on/off switch. See schema.sql §H and agent/toolcatalog.go.
 type Tool struct {
-	Key         string          `json:"key"`
-	System      bool            `json:"system"`
-	Description string          `json:"description"`
-	Schema      json.RawMessage `json:"schema"`
-	Agents      []string        `json:"agents"`
-	Enabled     bool            `json:"enabled"`
-	Kind        string          `json:"kind"`     // builtin | command | script | http
-	Exec        json.RawMessage `json:"exec"`     // 自定义工具执行规格(kind!=builtin)
-	Deferred    bool            `json:"deferred"` // schema 延迟(走 SearchExtraTools/ExecuteExtraTool)
-	Calls       int             `json:"calls"`    // runtime ledger aggregate; not stored in tools
+	Key          string          `json:"key"`
+	System       bool            `json:"system"`
+	Description  string          `json:"description"`
+	Schema       json.RawMessage `json:"schema"`
+	Agents       []string        `json:"agents"`
+	Enabled      bool            `json:"enabled"`
+	Kind         string          `json:"kind"`     // builtin | command | script | http
+	Exec         json.RawMessage `json:"exec"`     // 自定义工具执行规格(kind!=builtin)
+	Deferred     bool            `json:"deferred"` // schema 延迟(走 SearchExtraTools/ExecuteExtraTool)
+	Calls        int             `json:"calls"`    // runtime ledger aggregate; not stored in tools
+	OutcomeCalls *int            `json:"outcome_calls,omitempty"`
+	// Errors / AvgLatencyMs 与 Calls 一样来自 tool_usage 账本（只统计本库，归档任务
+	// 只贡献 calls），用于在工具页直接看出"哪个工具在反复失败"。
+	//
+	// 用指针是为了把"没有数据"和"0 次失败"分开：归档任务的聚合只保留调用次数，没有
+	// 失败数与耗时；此时保持 nil，JSON 里就不出现该字段，页面显示 "—"。若用 int，
+	// 页面只会显示 "失败 0 / 0ms"，把"不知道"说成了"没失败"。
+	Errors       *int `json:"errors,omitempty"`
+	AvgLatencyMs *int `json:"avg_latency_ms,omitempty"`
 }
 
 const toolCols = `key, system, description, schema, agents, enabled, kind, exec, deferred`
@@ -101,6 +110,12 @@ func (d *DB) RefreshToolDefaults(key, desc string, schema json.RawMessage) error
 		schema = json.RawMessage("{}")
 	}
 	_, err := d.Exec(`UPDATE tools SET description=$2, schema=$3, updated_at=now() WHERE key=$1 AND system`, key, desc, schema)
+	return err
+}
+
+// RepairToolSchema updates the stored schema if it still matches the observed row.
+func (d *DB) RepairToolSchema(key string, previous, repaired json.RawMessage) error {
+	_, err := d.Exec(`UPDATE tools SET schema=$3, updated_at=now() WHERE key=$1 AND system AND schema=$2`, key, previous, repaired)
 	return err
 }
 

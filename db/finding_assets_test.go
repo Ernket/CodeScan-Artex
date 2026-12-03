@@ -90,7 +90,7 @@ func TestBuildFindingAssetTree(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	tree, err := d.BuildFindingAssetTree(FindingFilter{TaskID: strconv.FormatInt(tk.ID, 10)})
+	tree, err := d.BuildFindingAssetTree(FindingFilter{Scope: FindingScope{All: true}, TaskID: strconv.FormatInt(tk.ID, 10)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -190,7 +190,7 @@ func TestFindingAssetScopeFilter(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	base := FindingFilter{TaskID: strconv.FormatInt(tk.ID, 10)}
+	base := FindingFilter{Scope: FindingScope{All: true}, TaskID: strconv.FormatInt(tk.ID, 10)}
 	cases := []struct {
 		name  string
 		scope string

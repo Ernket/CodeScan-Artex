@@ -99,7 +99,7 @@ func TestFindingsPageAndStats(t *testing.T) {
 	}
 
 	// Filter by our vulnclass → exactly the 6 seeded rows, paged 2 per page.
-	p1, total, err := d.ListFindingsPage(FindingFilter{VulnClass: vc, Sort: "severity"}, 1, 2)
+	p1, total, err := d.ListFindingsPage(FindingFilter{Scope: FindingScope{All: true}, VulnClass: vc, Sort: "severity"}, 1, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,7 +121,7 @@ func TestFindingsPageAndStats(t *testing.T) {
 	}
 
 	// Combined filter: vulnclass + status=pending → 2 rows.
-	pend, total, err := d.ListFindingsPage(FindingFilter{VulnClass: vc, Status: FindingPending}, 1, 50)
+	pend, total, err := d.ListFindingsPage(FindingFilter{Scope: FindingScope{All: true}, VulnClass: vc, Status: FindingPending}, 1, 50)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -130,7 +130,7 @@ func TestFindingsPageAndStats(t *testing.T) {
 	}
 
 	// Combined filter: vulnclass + severity=high → 3 rows.
-	_, total, err = d.ListFindingsPage(FindingFilter{VulnClass: vc, Severity: "high"}, 1, 50)
+	_, total, err = d.ListFindingsPage(FindingFilter{Scope: FindingScope{All: true}, VulnClass: vc, Severity: "high"}, 1, 50)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -185,7 +185,7 @@ func TestFindingsPageAndStats(t *testing.T) {
 	} {
 		t.Run("query_"+test.name, func(t *testing.T) {
 			matches, searchTotal, searchErr := d.ListFindingsPage(
-				FindingFilter{VulnClass: vc, Query: test.query}, 1, 20,
+				FindingFilter{Scope: FindingScope{All: true}, VulnClass: vc, Query: test.query}, 1, 20,
 			)
 			if searchErr != nil || searchTotal != test.want || len(matches) != test.want {
 				t.Fatalf("query %q: len=%d total=%d err=%v, want %d", test.query, len(matches), searchTotal, searchErr, test.want)
@@ -195,7 +195,7 @@ func TestFindingsPageAndStats(t *testing.T) {
 	if _, err := d.Exec(`UPDATE findings SET name=$1 WHERE id=$2`, "literal %_ marker", ids[1]); err != nil {
 		t.Fatal(err)
 	}
-	matches, searchTotal, err := d.ListFindingsPage(FindingFilter{VulnClass: vc, Query: "%_"}, 1, 20)
+	matches, searchTotal, err := d.ListFindingsPage(FindingFilter{Scope: FindingScope{All: true}, VulnClass: vc, Query: "%_"}, 1, 20)
 	if err != nil || searchTotal != 1 || len(matches) != 1 || matches[0].ID != ids[1] {
 		t.Fatalf("query wildcards must be literal: matches=%+v total=%d err=%v", matches, searchTotal, err)
 	}
@@ -246,7 +246,7 @@ func TestListFindingsPageUsesStableIDTieBreaker(t *testing.T) {
 		t.Run(sort, func(t *testing.T) {
 			var got []int64
 			for page := 1; page <= 3; page++ {
-				items, total, pageErr := d.ListFindingsPage(FindingFilter{VulnClass: vc, Sort: sort}, page, 3)
+				items, total, pageErr := d.ListFindingsPage(FindingFilter{Scope: FindingScope{All: true}, VulnClass: vc, Sort: sort}, page, 3)
 				if pageErr != nil {
 					t.Fatal(pageErr)
 				}
@@ -306,7 +306,7 @@ func TestFindingGroupsAndUnassignedPaging(t *testing.T) {
 		}
 	}
 	matchedGroups, matchedGroupTotal, matchedFindingTotal, err := d.ListFindingGroups(
-		FindingFilter{VulnClass: vc, Query: "summary 0"}, 1, 10,
+		FindingFilter{Scope: FindingScope{All: true}, VulnClass: vc, Query: "summary 0"}, 1, 10,
 	)
 	if err != nil || matchedGroupTotal != 1 || matchedFindingTotal != 1 || len(matchedGroups) != 1 ||
 		matchedGroups[0].TaskID == nil || *matchedGroups[0].TaskID != taskA.ID {
@@ -319,14 +319,14 @@ func TestFindingGroupsAndUnassignedPaging(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	page, groupTotal, findingTotal, err := d.ListFindingGroups(FindingFilter{VulnClass: vc, Sort: "severity"}, 1, 1)
+	page, groupTotal, findingTotal, err := d.ListFindingGroups(FindingFilter{Scope: FindingScope{All: true}, VulnClass: vc, Sort: "severity"}, 1, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(page) != 1 || groupTotal != 2 || findingTotal != 4 {
 		t.Fatalf("page totals: items=%d groups=%d findings=%d", len(page), groupTotal, findingTotal)
 	}
-	groups, _, _, err := d.ListFindingGroups(FindingFilter{VulnClass: vc}, 1, 10)
+	groups, _, _, err := d.ListFindingGroups(FindingFilter{Scope: FindingScope{All: true}, VulnClass: vc}, 1, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -355,7 +355,7 @@ func TestFindingGroupsAndUnassignedPaging(t *testing.T) {
 	if err := d.SetPaused(taskA.ID, true); err != nil {
 		t.Fatal(err)
 	}
-	groups, _, _, err = d.ListFindingGroups(FindingFilter{VulnClass: vc}, 1, 10)
+	groups, _, _, err = d.ListFindingGroups(FindingFilter{Scope: FindingScope{All: true}, VulnClass: vc}, 1, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -368,7 +368,7 @@ func TestFindingGroupsAndUnassignedPaging(t *testing.T) {
 	if err := d.Enqueue(taskA.ID, "resume"); err != nil {
 		t.Fatal(err)
 	}
-	groups, _, _, err = d.ListFindingGroups(FindingFilter{VulnClass: vc}, 1, 10)
+	groups, _, _, err = d.ListFindingGroups(FindingFilter{Scope: FindingScope{All: true}, VulnClass: vc}, 1, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -378,7 +378,7 @@ func TestFindingGroupsAndUnassignedPaging(t *testing.T) {
 	if err := d.SetStatus(taskA.ID, "done"); err != nil {
 		t.Fatal(err)
 	}
-	groups, _, _, err = d.ListFindingGroups(FindingFilter{VulnClass: vc}, 1, 10)
+	groups, _, _, err = d.ListFindingGroups(FindingFilter{Scope: FindingScope{All: true}, VulnClass: vc}, 1, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -386,22 +386,22 @@ func TestFindingGroupsAndUnassignedPaging(t *testing.T) {
 		t.Fatalf("terminal task status must win over queued flag: %+v", groups)
 	}
 
-	orphans, total, err := d.ListFindingsPage(FindingFilter{VulnClass: vc, TaskID: FindingUnassignedTask}, 1, 10)
+	orphans, total, err := d.ListFindingsPage(FindingFilter{Scope: FindingScope{All: true}, VulnClass: vc, TaskID: FindingUnassignedTask}, 1, 10)
 	if err != nil || total != 2 || len(orphans) != 2 {
 		t.Fatalf("unassigned page: len=%d total=%d err=%v", len(orphans), total, err)
 	}
 	maxPage := int(^uint(0) >> 1)
-	farFindings, farTotal, err := d.ListFindingsPage(FindingFilter{VulnClass: vc}, maxPage, 200)
+	farFindings, farTotal, err := d.ListFindingsPage(FindingFilter{Scope: FindingScope{All: true}, VulnClass: vc}, maxPage, 200)
 	if err != nil || farTotal != len(seed) || len(farFindings) != 0 {
 		t.Fatalf("far finding page: len=%d total=%d err=%v", len(farFindings), farTotal, err)
 	}
-	farGroups, farGroupTotal, farFindingTotal, err := d.ListFindingGroups(FindingFilter{VulnClass: vc}, maxPage, 100)
+	farGroups, farGroupTotal, farFindingTotal, err := d.ListFindingGroups(FindingFilter{Scope: FindingScope{All: true}, VulnClass: vc}, maxPage, 100)
 	if err != nil || farGroupTotal != 2 || farFindingTotal != len(seed) || len(farGroups) != 0 {
 		t.Fatalf("far group page: len=%d groups=%d findings=%d err=%v",
 			len(farGroups), farGroupTotal, farFindingTotal, err)
 	}
 	filtered, filteredGroups, filteredFindings, err := d.ListFindingGroups(
-		FindingFilter{VulnClass: vc, Status: FindingResolved}, 1, 10,
+		FindingFilter{Scope: FindingScope{All: true}, VulnClass: vc, Status: FindingResolved}, 1, 10,
 	)
 	if err != nil || filteredGroups != 1 || filteredFindings != 1 || len(filtered) != 1 || filtered[0].High != 1 {
 		t.Fatalf("filtered groups: %+v groups=%d findings=%d err=%v", filtered, filteredGroups, filteredFindings, err)

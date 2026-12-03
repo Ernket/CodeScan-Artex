@@ -337,6 +337,9 @@ func (s *Server) attachUploadToTask(caller *db.User, t *Task, uploadID string) e
 		_ = os.RemoveAll(stageDir)
 	}
 	log.Printf("[upload] %s → 任务 #%s 源码目录 %s", uploadID, t.ID, rel)
+	// 源码已就位：顺手把候选面索引建好，让任务详情页在用户点「开始」之前就能看到地图。
+	// 幂等、best-effort（launchTask 里还有一次兜底调用）。
+	s.EnsureSourceIndex(t)
 	return nil
 }
 

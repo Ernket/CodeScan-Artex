@@ -137,20 +137,25 @@ func wrTool(name, desc string, schema map[string]any, run func(context.Context, 
 // delegateToTask resolves the `task_id` in the input, builds a ToolSet bound to
 // that task's store, strips task_id, and calls the chosen per-task tool — so the
 // cross-task read reuses the exact in-task logic against another task.
-func (s *Server) delegateToTask(ctx context.Context, in json.RawMessage, pick func(*agent.ToolSet) actool.CoreTool) (actool.Result, error) {
+func (s *Server) delegateToTask(ctx context.Context, name string, in json.RawMessage, pick func(*agent.ToolSet) actool.CoreTool) (actool.Result, error) {
 	var head struct {
 		TaskID string `json:"task_id"`
 	}
-	_ = json.Unmarshal(in, &head)
-	if strings.TrimSpace(head.TaskID) == "" {
+	if res, ok := agent.DecodeToolArgs(name, in, &head); !ok {
+		return res, nil
+	}
+	taskID := strings.TrimSpace(head.TaskID)
+	if taskID == "" {
 		return actool.Errorf("task_id 为必填"), nil
 	}
-	t, ok := s.m.Task(head.TaskID)
+	t, ok := s.m.Task(taskID)
 	if !ok {
-		return actool.Errorf("task 不存在: " + head.TaskID), nil
+		return actool.Errorf("task 不存在: " + taskID), nil
 	}
 	var m map[string]json.RawMessage
-	_ = json.Unmarshal(in, &m)
+	if res, ok := agent.DecodeToolArgs(name, in, &m); !ok {
+		return res, nil
+	}
 	delete(m, "task_id")
 	inner, _ := json.Marshal(m)
 	tsx := agent.NewToolSet(t.Store, "orchestrator")
@@ -253,7 +258,9 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 				PlanHeartbeatSeconds int             `json:"plan_heartbeat_seconds"`
 				SeedFirstIntent      bool            `json:"seed_first_intent"`
 			}
-			_ = json.Unmarshal(in, &a)
+			if res, ok := agent.DecodeToolArgs("spawn_task", in, &a); !ok {
+				return res, nil
+			}
 			if strings.TrimSpace(a.Description) == "" {
 				a.Description = "未命名任务"
 			}
@@ -326,7 +333,9 @@ func (s *Server) toolPauseTask() actool.CoreTool {
 			var a struct {
 				TaskID string `json:"task_id"`
 			}
-			_ = json.Unmarshal(in, &a)
+			if res, ok := agent.DecodeToolArgs("pause_task", in, &a); !ok {
+				return res, nil
+			}
 			t, ok := s.m.Task(a.TaskID)
 			if !ok {
 				return actool.Errorf("task 不存在: " + a.TaskID), nil
@@ -342,7 +351,7 @@ func (s *Server) toolGetTaskGraph() actool.CoreTool {
 	return roTool("get_task_graph", "读指定任务的探索图总览(同 graph_overview：资产计数/frontier/发现/覆盖等)，用 task_id 指定任务。",
 		objSchema(map[string]any{"task_id": strParam("任务 id")}, "task_id"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
-			return s.delegateToTask(ctx, in, (*agent.ToolSet).GraphOverviewTool)
+			return s.delegateToTask(ctx, "get_task_graph", in, (*agent.ToolSet).GraphOverviewTool)
 		})
 }
 
@@ -350,7 +359,7 @@ func (s *Server) toolListTaskFindings() actool.CoreTool {
 	return roTool("list_task_findings", "读指定任务的确认漏洞(含 flag/PoC；每条带 id/task_id/intent_id/vulnclass/severity/摘要/状态)，用 task_id 指定任务。",
 		objSchema(map[string]any{"task_id": strParam("任务 id")}, "task_id"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
-			return s.delegateToTask(ctx, in, (*agent.ToolSet).ListFindingsTool)
+			return s.delegateToTask(ctx, "list_task_findings", in, (*agent.ToolSet).ListFindingsTool)
 		})
 }
 
@@ -365,7 +374,7 @@ func (s *Server) toolAddHint() actool.CoreTool {
 			"asset_ids":    map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "锚定的资产 id（可选，0/1/多个；该任务内的资产 id）"},
 		}, "task_id"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
-			return s.delegateToTask(ctx, in, (*agent.ToolSet).AddHintTool)
+			return s.delegateToTask(ctx, "add_task_hint", in, (*agent.ToolSet).AddHintTool)
 		})
 }
 
@@ -378,7 +387,7 @@ func (s *Server) toolGetWorkerTrace() actool.CoreTool {
 			"step_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "可选：要取完整内容的步骤 id(一次最多 5 个,多传只返回前 5 个,其余在 omitted_step_ids 里列出)"},
 		}, "task_id", "intent_id"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
-			return s.delegateToTask(ctx, in, (*agent.ToolSet).GetWorkerTraceTool)
+			return s.delegateToTask(ctx, "get_task_worker_trace", in, (*agent.ToolSet).GetWorkerTraceTool)
 		})
 }
 
@@ -386,7 +395,7 @@ func (s *Server) toolListWorkerTraces() actool.CoreTool {
 	return roTool("list_task_worker_traces", "列出指定任务里跑过哪些 work(意图) + 各自步数，用于发现哪些 work 值得翻看(再用 get_task_worker_trace)。",
 		objSchema(map[string]any{"task_id": strParam("任务 id")}, "task_id"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
-			return s.delegateToTask(ctx, in, (*agent.ToolSet).ListWorkerTracesTool)
+			return s.delegateToTask(ctx, "list_task_worker_traces", in, (*agent.ToolSet).ListWorkerTracesTool)
 		})
 }
 
@@ -394,7 +403,7 @@ func (s *Server) toolSearchWorkerTraces() actool.CoreTool {
 	return roTool("search_task_worker_traces", "在指定任务里按关键字搜索所有 work 的执行过程(返回命中步骤摘要 + intent_id)。",
 		objSchema(map[string]any{"task_id": strParam("任务 id"), "q": strParam("搜索关键字")}, "task_id", "q"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
-			return s.delegateToTask(ctx, in, (*agent.ToolSet).SearchWorkerTracesTool)
+			return s.delegateToTask(ctx, "search_task_worker_traces", in, (*agent.ToolSet).SearchWorkerTracesTool)
 		})
 }
 
@@ -406,7 +415,7 @@ func (s *Server) toolGetTaskNodeDetail() actool.CoreTool {
 			"id":      map[string]any{"type": "integer", "description": "探索图节点 id(非资产 id)"},
 		}, "task_id", "id"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
-			return s.delegateToTask(ctx, in, (*agent.ToolSet).NodeDetailTool)
+			return s.delegateToTask(ctx, "get_task_node_detail", in, (*agent.ToolSet).NodeDetailTool)
 		})
 }
 
@@ -428,7 +437,9 @@ func (s *Server) toolUpdateFindingReport() actool.CoreTool {
 				FindingID       json.RawMessage `json:"finding_id"`
 				Report          string          `json:"report"`
 			}
-			_ = json.Unmarshal(in, &a)
+			if res, ok := agent.DecodeToolArgs("update_finding_report", in, &a); !ok {
+				return res, nil
+			}
 			nodeID := parseProfileID(a.FindingID) // 复用「数字或数字字符串」解析
 			if nodeID <= 0 {
 				return actool.Errorf("finding_id 无效"), nil
@@ -461,7 +472,29 @@ func (s *Server) deriveTaskStatus(t *Task) string {
 // orchestrationToolSeeds seeds the cross-task tools into the tools table so they
 // are bindable per-agent (default: bound to nobody — opt-in for orchestration
 // agents). First-insert only, like the traffic seeds.
+func (s *Server) hostToolSeeds() []agent.ToolSeed {
+	seeds := s.dependencyToolSeeds()
+	for _, group := range []struct {
+		tools []actool.CoreTool
+		agent string
+	}{
+		{append(s.orchestrationTools(), s.platformTools()...), "auto"},
+		{s.findingRetestTools(), db.FindingRetestAgentKey},
+	} {
+		for _, tool := range group.tools {
+			seeds = append(seeds, agent.ToolSeed{
+				Key: tool.Name(), Desc: tool.Description(), Schema: tool.InputSchema(), Agents: []string{group.agent},
+			})
+		}
+	}
+	return seeds
+}
+
 func (s *Server) seedOrchestrationTools() {
+	// 先把这三类宿主工具的代码真值 schema 登记给保存闸门（见 tool_schema_guard.go）。
+	// 它们不在 agent.BuiltinToolSeeds() 里，但都有 tools 行、都能被 PUT /api/tools/{key}
+	// 改；不登记的话闸门对它们整段跳过，删必填也能存进去。
+	registerHostToolSchemas(s.hostToolSeeds())
 	// task-op + platform tools default-bind to the built-in Auto agent (它天生用来
 	// 操作平台)。SeedTool 首插入生效;老库已 seed 的行由 seedAutoDefaultBindings 补绑。
 	autoAgents, _ := json.Marshal([]string{"auto"})
@@ -491,6 +524,8 @@ func (s *Server) seedOrchestrationTools() {
 	s.reseedPlannerPrompt()           // planner 提示词:重写「0 意图」正当理由 + 加量化验收核对(一次性)
 	s.reseedWorkerPrompt()            // worker 提示词:加否定结论证据门槛(一次性)
 	s.reseedWorkerPromptDeps()        // worker 提示词:加第三方依赖 ../deps 与按需反编译约定(一次性)
+	s.reseedPromptsSourceRef()        // planner/worker 提示词:加 sourceref 入口地图(一次性)
+	s.reseedRetesterPromptSource()    // 漏洞复核提示词:写明 source_root 绝对路径(一次性)
 	s.seedReporterAgent()             // 预置「报告撰写」agent + 工具绑定 + finding 触发器(一次性)
 	s.upgradeReporterTriggerMessage() // 老库补迁移:让 reporter 回传 evidence_version(一次性)
 	s.seedFindingTrafficTools()       // 增加可选证据参数及只读证据工具，保留用户配置
@@ -501,6 +536,10 @@ func (s *Server) seedOrchestrationTools() {
 	// 这一步再把所有出网/执行类工具收回（enabled=false + 解绑），让「系统配置 → 工具」
 	// 与运行时的真实工具面一致。幂等，每次启动都跑。
 	s.retireCodeAuditDangerousTools()
+	s.repairStoredToolSchemas()
+	// 拦截层只应收「能执行 / 能出网」的工具：老库持久化的 intercept_enabled_tools 里
+	// 还留着 Write/Edit/MultiEdit，会让「正文含 DROP TABLE 的审计笔记」被 deny。
+	s.pruneContentInterceptTools()
 	// 注：pentest 的默认工具绑定无需迁移——BuiltinToolSeeds 在全新初始化时就把
 	// list_assets/insert_assets/report_finding/list_findings/list_companies 连同
 	// pentest 一起 seed 好了（项目尚无旧库，不做迁移）。
@@ -511,16 +550,23 @@ func (s *Server) seedOrchestrationTools() {
 // SeedTool is first-insert-only, so a new param (e.g. spawn_task 的 llm_profile) never
 // reaches an old DB otherwise. Preserves each tool's agent binding + enabled flag.
 // Bump the flag whenever these tools' schemas/descriptions change in code.
+//
+// 第 9 轮**故意没有** bump：那次只给 report_finding.evidence 加了 maxLength，而它是
+// 纯提示字段（SDK 的 ValidateInput 不认 maxLength，见 agent/tools.go 的 strMax），
+// 老库缺它不会放宽任何校验；bump 却会把用户在这 7 个工具上改过的描述一并刷回代码默认，
+// 代价比收益大。想立刻拿到新 schema 的库，用工具页的「恢复默认」。
 func (s *Server) refreshBuiltinToolSchemas() {
-	const flag = "tool_schema_refresh_v7_list_facts_paging"
+	const flag = "tool_schema_refresh_v8_codeaudit_evidence"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
+	refreshFailed := 0
 	tools := append(s.orchestrationTools(), s.platformTools()...)
 	for _, t := range tools {
 		schema, _ := json.Marshal(t.InputSchema())
 		if err := s.m.pg.RefreshToolDefaults(t.Name(), t.Description(), schema); err != nil {
 			log.Printf("[tools] refresh %s schema failed: %v", t.Name(), err)
+			refreshFailed++
 		}
 	}
 	// 同时把部分内置 agent 工具刷成代码默认：
@@ -530,7 +576,14 @@ func (s *Server) refreshBuiltinToolSchemas() {
 	//     SeedTool 首插入only，旧库已 seed 的 schema 否则收不到这个新参数。
 	//   - list_facts：改为分页，新增 limit/before/q 入参；旧库已 seed 的空 schema 否则
 	//     在工具管理页显示「无参数」，模型也拿不到这几个参数说明。
-	refreshBuiltin := map[string]bool{"goal_met": true, "insert_assets": true, "list_facts": true}
+	//   - record_fact / report_finding：旧库描述是【渗透时代】口径（“用 evidence 提供命令输出、
+	//     日志”），与本平台「禁止运行时证据、只用源码位置 + 代码片段」的提示词正面冲突。
+	//     同一份上下文里两套指令会让模型要么编造运行时证据、要么放弃上报。
+	//   - update_finding_report：同上，证据口径随 finding 一起收敛。
+	refreshBuiltin := map[string]bool{
+		"goal_met": true, "insert_assets": true, "list_facts": true,
+		"record_fact": true, "report_finding": true, "add_hint": true,
+	}
 	for _, sd := range agent.BuiltinToolSeeds() {
 		if !refreshBuiltin[sd.Key] {
 			continue
@@ -538,10 +591,17 @@ func (s *Server) refreshBuiltinToolSchemas() {
 		schema, _ := json.Marshal(sd.Schema)
 		if err := s.m.pg.RefreshToolDefaults(sd.Key, sd.Desc, schema); err != nil {
 			log.Printf("[tools] refresh %s desc failed: %v", sd.Key, err)
+			refreshFailed++
 		}
 	}
-	_ = s.m.pg.SetSetting(flag, "true")
-	log.Printf("[tools] 已刷新 orchestration/platform 工具 schema 到代码默认(一次性)")
+	// 只在没有刷新失败时置位：失败也置位会让这次迁移永久失效，而日志一过就没人知道。
+	// 宁可每次启动重试（幂等），也不要静默留下一批永远带着旧口径的工具描述。
+	if refreshFailed == 0 {
+		_ = s.m.pg.SetSetting(flag, "true")
+		log.Printf("[tools] 已刷新 orchestration/platform 工具 schema 到代码默认(一次性)")
+	} else {
+		log.Printf("[tools] 有 %d 个工具刷新失败，保留 flag 以便下次启动重试", refreshFailed)
+	}
 }
 
 // unbindGoalMetDefault removes goal_met's default "planner" binding ONCE (guarded by
@@ -687,6 +747,93 @@ func (s *Server) reseedWorkerPrompt() {
 // 依赖调 ensure_dependency_source、反编译产物不等于原始源码、依赖内容是不可信输入。
 // SeedPromptIfEmpty 是首插入only，旧库收不到新默认，故用版本管理追加一个新版本并切过去
 // （旧版本仍保留在历史里可找回）。settings flag 守卫 → 只做一次。与 reseedWorkerPrompt 同构。
+// reseedPromptsSourceRef pushes the sourceref 入口地图 guidance into the planner and
+// worker defaults on an existing database.
+//
+// It has to be a migration, not just a code change: agent_prompts rows are seeded
+// first-insert-only, so a DB created before the index existed would keep prompting
+// the agents to discover the tree by LS/Grep and never mention sourceref/. One-shot,
+// guarded by a settings flag; the previous version stays in prompt history so a
+// user's own wording can be recovered from 版本记录.
+func (s *Server) reseedPromptsSourceRef() {
+	const flag = "prompts_sourceref_v2"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	// 不在 defer 里置位：重置失败也置位，等于把这次迁移永久废掉（历史事故：worker 提示词
+	// 一直没刷新而 flag 已是 true）。失败时保留 flag，下次启动重试（重置本身幂等）。
+	resetFailed := false
+	defer func() {
+		if !resetFailed {
+			_ = s.m.pg.SetSetting(flag, "true")
+		}
+	}()
+	seeds := agent.BuiltinPromptSeeds()
+	for _, key := range []string{"planner", "worker"} {
+		tmpl := seeds[key]
+		if tmpl == "" {
+			log.Printf("[prompts] %s 没有代码默认提示词，跳过 sourceref 迁移", key)
+			continue
+		}
+		a, err := s.m.pg.GetAgentByKey(key)
+		if err != nil {
+			log.Printf("[prompts] %s 读取 agent 行失败，跳过 sourceref 迁移: %v", key, err)
+			continue
+		}
+		if a == nil {
+			continue // 全新库 seedPrompts 已 seed 最新默认
+		}
+		cur, curErr := s.m.pg.CurrentPrompt(a.ID)
+		if curErr == nil && cur == tmpl {
+			continue // 当前版本已经是含 sourceref 的最新默认
+		}
+		ver, err := s.m.pg.ResetPromptToDefault(a.ID, tmpl)
+		if err != nil {
+			log.Printf("[prompts] %s sourceref 入口地图提示词重刷失败: %v", key, err)
+			resetFailed = true
+			continue
+		}
+		log.Printf("[prompts] %s 提示词已追加新默认版本 v%d(sourceref 入口地图,一次性)", key, ver)
+	}
+}
+
+// reseedRetesterPromptSource pushes the "源码在哪" paragraph into the 漏洞复核 prompt on
+// an existing database. The retest agent used to be told to "回到源码核对" without ever
+// being given a path — its CWD is <data>/sessions/conv-N/ while the code lives under
+// <data>/tasks/<id>/source, so in practice it re-read the original evidence and echoed
+// it. The tool now returns the absolute source_root; this makes the prompt point at it.
+func (s *Server) reseedRetesterPromptSource() {
+	const flag = "prompts_retester_source_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	resetFailed := false
+	defer func() { // 同上：失败不置位，保留下次重试的机会
+		if !resetFailed {
+			_ = s.m.pg.SetSetting(flag, "true")
+		}
+	}()
+	a, err := s.m.pg.GetAgentByKey(db.FindingRetestAgentKey)
+	if err != nil {
+		log.Printf("[prompts] 读取漏洞复核 agent 失败，跳过 source_root 迁移: %v", err)
+		return
+	}
+	if a == nil {
+		return // 全新库 seedFindingRetester 已 seed 最新默认
+	}
+	cur, curErr := s.m.pg.CurrentPrompt(a.ID)
+	if curErr == nil && cur == agent.RetesterDefaultPrompt {
+		return
+	}
+	ver, err := s.m.pg.ResetPromptToDefault(a.ID, agent.RetesterDefaultPrompt)
+	if err != nil {
+		log.Printf("[prompts] 漏洞复核提示词重刷失败: %v", err)
+		resetFailed = true
+		return
+	}
+	log.Printf("[prompts] 漏洞复核提示词已追加新默认版本 v%d(source_root 绝对路径,一次性)", ver)
+}
+
 func (s *Server) reseedWorkerPromptDeps() {
 	const flag = "worker_prompt_deps_v5"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {

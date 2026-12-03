@@ -28,6 +28,14 @@ import {
 } from "@/components/ui/card";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import {
   Sheet,
   SheetContent,
   SheetDescription,
@@ -35,7 +43,7 @@ import {
   SheetTitle,
 } from "@/components/ui/sheet";
 import { api } from "@/lib/api";
-import type { Agent, Tool } from "@/lib/types";
+import type { Agent, Tool, ToolUsageStat } from "@/lib/types";
 
 // Traffic tools are host tools gated by the global 流量捕获 switch: bindable, but
 // only usable when capture is on. Keep in sync with traffic.SeedToolMetas.
@@ -338,13 +346,29 @@ function ToolGridCard({ tool, onClick }: { tool: Tool; onClick: () => void }) {
             已停用
           </Badge>
         )}
-        <Badge
-          variant="secondary"
-          className="ml-auto px-1.5 py-0 text-[10px] tabular-nums"
-          title={`累计调用 ${tool.calls ?? 0} 次`}
-        >
-          调用 {tool.calls ?? 0}
-        </Badge>
+        <div className="ml-auto flex items-center gap-1">
+          <Badge
+            variant="secondary"
+            className="px-1.5 py-0 text-[10px] tabular-nums"
+            title={`记录了执行结果的调用次数。累计 ${tool.calls ?? 0} 次，含只有调用计数的历史记录。`}
+          >
+            调用 {tool.outcome_calls ?? "—"}
+          </Badge>
+          <Badge
+            variant={(tool.errors ?? 0) > 0 ? "destructive" : "outline"}
+            className="px-1.5 py-0 text-[10px] tabular-nums"
+            title="已记录结果的调用中的失败数，包括参数校验、权限拒绝和执行错误。"
+          >
+            失败 {tool.errors === undefined ? "—" : tool.errors}
+          </Badge>
+          <Badge
+            variant="outline"
+            className="px-1.5 py-0 text-[10px] tabular-nums"
+            title="成功调用的平均耗时（毫秒）。"
+          >
+            均耗 {tool.avg_latency_ms === undefined ? "—" : `${Math.round(tool.avg_latency_ms)}ms`}
+          </Badge>
+        </div>
       </div>
       <p className="text-muted-foreground line-clamp-1 h-4 text-xs">
         {tool.description || "（无描述）"}
@@ -365,13 +389,23 @@ function ToolGridCard({ tool, onClick }: { tool: Tool; onClick: () => void }) {
 
 export default function ToolsPage() {
   const [tools, setTools] = React.useState<Tool[]>([]);
+  const [uncataloguedUsage, setUncataloguedUsage] = React.useState<Record<string, ToolUsageStat>>({});
   const [agents, setAgents] = React.useState<Agent[]>([]);
   const [captureOn, setCaptureOn] = React.useState(false);
   const [selectedKey, setSelectedKey] = React.useState<string | null>(null);
   const [customEdit, setCustomEdit] = React.useState<Tool | "new" | null>(null);
 
   const reload = React.useCallback(() => {
-    api.tools().then(setTools).catch(() => setTools([]));
+    api
+      .toolCatalog()
+      .then((catalog) => {
+        setTools(catalog.tools ?? []);
+        setUncataloguedUsage(catalog.uncatalogued_usage ?? {});
+      })
+      .catch(() => {
+        setTools([]);
+        setUncataloguedUsage({});
+      });
   }, []);
   React.useEffect(() => {
     reload();
@@ -395,6 +429,9 @@ export default function ToolsPage() {
   const customTools = tools.filter((t) => !t.system && matchTool(t));
   const allSystemCount = tools.filter((t) => t.system).length;
   const allCustomCount = tools.filter((t) => !t.system).length;
+  const observedTools = Object.entries(uncataloguedUsage)
+    .filter(([key]) => key.toLowerCase().includes(query.trim().toLowerCase()))
+    .sort(([a], [b]) => a.localeCompare(b));
   // clicking a built-in tool opens the binding drawer; a custom tool opens its full editor.
   const openTool = (t: Tool) => (t.system ? setSelectedKey(t.key) : setCustomEdit(t));
 
@@ -484,6 +521,38 @@ export default function ToolsPage() {
           </Card>
         </TabsContent>
       </Tabs>
+
+      {observedTools.length > 0 && (
+        <section className="space-y-2 border-t pt-4" aria-labelledby="uncatalogued-tools">
+          <h2 id="uncatalogued-tools" className="text-sm font-semibold">未收录工具的调用统计</h2>
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead scope="col">工具</TableHead>
+                <TableHead scope="col" className="w-20 text-right">调用</TableHead>
+                <TableHead scope="col" className="w-20 text-right">失败</TableHead>
+                <TableHead scope="col" className="w-24 text-right">均耗</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {observedTools.map(([key, stats]) => (
+                <TableRow key={key}>
+                  <TableCell className="min-w-24 break-all font-mono whitespace-normal">{key}</TableCell>
+                  <TableCell className="text-right tabular-nums" title={"累计 " + stats.calls + " 次"}>
+                    {stats.outcome_calls || "—"}
+                  </TableCell>
+                  <TableCell className="text-right tabular-nums">
+                    {stats.outcome_calls > 0 ? stats.errors : "—"}
+                  </TableCell>
+                  <TableCell className="text-right tabular-nums">
+                    {stats.avg_latency_ms === undefined ? "—" : stats.avg_latency_ms + "ms"}
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        </section>
+      )}
 
       <Sheet open={!!selected} onOpenChange={(o) => !o && setSelectedKey(null)}>
         <SheetContent

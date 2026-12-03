@@ -69,7 +69,9 @@ func guardTestDB(t *testing.T) *db.DB {
 //
 // 用户要这个开关，是因为内置规则是对整个 tool_input 做子串/正则匹配的：Write 一个文件、
 // 只要内容里出现 "DROP TABLE"、TRUNCATE、"/delete" 这类词就会被 deny，而代码审计平台写
-// 报告、写 PoC、写修复建议时很容易带上这些词。
+// 报告、写 PoC、写修复建议时很容易带上这些词。正因如此，Write/Edit/MultiEdit 已经不在
+// 默认拦截集合里（见 TestContentToolsAreNotGatedByDefault），本用例改用仍然受管的
+// 执行类工具（Bash）来验证总开关本身。
 func TestMasterSwitchDisablesIntercept(t *testing.T) {
 	const marker = "artex-master-switch-marker"
 	d := guardTestDB(t)
@@ -80,8 +82,17 @@ func TestMasterSwitchDisablesIntercept(t *testing.T) {
 	it := intercept.New(d)
 	g := NewWithInterceptor(it)
 	input, _ := json.Marshal(map[string]string{"content": "报告里提到了 " + marker})
+	// 受管工具：Bash 永远在默认拦截集合里（执行类），不受"纯文本写入不拦截"的影响。
+	if err := it.SetEnabledTools([]string{"Bash"}); err != nil {
+		t.Fatal(err)
+	}
+	priorTools, err := it.GetEnabledTools()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = it.SetEnabledTools(priorTools) })
 
-	blocked, _, _ := g.Hooks().PreToolUse(context.Background(), "Write", input)
+	blocked, _, _ := g.Hooks().PreToolUse(context.Background(), "Bash", input)
 	if !blocked {
 		t.Fatal("总开关默认开启时，命中 deny 规则的调用应被拦截")
 	}
@@ -89,7 +100,7 @@ func TestMasterSwitchDisablesIntercept(t *testing.T) {
 	if err := it.SetEnabled(false); err != nil {
 		t.Fatal(err)
 	}
-	if blocked, _, _ = g.Hooks().PreToolUse(context.Background(), "Write", input); blocked {
+	if blocked, _, _ = g.Hooks().PreToolUse(context.Background(), "Bash", input); blocked {
 		t.Fatal("总开关关闭后不应再拦截任何调用")
 	}
 
@@ -97,7 +108,34 @@ func TestMasterSwitchDisablesIntercept(t *testing.T) {
 	if err := it.SetEnabled(true); err != nil {
 		t.Fatal(err)
 	}
-	if blocked, _, _ = g.Hooks().PreToolUse(context.Background(), "Write", input); !blocked {
+	if blocked, _, _ = g.Hooks().PreToolUse(context.Background(), "Bash", input); !blocked {
 		t.Fatal("总开关重新打开后应恢复拦截")
+	}
+}
+
+// TestContentToolsAreNotGatedByDefault locks in the fix for the self-lock described in
+// TestMasterSwitchDisablesIntercept: the built-in deny rules match the serialized
+// tool_input, so an audit note or patch that merely MENTIONS "DROP TABLE" / TRUNCATE /
+// "rm -rf" — i.e. the standard text of a SQL-injection or command-injection write-up —
+// was denied. Those rules exist to stop execution/network primitives, and this build has
+// none of them (see agent.CodeAuditTools), so the content-writing tools must stay out of
+// the intercept layer by default.
+func TestContentToolsAreNotGatedByDefault(t *testing.T) {
+	tools := intercept.DefaultEnabledTools()
+	gated := map[string]bool{}
+	for _, n := range tools {
+		gated[n] = true
+	}
+	for _, banned := range []string{"Write", "Edit", "MultiEdit"} {
+		if gated[banned] {
+			t.Errorf("%s 不该在默认拦截集合里：规则按 tool_input 正文匹配，会误杀 SQL/命令注入报告", banned)
+		}
+	}
+	// 执行类工具仍必须在集合内，否则拦截层等于被关掉。
+	// 只断言"集合非空"挡不住这个：把 Bash 全删、只留 web_search 也能通过。
+	for _, required := range []string{"Bash", "WebFetch", "web_search", "shell_open", "shell_send"} {
+		if !gated[required] {
+			t.Errorf("%s 必须在默认拦截集合里：它是执行/出网能力，拦截层就是为它存在的", required)
+		}
 	}
 }

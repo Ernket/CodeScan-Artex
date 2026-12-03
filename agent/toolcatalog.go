@@ -132,6 +132,12 @@ type overriddenTool struct {
 func (o *overriddenTool) Description() string         { return o.desc }
 func (o *overriddenTool) InputSchema() map[string]any { return o.schema }
 
+// AcceptsRawInput keeps the SDK's optional schema opt-out alive through the
+// decoration. Embedding actool.CoreTool does NOT forward it (the method is not part
+// of that interface), so without this line RawInput would be silently dead in
+// production. See AcceptsRawInput in toolflags.go.
+func (o *overriddenTool) AcceptsRawInput() bool { return AcceptsRawInput(o.CoreTool) }
+
 func (o *overriddenTool) Call(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
 	return o.CoreTool.Call(ctx, injectDefaults(in, o.schema), tc)
 }

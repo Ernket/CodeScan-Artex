@@ -392,6 +392,19 @@ func (d *DB) SetTaskSourcePath(id int64, sourcePath string) error {
 	return err
 }
 
+// SetTaskRoutesExpected stores how many candidate entrypoints the source index found.
+// Written once per index build (see server.EnsureSourceIndex); 0 means "not indexed".
+// It backs the interface-reconciliation metric, which must NOT be derived from what the
+// agent itself registered — otherwise a missed controller shrinks numerator and
+// denominator together and the percentage lies.
+func (d *DB) SetTaskRoutesExpected(id int64, routes int) error {
+	if routes < 0 {
+		routes = 0
+	}
+	_, err := d.Exec(`UPDATE tasks SET routes_expected=$2 WHERE id=$1`, id, routes)
+	return err
+}
+
 // SetTaskDepartment moves a task into another department (admin only). nil clears it.
 func (d *DB) SetTaskDepartment(id int64, departmentID *int64) (*Task, error) {
 	if departmentID == nil {

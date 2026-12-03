@@ -145,10 +145,27 @@ const settingEnabled = "intercept_enabled"
 
 // defaultEnabledTools is the hard-coded set of tools that enter the intercept
 // rule system when no intercept_enabled_tools setting has been saved.
+//
+// 只收「能执行 / 能出网」的工具。历史上这里还包含 Write / Edit / MultiEdit，那套
+// 规则是为渗透场景写的（防止 agent 在被测机器上删库）。代码审计平台把这些动作全删了，
+// 但拦截规则仍按【序列化的工具输入】匹配 tool_input —— 于是一条审计笔记或修复建议只要
+// 正文里出现 "DROP TABLE" / "TRUNCATE TABLE" / "rm -rf"（SQL 注入、命令注入报告的
+// 标准文本）就会被 deny，直接锁死最高频的两类发现。见 guard/guard.go 的注释。
+//
+// 老库里已持久化的 intercept_enabled_tools 由 server.pruneContentInterceptTools 一次性
+// 收敛，不会因为只改这里的默认值而失效。
 var defaultEnabledTools = []string{
 	"Bash", "WebFetch", "web_search",
 	"shell_open", "shell_send",
-	"Write", "Edit", "MultiEdit",
+}
+
+// DefaultEnabledTools returns a copy of the built-in intercept tool set. Exported so
+// callers (and tests) can reason about the default without a database: the persisted
+// intercept_enabled_tools setting overrides it at runtime.
+func DefaultEnabledTools() []string {
+	out := make([]string, len(defaultEnabledTools))
+	copy(out, defaultEnabledTools)
+	return out
 }
 
 // New creates an Interceptor backed by d. The rule cache is lazy-loaded on

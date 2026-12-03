@@ -32,14 +32,55 @@ var wrapupDefaults = map[string]string{
 }
 
 // wrapupTurnDefaults: 各 agent 收尾阶段【自身】的轮数预算内置默认(可被后台 >0 覆盖)。
-// 均给 10 轮,保证收尾阶段有足够步数落库。未命中走 genericWrapupTurns。
+//
+// worker 收到 4 轮：它的收尾阶段已经把 Read/Grep/Glob/LS/TodoWrite 全部隐藏（见下方
+// WrapupDisabledTools），这 4 轮只用于落库（record_fact / report_finding / insert_assets），
+// 每轮一次工具调用就够；原先给 10 轮，实测常被"再多写一条/再补一句"耗光，反而不如
+// 少而准。planner/mainagent 仍给 10：planner 要在收尾里批量 add_intent + prove_goal，
+// mainagent 要走的是给用户的总结，都不是"一次写回"能覆盖的。
 var wrapupTurnDefaults = map[string]int{
-	"worker":    10,
+	"worker":    4,
 	"planner":   10,
 	"mainagent": 10,
 }
 
 const genericWrapupTurns = 10
+
+// ---------- 收尾阶段要隐藏哪些工具（代码固定策略，后台不可编辑）----------
+//
+// 收尾（settlement）发生在预算耗尽之后，唯一目的是把手里的结论写回库
+// （record_fact / report_finding / insert_assets），而不是继续找新东西。
+//
+// 历史实现只给 worker 传了 []string{"Bash"}——而 Bash 在代码审计 agent 的工具面
+// 本就不存在（agent/codeaudit_tools.go 只保留 7 个本地文件工具，且 Bash 在兜底黑
+// 名单里），等于没禁。于是最后 10 轮常被"再看一处/再读一个文件"吃掉，本该落库的
+// 结论反而被步数挤掉；planner/mainagent 更是直接传 nil（全开）。
+//
+// 注意口径：Settlement.DisabledTools 只把工具从【给模型看的 schema 列表】里过滤
+// （norma/harness/query.go 的 filterToolSchemas），registry 仍能解析同名调用，所以
+// 这是"提示层收窄"，不是硬拒绝；真正的硬约束仍是预算本身。因此这里只管"哪些工具
+// 不该再出现在收尾上下文里"，不承担安全职责。
+var (
+	// wrapupReadTools：所有会"继续探索"的读类工具，收尾阶段一律收起。
+	wrapupReadTools = []string{"Read", "Grep", "Glob", "LS"}
+	// wrapupWorkerTools：worker 额外收起 TodoWrite——它的 todo 是本次 run 的临时
+	// 便签（每次 run 新建、退出即丢），收尾时记进去等于丢；planner 的 todo 按任务
+	// 持久化、且它的收尾词明确要求"用 TodoWrite 记下串行链"，故 planner 不在此列。
+	wrapupWorkerTools = []string{"Read", "Grep", "Glob", "LS", "TodoWrite", "Bash"}
+)
+
+// WrapupDisabledTools returns the tool names hidden during an agent's wrap-up phase.
+// nil means "no policy for this agent" (custom agents and chat keep whatever they
+// had). Returns a fresh slice so callers can't mutate the policy through it.
+func WrapupDisabledTools(agentKey string) []string {
+	switch agentKey {
+	case "worker":
+		return append([]string(nil), wrapupWorkerTools...)
+	case "planner", "mainagent":
+		return append([]string(nil), wrapupReadTools...)
+	}
+	return nil
+}
 
 const plannerWrapUpDefault = "你本轮规划的步数即将用尽——注意只是【这一轮】结束,系统之后仍会随态势变化再次唤醒你继续规划,并非任务终止,你无需在此收束整个规划。请把本轮已经想清楚的结论落地、别让这一轮白跑,但也【不要为了收尾硬凑意图】(本轮 0 个意图仍是完全正常的结果)：(1) 若已判断出【当前就该派发】的探索方向,用一次 add_intent 批量提交(想好的别憋着不发);(2) 对已被某发现/事实证明达成的目标,调 prove_goal 标记 met(别漏判);(3) 若识别出需要分步的串行利用链,用 TodoWrite 记下,便于下次唤醒接着派。做完直接结束本轮,无需输出总结文本。"
 
@@ -91,10 +132,15 @@ func resolveWrapupTurns(agentKey string) int {
 // turn budget are admin-editable per agent; disabled tools are code-owned policy so
 // a user can't edit away the "stop probing" guardrail. Resolved fresh each run
 // (reads DB live), so edits apply on the next run without a restart.
-func wrapupSettlement(agentKey string, disabledTools []string) *harness.Settlement {
+//
+// 禁用清单【没有】入参，只能由 WrapupDisabledTools(agentKey) 决定。旧签名接受一个
+// disabledTools 参数，结果 worker 的 deadline 分支传了 []string{"Bash"}（Bash 在本
+// 平台根本不存在），把整条禁用策略静默变成空操作。把它从签名里删掉，这类分支就再也
+// 传不进错的值。
+func wrapupSettlement(agentKey string) *harness.Settlement {
 	return &harness.Settlement{
 		Prompt:        resolveWrapup(agentKey),
-		DisabledTools: disabledTools,
+		DisabledTools: WrapupDisabledTools(agentKey),
 		MaxTurns:      resolveWrapupTurns(agentKey),
 	}
 }
@@ -153,11 +199,12 @@ func resolveTaskTimeoutTurns(agentKey string) int {
 //   - clamped=false → 任务还早：两种 reason 都用 per-run 词（即退化为 wrapupSettlement）。
 //
 // 交给 harness 的 PromptByReason 在收尾时按【实际】reason 现场挑，无 build 时错配。
-func wrapupSettlementForTask(agentKey string, disabledTools []string, clamped bool) *harness.Settlement {
+// DisabledTools 与 wrapupSettlement 同源（见那里的注释）：不再由调用方传入。
+func wrapupSettlementForTask(agentKey string, clamped bool) *harness.Settlement {
 	perRun := resolveWrapup(agentKey)
 	st := &harness.Settlement{
 		Prompt:        perRun, // 兜底(也是非 clamped 时两种 reason 的取值)
-		DisabledTools: disabledTools,
+		DisabledTools: WrapupDisabledTools(agentKey),
 		MaxTurns:      resolveWrapupTurns(agentKey),
 	}
 	if clamped {

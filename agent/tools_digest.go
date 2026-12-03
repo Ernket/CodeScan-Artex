@@ -131,7 +131,9 @@ func (t *ToolSet) expandDigest() actool.CoreTool {
 			var in struct {
 				ID int64 `json:"id"`
 			}
-			_ = json.Unmarshal(raw, &in)
+			if res, ok := decodeToolArgs("expand_digest", raw, &in); !ok {
+				return res, nil
+			}
 			n, store, srcTaskID := t.resolveDigest(in.ID)
 			if n == nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("#%d 不是 digest 节点（本任务或直接关联任务里都没找到）", in.ID)})

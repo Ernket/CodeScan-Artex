@@ -17,7 +17,8 @@ func TestPoolProfilesOrder(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer d.Close()
+	// 关闭连接必须用 Cleanup 且【第一个注册】：cleanups 是 LIFO，它会最后执行；而 defer 会在函数返回时先跑，随后的删行 cleanup 就会打到已关闭的连接池上静默失败，留下唯一键冲突给下一次运行。
+	t.Cleanup(func() { d.Close() })
 
 	mk := func(name string, priority int, exclude bool, key string) int64 {
 		id, err := d.SaveProfile(&LLMProfile{
@@ -69,7 +70,8 @@ func TestConfigStores(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer d.Close()
+	// 关闭连接必须用 Cleanup 且【第一个注册】：cleanups 是 LIFO，它会最后执行；而 defer 会在函数返回时先跑，随后的删行 cleanup 就会打到已关闭的连接池上静默失败，留下唯一键冲突给下一次运行。
+	t.Cleanup(func() { d.Close() })
 
 	// LLM profile: save, active, key never serialized
 	pid, err := d.SaveProfile(&LLMProfile{Name: "t-default", Format: "openai", Model: "gpt-x", APIKey: "secret123"})

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -80,7 +81,9 @@ func (s *Server) toolCreateSkill() actool.CoreTool {
 		}, "name", "description"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct{ Name, Description, Instructions string }
-			_ = json.Unmarshal(in, &a)
+			if res, ok := agent.DecodeToolArgs("create_skill", in, &a); !ok {
+				return res, nil
+			}
 			if !validSkillName(a.Name) {
 				return actool.Errorf("skill 名不合法(小写字母开头，仅字母/数字/连字符，≤64)"), nil
 			}
@@ -122,7 +125,9 @@ func (s *Server) toolUpdateSkillFile() actool.CoreTool {
 		}, "name", "content"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct{ Name, File, Content string }
-			_ = json.Unmarshal(in, &a)
+			if res, ok := agent.DecodeToolArgs("update_skill_file", in, &a); !ok {
+				return res, nil
+			}
 			if !validSkillName(a.Name) {
 				return actool.Errorf("skill 名不合法"), nil
 			}

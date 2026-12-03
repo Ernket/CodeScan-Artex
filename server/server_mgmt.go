@@ -755,15 +755,22 @@ func (s *Server) pgListTools(w http.ResponseWriter, r *http.Request) {
 	}
 	// Usage is best-effort decoration. Runtime tool resolution keeps using the plain
 	// catalog query, so agent assembly never pays for this aggregate.
-	counts, countErr := pg.ToolUsageCounts()
-	if countErr != nil {
-		log.Printf("[tools] 读取调用统计失败: %v", countErr)
+	stats, statErr := pg.ToolUsageStats()
+	if statErr != nil {
+		log.Printf("[tools] 读取调用统计失败: %v", statErr)
 	} else {
 		for _, tool := range ts {
-			tool.Calls = counts[tool.Key]
+			if st, ok := stats[tool.Key]; ok && st != nil {
+				tool.Calls = st.Calls
+				if st.Outcomes {
+					tool.OutcomeCalls = &st.OutcomeCalls
+					tool.Errors, tool.AvgLatencyMs = &st.Errors, st.AvgLatencyMs
+				}
+				delete(stats, tool.Key)
+			}
 		}
 	}
-	writeJSON(w, 200, map[string]any{"tools": ts})
+	writeJSON(w, 200, map[string]any{"tools": ts, "uncatalogued_usage": stats})
 }
 
 // pgUpdateTool saves the page-editable fields of a built-in tool: description,
@@ -785,6 +792,10 @@ func (s *Server) pgUpdateTool(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "工具不存在: "+key)
 		return
 	}
+	if !cur.System {
+		writeErr(w, 400, "自定义工具请通过 /api/tools/custom/{key} 修改")
+		return
+	}
 	var body struct {
 		Description string          `json:"description"`
 		Schema      json.RawMessage `json:"schema"`
@@ -794,6 +805,24 @@ func (s *Server) pgUpdateTool(w http.ResponseWriter, r *http.Request) {
 	if err := decode(r, &body); err != nil {
 		writeErr(w, 400, err.Error())
 		return
+	}
+	// 未提供 schema = 保持不变。绝不能当成"清空"：空 schema 会让 ValidateInput
+	// 直接放行，等于把这个工具的参数校验整体关掉。
+	if len(body.Schema) == 0 {
+		body.Schema = cur.Schema
+	}
+	// 内置工具的 schema 另外有代码真值可比，禁止改动其校验结构（删参数/删必填/
+	// 改类型/改枚举），只允许改说明与默认值。见 tool_schema_guard.go。
+	if code, ok := builtinSeedSchema(key); ok {
+		edited, err := decodeToolSchema(body.Schema)
+		if err != nil {
+			writeErr(w, 400, "参数 schema 不是合法 JSON："+err.Error())
+			return
+		}
+		if err := guardToolSchema(code, edited); err != nil {
+			writeErr(w, 400, err.Error()+"；参数结构不可改（删参数、删必填、改类型、改枚举都会让校验静默放宽），只允许改参数说明与默认值，需要恢复请用「恢复默认」")
+			return
+		}
 	}
 	agents, _ := json.Marshal(body.Agents)
 	if err := pg.UpdateTool(key, body.Description, body.Schema, agents, body.Enabled); err != nil {
@@ -812,27 +841,13 @@ func (s *Server) pgResetTool(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	key := r.PathValue("key")
-	for _, sd := range agent.BuiltinToolSeeds() {
+	for _, sd := range append(agent.BuiltinToolSeeds(), s.hostToolSeeds()...) {
 		if sd.Key != key {
 			continue
 		}
 		schema, _ := json.Marshal(sd.Schema)
 		agents, _ := json.Marshal(sd.Agents)
 		if err := pg.UpsertToolForce(sd.Key, sd.Desc, schema, agents); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-		writeJSON(w, 200, map[string]any{"ok": true})
-		return
-	}
-	// orchestration/platform tools (auto agent) — default-bind to "auto".
-	autoAgents, _ := json.Marshal([]string{"auto"})
-	for _, t := range append(s.orchestrationTools(), s.platformTools()...) {
-		if t.Name() != key {
-			continue
-		}
-		schema, _ := json.Marshal(t.InputSchema())
-		if err := pg.UpsertToolForce(t.Name(), t.Description(), schema, autoAgents); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
@@ -1532,8 +1547,13 @@ func skillRelPath(file string) (string, string) {
 	}
 	// 4. Normalize and final safety re-check after Clean.
 	//    filepath.Clean removes redundant separators and resolves single dots.
-	clean := filepath.Clean(file)
-	if clean == "." || filepath.IsAbs(clean) || strings.HasPrefix(clean, "..") {
+	//    Then force forward slashes: skill 相对路径是【对外契约】（返回值直接进 API 响应、
+	//    DB 与前端树），filepath.Clean 在 Windows 上会把 "scripts/run.py" 变成
+	//    "scripts\run.py"，让同一份技能在 Windows/Linux 上产出不同的 key。
+	//    输入侧的 '\' 已被 skillPathBlocked 拒绝，所以 ToSlash 只会把 Clean 引入的
+	//    分隔符还原，不可能把攻击者写的 '\' 洗白。
+	clean := filepath.ToSlash(filepath.Clean(file))
+	if clean == "." || clean == "" || filepath.IsAbs(clean) || path.IsAbs(clean) || strings.HasPrefix(clean, "..") {
 		return "", "invalid path"
 	}
 	return clean, ""
@@ -1554,6 +1574,10 @@ func walkSkillFiles(root string) ([]string, error) {
 		if relErr != nil || rel == "." {
 			return nil
 		}
+		// 与 skillRelPath 同形态：对外契约一律正斜杠。filepath.Rel 在 Windows 上给的是
+		// 反斜杠，前端按 "/" 切树（system/skills 页面），混用会让嵌套条目显示成顶层、
+		// 且路径 key 与后端规范形态不一致（读写用同一套 key 才不会"点不开"）。
+		rel = filepath.ToSlash(rel)
 		if d.IsDir() {
 			entries = append(entries, rel+"/")
 		} else {

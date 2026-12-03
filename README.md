@@ -343,14 +343,14 @@ cd web && npm ci && npm run build:static && cd ..
 # 2) 拷进内嵌目录
 cp -r web/out server/webui/dist
 # 3) 编译（-tags embedui 才内嵌前端）
-CGO_ENABLED=0 go build -tags embedui -trimpath -o artex ./cmd/artex
+CGO_ENABLED=0 go build -tags embedui -trimpath -o codescan-artex ./cmd/artex
 # 4) 启动
 ./start.sh                           # → http://localhost:7878
 ```
 
 也可以直接运行 `./install.sh`：交互式填写数据库连接 → 生成 `config.json` → 编译并启动。
 
-> 请用 `start.sh` / `start.bat` 启动，而不是直接跑 `./artex`。它是个守护脚本：程序异常退出时按退出码决定是否重新拉起。
+> 请用 `start.sh` / `start.bat` 启动，而不是直接跑 `./codescan-artex`。它是个守护脚本：程序异常退出时按退出码决定是否重新拉起。
 > 后台常驻：`nohup ./start.sh >artex.log 2>&1 &`。
 
 首次访问 `/setup` 设置管理员密码。
@@ -381,7 +381,7 @@ CGO_ENABLED=0 go build -tags embedui -trimpath -o artex ./cmd/artex
 git pull
 cd web && npm ci && npm run build:static && cd ..
 cp -r web/out server/webui/dist
-CGO_ENABLED=0 go build -tags embedui -trimpath -o artex ./cmd/artex
+CGO_ENABLED=0 go build -tags embedui -trimpath -o codescan-artex ./cmd/artex
 # 重启 ./start.sh
 ```
 

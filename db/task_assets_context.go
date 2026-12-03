@@ -45,10 +45,15 @@ target AS (
 	JOIN exploration_nodes en ON en.id=ea.node_id
 	JOIN context_tasks ctx ON ctx.exploration_id=en.exploration_id
 ),
+-- tested = 已被「审过」的资产。口径必须同时接受 fact 与 finding：
+--   · fact  —— 读码得出的结论锚定的资产（record_fact 省略 asset_ids 时会继承意图的目标资产）
+--   · finding —— 已经确认漏洞的资产，当然算审过；只认 fact 会出现「越审计覆盖度越低」的
+--               荒唐结果：登记接口把资产放进分母（insert_assets 锚到 intent，命中 target 的
+--               锚点分支），而报出漏洞把资产锚到 finding 节点，分子不动，pct 只会往下掉。
 tested AS (
   SELECT DISTINCT ea.asset_id
   FROM exploration_anchors ea
-  JOIN exploration_nodes en ON en.id=ea.node_id AND en.kind='fact'
+  JOIN exploration_nodes en ON en.id=ea.node_id AND en.kind IN ('fact','finding')
   JOIN context_tasks ctx ON ctx.exploration_id=en.exploration_id
 )`
 
@@ -57,10 +62,14 @@ tested AS (
 // root_domain scope pulls in every subdomain / service / endpoint whose own
 // root_domain column equals it; an ip/cidr scope pulls in assets whose ip OR
 // IP-literal host falls inside the net. $1 is the task id. Unlike contextCoverageCTE
-// it carries neither the fact-anchor union nor the tested set — it is pure "in
-// declared scope", independent of what has already been touched. Used by the
-// agent's list_assets so a query returns the task's relevant assets, not the
-// whole shared库.
+// it carries neither the fact-anchor union nor the tested set — it is pure "belongs to
+// this task", independent of what has already been touched. Used by the agent's
+// list_assets so a query returns the task's relevant assets, not the whole shared库.
+//
+// 第二个分支（task_ids 归属）不可省：代码审计登记的接口常常只有路径（/api/user/list），
+// 没有 host，于是 AddAutoScope 写不出任何 scope 行。只按 scope 选，这些资产对 agent
+// **完全不可见** —— 登记成功却查不回来、不算覆盖度、不进未测清单。资产已经通过
+// SetTaskAssetSource 挂在本任务上，那它本来就是本任务的资产，不需要再靠 scope 证明。
 const scopeTargetCTE = `
 context_tasks AS (
   SELECT t.id AS task_id
@@ -86,6 +95,10 @@ target AS (
        ))
   )
   JOIN context_tasks ctx ON ctx.task_id=ts.task_id
+  UNION
+  SELECT DISTINCT a.id
+  FROM assets a
+  JOIN context_tasks ctx ON ctx.task_id = ANY(a.task_ids)
 )`
 
 // ListTaskScopeWithSources returns the current task's scope followed by the
@@ -119,7 +132,7 @@ ORDER BY CASE WHEN ts.task_id=$1 THEN 0 ELSE 1 END, ts.id`, taskID)
 
 // TaskCoverageWithSources computes one coverage view over the union of the
 // current task and its direct sources: source scopes and anchored assets extend
-// the denominator, while fact anchors count as tested. No row is copied.
+// the denominator, while fact/finding anchors count as tested. No row is copied.
 func (s *AssetStore) TaskCoverageWithSources(taskID int64) (*Coverage, error) {
 	cov := &Coverage{ByType: []CoverageByType{}}
 	_ = s.db.QueryRow(`WITH `+directTaskContextCTE+`
@@ -148,7 +161,56 @@ FROM target GROUP BY target.type ORDER BY target.type`, taskID)
 		pct := float64(cov.Tested) / float64(cov.Denominator)
 		cov.Pct = &pct
 	}
+	// 对账是"附加信息"：它的查询失败不能把整个覆盖度打掉（调用方 err!=nil 时会整块跳过
+	// coverage，连 pct 都没了）。失败时保持 Routes* 的零值 = "对账不可用"。
+	_ = s.fillRouteReconciliation(cov, taskID)
 	return cov, nil
+}
+
+// fillRouteReconciliation fills the interface-reconciliation half of Coverage:
+// expected = candidate entrypoints the source index found (tasks.routes_expected,
+// summed over the current task and its direct sources), registered = endpoint assets
+// currently in scope.
+//
+// This is the only coverage number that does not depend on what the agent chose to
+// write down, so it is what "接口覆盖度" should mean. Both sides are optional: a task
+// with no index keeps expected=0 and route_pct stays null (callers must treat null as
+// "unmeasurable", never as 0% or 100%).
+func (s *AssetStore) fillRouteReconciliation(cov *Coverage, taskID int64) error {
+	if cov == nil || taskID <= 0 {
+		return nil
+	}
+	if err := s.db.QueryRow(`WITH `+directTaskContextCTE+`
+SELECT COALESCE(sum(t.routes_expected),0)::int
+FROM context_tasks ctx JOIN tasks t ON t.id=ctx.task_id`, taskID).Scan(&cov.RoutesExpected); err != nil {
+		return err
+	}
+	// 「已登记」= 归属本任务（或直接来源任务）的 endpoint：既认 task_ids 归属，也认
+	// scope 命中。只按 scope 数会漏掉一大片——scope 要有一行 task_scope 才成立，而接口
+	// 常常是在范围还没锚定时就登记下来的。用 task_ids 兜住这类，对账才不会假阴。
+	// 注意：scopeTargetCTE 自带 context_tasks（含 task_id）与 target，不要重复定义。
+	var registered int
+	err := s.db.QueryRow(`WITH `+scopeTargetCTE+`
+SELECT count(DISTINCT a.id) FROM assets a
+WHERE a.type='endpoint'
+  AND (a.task_ids && (SELECT array_agg(task_id) FROM context_tasks)
+       OR a.id IN (SELECT id FROM target))`, taskID).Scan(&registered)
+	if err != nil {
+		return err
+	}
+	cov.RoutesRegistered = registered
+	if cov.RoutesExpected > 0 {
+		pct := float64(registered) / float64(cov.RoutesExpected)
+		// 分子（归属本任务的 endpoint）与分母（源码索引条数）不同源，registered 可能大于
+		// expected（历史资产、模板化合并、索引被截断）。>100% 的对账率没有任何意义，还会让
+		// "只判下界"的闸门直接放行；这里封顶到 1.0，超出的情况由 RoutesOverflow 暴露出来。
+		if pct > 1 {
+			pct = 1
+			cov.RoutesOverflow = registered - cov.RoutesExpected
+		}
+		cov.RoutePct = &pct
+	}
+	return nil
 }
 
 // ListUntestedAssetsWithSources is the direct-source-aware backlog query used

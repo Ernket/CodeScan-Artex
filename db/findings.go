@@ -76,6 +76,37 @@ func ValidSeverity(s string) bool {
 	return false
 }
 
+// SeverityFallback is what an unrecognized severity is stored as. "medium" is the
+// least surprising neutral value: it keeps the finding visible in triage without
+// silently promoting garbage to critical or burying it at the bottom.
+const SeverityFallback = SeverityMedium
+
+// NormalizeSeverity maps a model-supplied severity onto the four legal levels.
+//
+// Returns (canonical, raw): canonical always satisfies ValidSeverity, raw is the
+// trimmed original when it had to be overridden (and "" when it was already
+// legal). Without this, `findings.severity` is a free-text column: the list query
+// ranks unknown values as 0 (db/findings.go severity ORDER BY CASE), so a model
+// that answers "严重" or "High " would have its finding silently sorted last —
+// a high-severity issue becomes invisible at the bottom of the report.
+func NormalizeSeverity(s string) (canonical, raw string) {
+	v := strings.ToLower(strings.TrimSpace(s))
+	// Tolerate the common near-misses instead of discarding the model's intent.
+	switch v {
+	case SeverityCritical, SeverityHigh, SeverityMedium, SeverityLow:
+		return v, ""
+	case "crit", "blocker", "severe", "urgent":
+		return SeverityCritical, strings.TrimSpace(s)
+	case "important", "major", "moderate-high":
+		return SeverityHigh, strings.TrimSpace(s)
+	case "moderate", "med", "normal":
+		return SeverityMedium, strings.TrimSpace(s)
+	case "minor", "info", "informational", "trivial", "note":
+		return SeverityLow, strings.TrimSpace(s)
+	}
+	return SeverityFallback, strings.TrimSpace(s)
+}
+
 // AddFinding inserts a finding into the standalone findings table. taskID and
 // nodeID may be 0 (stored as NULL). name may be "" (frontend falls back to
 // vulnclass). Returns the new finding id.
@@ -92,10 +123,11 @@ func (d *DB) AddFinding(taskID, nodeID int64, vulnclass, name, severity, summary
 		nid = &nodeID
 	}
 	var id int64
+	severity, severityRaw := NormalizeSeverity(severity)
 	err := d.QueryRow(
-		`INSERT INTO findings (task_id, node_id, vulnclass, name, severity, summary, evidence, worker, asset_ids)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
-		tid, nid, vulnclass, name, severity, summary, evidence, worker, string(aidsJSON),
+		`INSERT INTO findings (task_id, node_id, vulnclass, name, severity, severity_raw, summary, evidence, worker, asset_ids)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id`,
+		tid, nid, vulnclass, name, severity, severityRaw, summary, evidence, worker, string(aidsJSON),
 	).Scan(&id)
 	return id, err
 }

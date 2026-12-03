@@ -1,6 +1,6 @@
 {
-  "name": "artex-web",
-  "version": "2.2.0",
+  "name": "codescan-artex-web",
+  "version": "2.3.0",
   "private": true,
   "scripts": {
     "dev": "next dev",

@@ -551,6 +551,36 @@ func (s *AssetStore) QueryDSL(dsl, typ string, taskID int64, limit, offset int) 
 	return assets, nil
 }
 
+// CountDSLInScope counts the rows QueryDSLInScope would return without applying
+// limit/offset. The agent needs a total to tell "there are more pages" apart from
+// "that's everything" — without it a truncated page looks like the complete answer
+// (asset lists used to stop wherever the tool-output budget cut them off).
+// taskID<=0 falls back to the global CountDSL.
+func (s *AssetStore) CountDSLInScope(dsl, typ string, taskID int64) (int, error) {
+	if taskID <= 0 {
+		return s.CountDSL(dsl, typ, 0)
+	}
+	node, err := ParseDSL(dsl)
+	if err != nil {
+		return 0, err
+	}
+	where, dslArgs, err := buildDSLWhereBase(node, 1)
+	if err != nil {
+		return 0, err
+	}
+	args := []any{taskID}
+	args = append(args, dslArgs...)
+	if typ != "" {
+		args = append(args, typ)
+		where += fmt.Sprintf(" AND type = $%d", len(args))
+	}
+	where += " AND id IN (SELECT id FROM target)"
+	q := `WITH ` + scopeTargetCTE + ` SELECT count(*) FROM assets WHERE ` + where
+	var n int
+	err = s.db.QueryRow(q, args...).Scan(&n)
+	return n, err
+}
+
 // QueryDSLInScope is QueryDSL restricted to assets that BELONG to taskID's (and its
 // direct source tasks') declared scope — membership, not literal value: a
 // root_domain scope returns every subdomain / service / endpoint under it. This is
