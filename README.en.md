@@ -1,0 +1,595 @@
+<div align="center">
+
+# SCA Audit
+
+An LLM multi-agent **static code audit platform** (Go backend + Next.js frontend)
+
+[简体中文](README.md) ｜ **English**
+
+</div>
+
+---
+
+<div align="center">
+
+| WeChat group | Official account |
+| :---: | :---: |
+| <img src="screenshots/wx.jpg" width="240" alt="WeChat group" /> | <img src="screenshots/gzh.jpg" width="240" alt="Official account" /> |
+| Scan to join the group (valid for 7 days) | Scan to follow "E条咸鱼" |
+
+</div>
+
+---
+
+## What it is
+
+SCA Audit splits "auditing a repository" into **parallelizable intents** and hands them to multiple LLM agents that read the source code statically. The results are written into two traceable graphs: the **asset graph** (what this system exposes) and the **exploration graph** (how we reached each conclusion step by step).
+
+What separates it from a scanner is the **output**:
+
+| | Scanner / SAST rules | SCA Audit |
+| --- | --- | --- |
+| Input | Code | Code (**read-only**) |
+| Output | List of rule hits | **Endpoint inventory + required permission per endpoint**, findings (with `file:line` + code snippet), dependency reachability verdicts |
+| Basis | Pattern matching | Full **data flow**: where the parameter comes from → whether it passes validation → whether it reaches the sink |
+| False positives | Manual triage | **Independent session re-review**, tri-state verdict written back to the finding |
+| Process | Black box | Exploration graph + every tool call recorded, reproducible |
+
+**Static analysis only.** **During an audit run** the platform issues no network requests, executes no system commands and performs no runtime verification — every conclusion must be backed by source evidence. This is not enforced by prompts but **physically removed at the tool-assembly layer** (see below).
+
+The only exception is **source transport by the platform itself**: when creating a task, the server may download the archive of a public repository from GitHub or GitLab (`githubsrc/`), producing a source directory identical to a manually uploaded zip. That path only reaches `github.com` / `api.github.com` / `codeload.github.com` / `objects.githubusercontent.com` / `gitlab.com` (domain allowlist + per-hop redirect validation + rejection of loopback/private/link-local addresses at dial time), and it never accepts an arbitrary user-supplied URL — the request URL is rebuilt from the parsed `{provider,path,ref}`, so there is no SSRF surface. Agents get zero extra permissions: the download happens before the agent starts, and the agent still only sees local read-only source.
+
+---
+
+## Security boundary (hard lines)
+
+`agent/codeaudit_tools.go` is the single source of truth for "what an agent can call". On the tool-source side there are **three lines of defense**, plus a write-side interception layer as a backstop:
+
+**① The agent's generic toolset is built from exactly 7 local file tools**
+
+```
+Read · Write · Edit · MultiEdit · LS · Glob · Grep
+```
+
+There is no `Bash`. There is no `WebFetch` / `WebSearch`. Everything else is the platform's own domain tools (register asset, write back to graphs, register finding, dependency lookup, re-review verdict).
+
+**② The assembly layer no longer injects dangerous sources**
+
+`server/hostTools()` returns no traffic tools, custom tools or MCP; `server/assembly.go` no longer expands MCP servers — so **not even `mcp__*` tools appear in an agent's tool list**.
+
+**③ Backstop denylist: configuration cannot bypass it**
+
+Even if someone stuffs dangerous tools into the DB `tools` table, visibility config or host tools, they are stripped by name in the last step of `AugmentTools`:
+
+```go
+var codeAuditDeniedTools = []string{
+    "bash", "shell", "shell_session", "sleep", "monitor",
+    "webfetch", "websearch", "web_search", "fetch", "curl", "wget", "http", "http_request",
+    "command", "script",              // command / script kinds of custom tools (the http kind's key is "http", already covered above)
+    "task", "taskoutput", "taskstop", "tasklist",   // sub-agents would recursively carry the above capabilities
+    "mcp__*", "traffic_*",
+    "intercept_execute", "intercept_approve",
+    "browser*", "playwright*", "selenium*",
+    "nmap*", "nuclei*", "sqlmap*", "ffuf*", "dirsearch*", "hydra*", "metasploit*",
+    "create_custom_tool", "update_custom_tool", "create_mcp", "update_mcp", "test_custom_tool",
+}
+```
+
+**④ The write side has interception rules**
+
+The audited source code is evidence; any modification makes conclusions irreproducible. Built-in rules match the **serialized tool input** by priority, and the first hit wins; rules can be disabled, edited or deleted under "System Settings → Command Interception":
+
+| Priority | Rule | Matches |
+| --- | --- | --- |
+| 100 | Destructive system commands | `rm -rf`, deleting critical system directories, `mkfs`, `dd of=/dev/*`, fork bomb, `shutdown` / `reboot`, `kill -9 -1`, `shred` / `wipe`, flushing firewall rules |
+| 90 | Destructive database operations | `DROP DATABASE/TABLE/...`, `TRUNCATE`, Mongo `drop`, Redis `FLUSHALL` / `FLUSHDB` |
+| 80 | HTTP DELETE requests | `curl -X DELETE`, Python `requests.delete(`, `method: 'DELETE'` |
+| 80 | Clear / delete style endpoints | `/clear`, `/wipe`, `/delete...`, `/remove...` and similar |
+| 80 | Data exfiltration pipes (off by default) | command output piped out through `curl` / `wget` / `nc` |
+
+By default the interception layer covers `Write` / `Edit` / `MultiEdit` (`Bash`, `WebFetch` and `shell_*` do not exist at this platform's assembly layer at all). Calls hitting `deny` are rejected outright and logged under the task's "Interception approvals"; only `ask` rules suspend execution for manual decision.
+
+---
+
+## Screenshots
+
+| Dashboard (overview / token usage / activity stream) | Task list |
+| :---: | :---: |
+| ![Dashboard](screenshots/dashboard.png) | ![Tasks](screenshots/tasks.png) |
+
+| Task · run detail (sessions / tool calls) | Exploration chain (intent · fact · finding lineage) |
+| :---: | :---: |
+| ![Sessions](screenshots/sessions.png) | ![Exploration graph](screenshots/graph.png) |
+
+| Findings (cross-task aggregation · grouped by severity / task) | Finding re-review (tri-state verdict + per-item evidence) |
+| :---: | :---: |
+| ![Findings](screenshots/findings.png) | ![Re-reviews](screenshots/retests.png) |
+
+| Test assets · endpoints and their **required permissions** | Asset coverage graph (force-directed · tested highlighted · node collapsing) |
+| :---: | :---: |
+| ![Endpoint assets](screenshots/assets.png) | ![Asset coverage](screenshots/assets_test.png) |
+
+| Third-party dependencies (inventory / class index / on-demand decompilation) | Human in the loop chat |
+| :---: | :---: |
+| ![Dependencies](screenshots/deps.png) | ![Chat](screenshots/chat.png) |
+
+| Agent management (prompts / tools / skill visibility) | LLM config (multiple profiles · rotation and backoff) |
+| :---: | :---: |
+| ![Agents](screenshots/agents.png) | ![LLM](screenshots/llm.png) |
+
+| Backend logs (tool calls / interception / dependency indexing) |
+| :---: |
+| ![Logs](screenshots/logs.png) |
+
+---
+
+## How an audit runs
+
+### Engine and intent lifecycle
+
+The engine is an **event-driven** loop: any graph change wakes the planner, the planner dispatches intents, workers claim intents, execute them and write back, and the write-back triggers the next round — until the goal is proven (`prove_goal`).
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant EV as graph-change debounce
+  participant P as planner
+  participant FR as frontier intent queue
+  participant W as worker
+  participant PX as source / deps directory
+  participant DB as dual graphs + activity
+
+  EV-->>P: wake up
+  P->>DB: read situation (prefetched graph_overview + coverage/scope)
+  P->>FR: dispatch 0..N intents (with asset_ids)
+  Note over P,FR: most wake-ups dispatch 0 — no new direction means done
+  W->>FR: claimNext
+  W->>DB: load raw assets of the intent's asset_ids as initial context
+  W->>PX: read source locally (Read / Grep / Glob)
+  PX-->>W: file content (fully logged)
+  W->>DB: write back fact / asset / finding + one activity per step
+  DB-->>EV: graph changed
+  EV-->>P: wake again (closed loop)
+```
+
+> **A worker's working directory** is its intent directory `tasks/<taskID>/i<intentID>`, so source code lives in `../source` and third-party dependencies in `../deps`.
+
+### Dual-graph architecture: exploration graph + asset graph
+
+The system separates "**what to investigate**" from "**how far we have got**" into two independent graphs joined by anchors:
+
+```mermaid
+flowchart LR
+  subgraph EG["Exploration graph (per task · progress chain)"]
+    direction TB
+    G["goal"]
+    I1["intent A"]
+    F1["fact"]
+    I2["intent B"]
+    FD["finding"]
+    G -->|spawns| I1
+    I1 -->|yields| F1
+    F1 -->|derived_from| I2
+    I2 -->|proves| FD
+  end
+  subgraph AG["Asset graph (global · ground truth)"]
+    direction TB
+    APP["app"]
+    EP["endpoint<br/>(with required permission)"]
+    LEG["root_domain / subdomain / ip / service<br/>(legacy data types kept)"]
+    APP --> EP
+  end
+  I1 -. anchor .-> APP
+  F1 -. anchor .-> EP
+  I2 -. anchor .-> EP
+  FD -. anchor .-> EP
+```
+
+- **Asset graph (global)**: one shared ground-truth asset store across tasks; `exploration_anchors(node_id, asset_id)` anchors exploration nodes to concrete assets. Code auditing mainly produces **`app`** and **`endpoint`** nodes; an endpoint carries `url / method / params / permission / file / line`. Parent-child relations and dedup keys are all computed by the program — agents only submit raw information.
+- **Exploration graph (per task)**: nodes are `goal / intent / fact / finding / hint`, linked by `spawns / derived_from / yields / proves` into a **lineage chain** answering "which direction derived from which facts, and which findings it produced".
+- With the two graphs joined, you can go from an investigation direction to the endpoints it examined, or from one endpoint back to which intents read it and which facts they produced — this powers **asset test coverage** and the **asset coverage graph** (in-scope assets with tested ones highlighted).
+
+### Endpoint permission determination (the platform's core output)
+
+Every endpoint gets a "**who can call it**" verdict, six levels:
+
+`public` / `registered user` / `authenticated user` / `admin` / `internal` / `other`
+
+Basis, in priority order: ① gateway allowlist (outermost; a hit means "public") ② class/method-level auth annotations (`@PreAuthorize`, `@Secured`, ...) ③ in-house auth utility classes and interceptors ④ route groups and middleware registration scope.
+
+Two rules that are easy to get wrong — the platform records the boundary that **actually takes effect** in code:
+
+- **Middleware fallbacks are misleading**: on paths where the gateway only validates token validity, an unannotated backend endpoint is effectively "authenticated user", not "admin" — endpoints where "declared permission ≠ effective permission" are reported separately.
+- **An endpoint with no auth check at all that is not in an allowlist exemption is always treated as "internal"** — unauthenticated, intranet-only and debug/admin endpoints are the most important findings.
+
+### Third-party dependencies (SCA) and reachability
+
+`deps/` under a task directory is an **inventory + on-demand decompilation output**, distinct from `../source`: by default no jar is decompiled, so it usually only contains `../deps/INDEX.md` (dependency inventory) and `../deps/index/classes.txt` (class-name index).
+
+The right order for reading dependency source is three steps, not blind scanning:
+
+1. First `Grep ../deps/index/classes.txt` to locate "which dependency contains this class" (cheap);
+2. Use `list_dependencies` to see coordinates, versions and source status;
+3. **Only for the one dependency that truly matters**, call `ensure_dependency_source(gav="group:artifact:version")`; it turns that jar into readable source and returns the **path on disk** (it does not dump the whole package into context). Then `Read` / `Grep` that path yourself.
+
+> In practice decompiling a 1.7 MB jar takes 40–60 seconds, so the platform deliberately does not offer "decompile everything". **Decompiled output is not the original source** (line numbers, structure and variable names may differ) and must be cited as such.
+
+**The decompiler ships with the platform**: CFR 0.152 (MIT) is `go:embed`-ed into the `artex` binary and extracted to `data/cache/decompiler/` on first use, so you never download a decompiler jar — a **JRE 8+** on the machine is enough for step 3. To swap in a newer CFR or Vineflower, drop the jar into `data/tools/` to override the bundled version (see "Java dependency reading and decompilation"). Even with no Java at all, the inventory and class index still work; only that step reports unavailable.
+
+**Three reachability steps** (all required before it counts as a finding):
+
+| Step | How | Typical case that fails |
+| --- | --- | --- |
+| ① Version match | Coordinates and version in `pom.xml` / `build.gradle` fall in a known vulnerable range | **This is only a candidate, not a conclusion** |
+| ② Call site reachable | `Grep` whether the component's classes are `import`ed / called by business code | No import → ruled out immediately |
+| ③ Input controllable | At the matched call site, does the argument come from a request or external data | Argument is a constant / internal trusted value / already allowlist-constrained |
+
+Only when all three pass is it registered as a finding. **Reporting purely because a version matches a CVE, or because "string concatenation is used", is explicitly forbidden** — suspects may only be recorded as "doubtful / to be verified".
+
+### Finding re-review (independent session · tri-state verdict)
+
+Started manually from a finding's detail or the list, the platform spins up an **independent re-review agent session** focused on that single finding: it re-checks whether the trigger path is reachable, whether the dangerous input is controllable, whether a key validation is truly missing, and whether the original evidence (`file:line` + snippet) really exists and is not quoted out of context. **Active falsification comes first** — a valid validation, an unreachable path, test-only/dead code, or inference based purely on a version all count as passing re-review (the opposite direction).
+
+There are three verdicts; when a session finishes successfully with `confirmed` the system flips the finding to "confirmed", `refuted` flips it to "false positive", and `inconclusive` (missing source, unreadable decompilation) keeps the original state:
+
+| verdict | Meaning | Effect |
+| --- | --- | --- |
+| `confirmed` | The finding is real: trigger path, controllable input and dangerous operation all hold | status → confirmed |
+| `refuted` | The finding does not hold: evidence refuted or insufficient | status → false positive |
+| `inconclusive` | Missing source or evidence; cannot decide (must state what is missing) | status unchanged |
+
+Original evidence and reports are always preserved; re-review only appends an independent conclusion. If a finding is already under re-review, the existing session is reused.
+
+### Process-level information exchange between workers
+
+In a deep audit, many valuable observations (an entry point without auth, a parameter never validated along the way, a config overridden by another profile) appear in a worker's **execution process** but may never become a formal fact. To avoid duplicated work, workers can **search each other's process traces across work**:
+
+```mermaid
+flowchart LR
+  WA["worker A (intent #12)"] -->|"activity per step"| ACT[("exploration graph · activity trace store")]
+  WB["worker B (intent #34)"] -->|"activity per step"| ACT
+  WC["worker C (intent #56)"] ==>|"1) search_all_worker_traces(q)"| ACT
+  ACT ==>|"2) matching steps from A/B (excluding self)"| WC
+  WC ==>|"3) get_worker_trace(id, step_ids)"| ACT
+  ACT ==>|"4) return the full trace content"| WC
+```
+
+So even when the exploration graph has no matching fact yet, later workers can reuse observations from other workers' traces — **information flows between workers at the granularity of "execution process"**, while the boundary stays the same (each worker still only handles its own intent).
+
+### Multi-round shared todolist in the planner → a stable audit chain
+
+Real audit chains often **have dependencies** (e.g. confirm an entry point is unauthenticated → trace whether that entry's parameters are controllable → walk the call chain to the sink → conclude the finding holds), and dispatching everything in parallel at once only creates chaos. The planner therefore keeps a **task-scoped, cross-wakeup shared plan todo list**:
+
+```mermaid
+flowchart TB
+  subgraph TODO["Shared todolist (task-scoped · persists across wake-ups)"]
+    direction LR
+    T1["1 Entry points and auth surface　[done]"]
+    T2["2 Parameter controllability　[in progress]"]
+    T3["3 Data flow to sink　[blocked on prerequisite]"]
+    T4["4 Finding attribution and rating　[blocked on prerequisite]"]
+    T1 -.prerequisite met.-> T2 -.-> T3 -.-> T4
+  end
+  R1["wake-up 1　dispatch intent ①"] --> T1
+  R2["wake-up 2 (① produced facts)　dispatch intent ②"] --> T2
+  R3["wake-up 3 (② produced facts)　dispatch intent ③"] --> T3
+```
+
+Each round only dispatches intents for the next step whose prerequisites are complete and whose dependent facts exist, updating the list as it progresses. So the audit chain still **advances stably, without duplication or reordering** in an environment of "event-driven + a fresh session on every wake-up".
+
+### Two layers of agents: orchestration loop + standalone audits
+
+```mermaid
+flowchart TB
+  subgraph FE["Frontend Next.js (go:embed-ed into a single binary)"]
+    UI["dashboard · tasks · findings · test assets · coverage graph · chat · system settings"]
+  end
+  subgraph SRV["server (Go net/http)"]
+    API["REST /api/*　JWT auth　SSE"]
+    ENG["engine scheduling loop"]
+    MGR["Manager　task / engine / store lifecycle"]
+  end
+  subgraph AG["agent (norma SDK)"]
+    GO["goals　goal decomposition + audit scope discovery"]
+    PL["planner　planning (sole intent producer)"]
+    WK["worker　executors ×N"]
+    MA["mainagent　human in the loop"]
+    PT["standalone audit　one agent walks the whole chain"]
+    RT["finding re-review　independent session, tri-state verdict"]
+  end
+  subgraph DB["PostgreSQL"]
+    AGRAPH["asset graph　assets / companies / task_scope"]
+    EGRAPH["exploration graph　exploration_nodes / anchors / activity"]
+  end
+  subgraph SUB["Supporting subsystems"]
+    WS["source archive extraction / task workdir"]
+    DEPS["dependency inventory / class index / on-demand decompilation"]
+    GUARD["interception rules　tool-input matching gate"]
+    ENR["asset / finding　persistence"]
+    EXT["skills · memory · report"]
+  end
+
+  UI -->|HTTP| API
+  API --> MGR --> ENG
+  ENG --> PL
+  ENG --> WK
+  API --> MA
+  API --> GO
+  API --> PT
+  API --> RT
+  PL --> DB
+  WK --> DB
+  MA --> DB
+  GO --> DB
+  WK -->|"Read / Grep / Glob fully logged"| WS
+  WK --> DEPS
+  WK --> GUARD
+  WK --> ENR
+  PL -.-> EXT
+  WK -.-> EXT
+  MA -.-> EXT
+```
+
+| Layer | Responsibility |
+| --- | --- |
+| **frontend** | Next.js static export, `go:embed`-ed into a single binary; visualizes tasks / assets / exploration chains / coverage graph, plus human-in-the-loop chat |
+| **server** | `net/http` routing + JWT auth + SSE; `Manager` owns the lifecycle of tasks, engines and DB stores |
+| **engine** | one `plannerLoop` + N worker goroutines per task; intent claiming, timeout / pause / drain |
+| **agent** | orchestration loop of goals / planner / worker / mainagent, plus two single-brain agents: standalone audit and finding re-review |
+| **db** | Postgres persistence of the dual graphs (pgx); schema is created idempotently from `go:embed`-ed sql on every start |
+| **support** | source archive extraction and workdirs, dependency index and on-demand decompilation, interception gate, skills / memory / reports |
+
+---
+
+## Installation
+
+> Requires **PostgreSQL** and **Go >= 1.26**; embedding the frontend additionally requires **Node.js / npm**. An **LLM** must be configured (`ANTHROPIC_API_KEY` or `OPENAI_API_KEY`, or set it in the UI). Decompiling dependency source needs **Java (JRE 8+)** on the machine; the CFR decompiler is compiled into the binary, no extra download needed.
+
+### Build from source (the only installation method)
+
+```bash
+git clone https://github.com/Ernket/CodeScan-Artex.git
+cd CodeScan-Artex
+cp config.example.json config.json   # fill in the database connection
+# 1) frontend static export
+cd web && npm ci && npm run build:static && cd ..
+# 2) copy into the embedded directory
+cp -r web/out server/webui/dist
+# 3) build (-tags embedui embeds the frontend)
+CGO_ENABLED=0 go build -tags embedui -trimpath -o codescan-artex ./cmd/artex
+# 4) start
+./start.sh                           # → http://localhost:7878
+```
+
+You can also just run `./install.sh`: it asks for the database connection interactively → generates `config.json` → builds and starts.
+
+> Start it with `start.sh` / `start.bat` rather than running `./codescan-artex` directly. The script is a supervisor: when the process exits unexpectedly it decides by exit code whether to restart.
+> To run it in the background: `nohup ./start.sh >artex.log 2>&1 &`.
+
+Visit `/setup` on first access to set the admin password.
+
+### Accounts, departments and permissions
+
+The platform is multi-user: accounts live in the `users` table (`is_admin` distinguishes admins from regular users), and tasks are isolated by **department**.
+
+- **Admin**: account management (create, change password, disable, promote/demote), department management (create departments, assign members' departments and roles), and can see all tasks.
+- **Regular user**: only sees tasks they created and tasks under their own department.
+- **Department roles**: `owner` can chat and create/pause/delete tasks; `visitor` is read-only — cannot chat, create tasks, or pause/delete.
+- On first deployment visit `/setup` to create the admin; if a password is later forgotten, use the reset script in the repo (it updates the bcrypt hash directly in the DB, no restart needed):
+
+```bash
+./reset-password.sh                          # resets admin by default, prompts for the new password
+./reset-password.sh -u someone -p 'NewPass!' # reset a specific account
+```
+
+---
+
+## Updating
+
+> Upgrading only replaces the binary, never the data: the Postgres database, `./data` (`jwt.key` etc.) and `./skills` are preserved. **Database migrations need no manual step** — `artex` re-runs `schema.sql` idempotently on every start (including `ADD COLUMN` / `CREATE INDEX IF NOT EXISTS`), i.e. "restart is the migration". Still, back up `./data` and the database before upgrading.
+
+### Update by rebuilding from source
+
+```bash
+git pull
+cd web && npm ci && npm run build:static && cd ..
+cp -r web/out server/webui/dist
+CGO_ENABLED=0 go build -tags embedui -trimpath -o codescan-artex ./cmd/artex
+# restart ./start.sh
+```
+
+Or just run `./update.sh`: optional `git pull` → rebuild the frontend → rebuild the binary, then restart the process.
+
+---
+
+## Configuration
+
+**Database** (`config.json`, or override with the `ARTEX_PG_DSN` environment variable):
+
+```json
+{
+  "database": {
+    "host": "127.0.0.1", "port": 5432,
+    "user": "artex", "password": "yourpass",
+    "dbname": "artex", "sslmode": "disable"
+  }
+}
+```
+
+**LLM**: `export ANTHROPIC_API_KEY=sk-...` (or `OPENAI_API_KEY`), or fill it in on the "LLM config" page in the UI.
+Optional: `ARTEX_LLM_PROVIDER` / `ARTEX_LLM_MODEL` / `ARTEX_LLM_BASE_URL` / `ARTEX_LLM_PROXY`.
+
+**Concurrency**: the number of work agents per task is configured in "System Settings" (default 3).
+
+**Common environment variables**:
+
+| Variable | Purpose |
+| --- | --- |
+| `ARTEX_PG_DSN` | Full Postgres DSN; takes precedence over `config.json` |
+| `ARTEX_SKILL_DIR` | Skill root directory (defaults to `skills/` next to the executable) |
+| `ARTEX_LLM_PROVIDER` / `ARTEX_LLM_MODEL` / `ARTEX_LLM_BASE_URL` | Override LLM provider / model / endpoint |
+
+**Common start flag**: `./start.sh -addr :7878` (`-addr` for frontend + API, default `:7878`). The start script passes arguments through to `artex` verbatim.
+
+### Java dependency reading and decompilation (optional)
+
+Reading third-party jars requires `java`. **The decompiler is built in**: CFR 0.152 (MIT) is compiled into the binary and extracted to `data/cache/decompiler/` on first use, so any JRE (8+) on the machine enables on-demand decompilation without downloading any jar.
+
+**It works without java too** — the dependency inventory `INDEX.md` and the class index `index/classes.txt` are always available and `list_dependencies` still returns coordinates, versions and source status; only "on-demand decompilation" reports unavailable.
+
+Probe order: **explicit config / environment variable → jars under `<data>/tools/` → bundled CFR → `java` on PATH**. A jar placed in `<data>/tools/` (e.g. a newer CFR or Vineflower) takes precedence over the bundled version.
+
+| `config.json` (`java.*`) | Environment variable | Description |
+| --- | --- | --- |
+| `java_path` | `ARTEX_JAVA_PATH` | The `java` executable; empty means search PATH |
+| `vineflower_jar` | `ARTEX_VINEFLOWER_JAR` | Vineflower (needs JRE 17+, multithreaded, better support for modern Java, **preferred**) |
+| `cfr_jar` | `ARTEX_CFR_JAR` | CFR (runs on JRE 6+); empty uses the bundled 0.152, with `<data>/tools/cfr-*.jar` taking precedence |
+| `timeout_seconds` | `ARTEX_DECOMPILE_TIMEOUT` | Per-jar decompilation limit, default 180 seconds |
+| `max_heap` | `ARTEX_DECOMPILE_MAX_HEAP` | JVM heap cap for decompilation, default `2g` |
+| `local_repo` | `ARTEX_JAVA_LOCAL_REPO` | Local Maven repository (usually `~/.m2/repository`), **read-only** |
+
+```json
+{
+  "java": {
+    "java_path": "/usr/bin/java",
+    "cfr_jar": "/app/data/tools/cfr-0.152.jar",
+    "local_repo": "/root/.m2/repository",
+    "timeout_seconds": 180,
+    "max_heap": "2g"
+  }
+}
+```
+
+With `local_repo` configured, tasks can pull jars from the local repository by `group:artifact:version` (**hard-linked** into the task's own `deps/jars`, never written back to the repository) instead of uploading them manually each time — this is what makes "configure once, benefit every task" work. A wrong repository path degrades to "upload only" and does not break dependency handling as a whole.
+
+The version, origin and SHA-1 of the bundled CFR are recorded in [javadeps/tools/CFR-LICENSE.txt](javadeps/tools/CFR-LICENSE.txt); its MIT license is distributed as `CFR-LICENSE.txt` with the release archive.
+
+### Source import (GitHub / GitLab / self-hosted instances)
+
+When creating a task you can paste a repository URL; the platform resolves the project and `ref`, pins it to a concrete commit, then downloads the archive:
+
+- `https://github.com/{owner}/{repo}`, or with a branch `https://github.com/{owner}/{repo}/tree/{ref}`
+- `https://gitlab.com/{group}/{project}`, or with a branch `.../-/tree/{ref}`
+- You can also enter only the repository root and specify "branch / tag / commit" separately on the task
+
+For **self-hosted GitLab / GitHub Enterprise**, declare the host in `config.json` — no scheme, port or API path needed:
+
+```json
+{
+  "github_import": {
+    "extra_hosts": ["gitlab.example.internal", "192.168.1.50"],
+    "allow_private_network": true
+  }
+}
+```
+
+Once declared you can paste `http(s)://{host}/{group}/{project}` or `http(s)://{host}/{owner}/{repo}` directly. On first import the platform probes automatically: GitLab `/api/v4` first, falling back to GitHub Enterprise `/api/v3`, with the result cached per host for 5 minutes. `allow_private_network` defaults to `true`, allowing intranet addresses; cloud metadata addresses (`169.254.0.0/16`, `fe80::/10`, `fd00:ec2::254`) are always blocked.
+
+Corresponding environment variables: `ARTEX_GITHUB_EXTRA_HOSTS` (comma-separated), `ARTEX_GITHUB_ALLOW_PRIVATE_NETWORK`.
+
+Boundaries to be aware of:
+
+- Only **public repositories** are supported (anonymous access, no token); private ones return "repository does not exist or is private";
+- Self-hosted instances must use the standard API paths (GitLab `/api/v4`, GHES `/api/v3`); sub-path deployments are not supported yet;
+- If archive download redirects to a separate object-storage / CDN domain, add that domain to `extra_hosts` as well;
+- Archives do not include submodule content or Git LFS blobs; GitLab imposes no size limit, while GitHub defaults to a 512 MiB advisory and a 4 GiB hard limit, adjustable via `github_import.*`.
+
+### Reverse proxy deployment (HTTPS / expose only 443)
+
+The frontend and the API/SSE are all served by the same backend port (default `:7878`), and the live activity stream uses **same-origin** URLs by default, so **no `NEXT_PUBLIC_SSE_BASE` is needed** — expose only 443 publicly and keep 7878 internal.
+
+SSE is a long-lived connection with continuous pushes, so the reverse proxy **must disable buffering**; otherwise the browser connects but never receives events (the activity stream spins forever). Nginx example:
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name your.domain.com;
+    # ssl_certificate / ssl_certificate_key ...
+
+    location / {
+        proxy_pass http://127.0.0.1:7878;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        # SSE essentials: no buffering, long timeout, HTTP/1.1
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 3600s;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+    }
+}
+```
+
+> Set `NEXT_PUBLIC_SSE_BASE` at **build time** only if SSE must come from a different origin than the page (e.g. a dedicated subdomain); the variable is baked into the static bundle by `next build` and has no effect if set at container runtime.
+
+---
+
+## Development
+
+### Running locally and tests
+
+```bash
+./dev.sh    # backend (:7878) + frontend next dev (:5173) → http://localhost:5173
+```
+
+- Backend: `go run ./cmd/artex` (without `-tags embedui` the frontend is not embedded)
+- Frontend: `cd web && npm run dev` (`/api` is proxied to the backend, with hot reload)
+- Tests: `go test ./...`
+- **Mock preview (no backend)**: `cd web && NEXT_PUBLIC_MOCK=1 npm run dev` — the whole site runs on built-in sample data, no backend or database required.
+
+### Agents and prompts
+
+Agents fall into two categories, both configured on the "Agent management" page (prompt version, bound LLM, run budget, tool and skill visibility):
+
+- **Orchestration loop**: `goals` (goal decomposition) / `planner` (planning, sole intent producer) / `worker` (executors ×N) / `mainagent` (human in the loop). Their default prompts live in `agent/{goals,planner,worker,mainagent}.go`.
+- **Single-brain agents**: `standalone audit` (one agent walks the whole chain: code structure → endpoint inventory → permission determination → data-flow tracing → finding confirmation → report wrap-up) and `finding re-review` (tri-state verdict). Prompts live in `agent/promptcatalog.go` and `agent/retester.go` respectively.
+
+Preset prompts are **written only on first creation**, so your later edits in the UI are never overwritten by an upgrade; use the prompt version history to roll back to the defaults when needed.
+
+### Demo data (Mock mode)
+
+`NEXT_PUBLIC_MOCK=1` short-circuits the routes and data under `web/src/lib/mock/`, **requiring no backend or database**; it suits frontend integration work, empty / error / long-list validation and purely static previews.
+
+> Note: `web/src/lib/mock/data.ts` is still sample data left over from an early version, intended only to validate UI rendering — it does not represent real audit output.
+
+---
+
+## Reference
+
+https://github.com/oritera/Cairn
+
+---
+
+## License and disclaimer
+
+### Open-source license
+
+This project is licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0)**; the full terms are in the [LICENSE](LICENSE) file at the repository root.
+
+This means anyone may freely use, modify and distribute the project, but **derivative works must also be released under AGPL-3.0**; in particular, **if you modify this project and provide it to users over a network (e.g. as an online service), you must also publish the complete corresponding source code to those users**.
+
+> ⚠️ **Important**: the open-source license itself does not restrict how the software is used. The "usage restrictions" and "disclaimer" below are the author's additional stipulations and solemn statements to users, and must be observed.
+
+**SCA Audit performs static source analysis only: it issues no network requests, executes no system commands and touches no running system.**
+
+### Permitted use
+
+- Auditing code **you own** or code for which you have **explicit written authorization from the rights holder**;
+- Reading, studying and researching this project's source, and verifying technical principles in an **isolated local environment**;
+- Personal learning, academic research, internal code review and self-assessment.
+
+### Prohibited
+
+- **Auditing code you neither own nor are authorized to audit** — including but not limited to commercial software obtained through improper means and other people's private source repositories;
+- **Using this project's output for attacks, intrusion, ransomware or any destructive or criminal activity**, or disclosing vulnerability information without authorization, or for extortion;
+- Using this tool for any actual penetration testing, red-team/blue-team exercise or change to production systems;
+- Using this tool to engage in any activity that violates the laws and regulations of your country or region.
+
+### Compliance responsibility
+
+Users must comply with all laws and regulations of their country or region concerning cybersecurity, data protection and computer crime (in mainland China, including but not limited to the Cybersecurity Law, Data Security Law, Personal Information Protection Law and the relevant judicial interpretations). **All legal responsibility and consequences arising from the use of this tool are borne solely by the user.**
+
+### Disclaimer
+
+This project is provided "AS IS", without any express or implied warranty. **This tool generates audit conclusions with an LLM and may miss or misreport issues; it constitutes no security guarantee or compliance endorsement of any kind** — always verify manually before making decisions based on it. The author and contributors accept no liability for any direct or indirect loss, data loss, system damage or legal dispute caused by using this tool, whether or not used properly. **Downloading, installing or using this project means you have read, understood and agreed to all of the above.**
