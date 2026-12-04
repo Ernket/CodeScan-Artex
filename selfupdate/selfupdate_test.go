@@ -293,18 +293,18 @@ func TestParseSums(t *testing.T) {
 		winSum   = "ABCDEF0000000000000000000000000000000000000000000000000000000000"
 	)
 	// sha256sum 输出是双空格分隔；shasum -a 256 在二进制模式下会给文件名加 *。
-	raw := linuxSum + "  artex-0.3.8-linux-amd64.zip\n" +
-		winSum + " *artex-0.3.8-windows-amd64.zip\n" +
+	raw := linuxSum + "  codescan-artex-0.3.8-linux-amd64.zip\n" +
+		winSum + " *codescan-artex-0.3.8-windows-amd64.zip\n" +
 		"\n" +
 		"garbage line\n" + // 恰好两个字段，但第一个不是摘要
-		"deadbeef  artex-0.3.8-darwin-arm64.zip\n" // 摘要长度不对
+		"deadbeef  codescan-artex-0.3.8-darwin-arm64.zip\n" // 摘要长度不对
 
 	out := parseSums(raw)
-	if out["artex-0.3.8-linux-amd64.zip"] != linuxSum {
+	if out["codescan-artex-0.3.8-linux-amd64.zip"] != linuxSum {
 		t.Errorf("linux 条目解析错误: %v", out)
 	}
 	// 摘要统一小写，比对时才不会因大小写误判为不匹配。
-	if got := out["artex-0.3.8-windows-amd64.zip"]; got != strings.ToLower(winSum) {
+	if got := out["codescan-artex-0.3.8-windows-amd64.zip"]; got != strings.ToLower(winSum) {
 		t.Errorf("windows 条目错误（* 前缀应剥离、摘要应转小写）: %q", got)
 	}
 	if len(out) != 2 {
@@ -314,7 +314,7 @@ func TestParseSums(t *testing.T) {
 
 func TestExtractBinaryFindsNestedEntry(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		t.Skip("包内基名在 Windows 上是 artex.exe，此用例按 Unix 命名构造")
+		t.Skip("包内基名在 Windows 上是 codescan-artex.exe，此用例按 Unix 命名构造")
 	}
 	dir := t.TempDir()
 	zipPath := filepath.Join(dir, "release.zip")
@@ -324,12 +324,15 @@ func TestExtractBinaryFindsNestedEntry(t *testing.T) {
 		t.Fatal(err)
 	}
 	zw := zip.NewWriter(f)
-	// 真实发布包的结构：artex-<版本>-<os>-<arch>/artex，外加若干干扰文件。
+	// 真实发布包的结构：codescan-artex-<版本>-<os>-<arch>/codescan-artex，外加若干干扰文件。
+	// 干扰项里特意放一个 artex（不带 codescan- 前缀）——旧包名留下的产物不该再被误认成
+	// 可执行文件，否则升级会悄悄装上一个不相干的文件。
 	for name, body := range map[string]string{
-		"artex-0.3.8-linux-amd64/README.md":           "readme",
-		"artex-0.3.8-linux-amd64/skills/a.md":         "skill",
-		"artex-0.3.8-linux-amd64/artex":               "#!/bin/sh\nexit 0\n",
-		"artex-0.3.8-linux-amd64/config.example.json": "{}",
+		"codescan-artex-0.3.8-linux-amd64/README.md":           "readme",
+		"codescan-artex-0.3.8-linux-amd64/skills/a.md":         "skill",
+		"codescan-artex-0.3.8-linux-amd64/codescan-artex":      "#!/bin/sh\nexit 0\n",
+		"codescan-artex-0.3.8-linux-amd64/artex":               "#!/bin/sh\necho stale\n",
+		"codescan-artex-0.3.8-linux-amd64/config.example.json": "{}",
 	} {
 		w, err := zw.Create(name)
 		if err != nil {
@@ -349,7 +352,10 @@ func TestExtractBinaryFindsNestedEntry(t *testing.T) {
 		t.Fatalf("extractBinary: %v", err)
 	}
 	if got := readAll(t, dst); !strings.Contains(got, "exit 0") {
-		t.Errorf("解压出来的不是 artex 可执行文件: %q", got)
+		t.Errorf("解压出来的不是 codescan-artex 可执行文件: %q", got)
+	}
+	if got := readAll(t, dst); strings.Contains(got, "stale") {
+		t.Error("解压到了不带 codescan- 前缀的旧命名文件，基名匹配过宽")
 	}
 	info, err := os.Stat(dst)
 	if err != nil {
@@ -368,13 +374,71 @@ func TestExtractBinaryMissingEntry(t *testing.T) {
 		t.Fatal(err)
 	}
 	zw := zip.NewWriter(f)
-	w, _ := zw.Create("artex-0.3.8-linux-amd64/README.md")
+	w, _ := zw.Create("codescan-artex-0.3.8-linux-amd64/README.md")
 	_, _ = w.Write([]byte("readme"))
 	_ = zw.Close()
 	f.Close()
 
 	if err := extractBinary(zipPath, filepath.Join(dir, "out")); err == nil {
 		t.Fatal("包内没有可执行文件时应报错")
+	}
+}
+
+// TestExtractBinaryHandlesBackslashEntries 钉住线上 v2.3.0 Windows 发布包的真实形态：
+// 条目名用反斜杠分隔。path.Base 只认正斜杠，会把整条路径当成基名而永远匹配不上，
+// 一键更新就在解压这一步报"发布包里没有找到 codescan-artex.exe"。
+func TestExtractBinaryHandlesBackslashEntries(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("此用例按 Unix 命名构造，Windows 上基名带 .exe")
+	}
+	dir := t.TempDir()
+	zipPath := filepath.Join(dir, "release.zip")
+
+	f, err := os.Create(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(f)
+	for name, body := range map[string]string{
+		`codescan-artex-2.3.0-linux-amd64\README.md`:      "readme",
+		`codescan-artex-2.3.0-linux-amd64\codescan-artex`: "#!/bin/sh\nexit 0\n",
+		`codescan-artex-2.3.0-linux-amd64\start.sh`:       "#!/bin/sh\n",
+	} {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte(body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+
+	dst := filepath.Join(dir, "out")
+	if err := extractBinary(zipPath, dst); err != nil {
+		t.Fatalf("反斜杠条目应当能正常解压: %v", err)
+	}
+	if got := readAll(t, dst); !strings.Contains(got, "exit 0") {
+		t.Errorf("解压出来的不是可执行文件: %q", got)
+	}
+}
+
+func TestZipBaseName(t *testing.T) {
+	cases := map[string]string{
+		"a/b/c.exe":     "c.exe", // 规范的正斜杠
+		`a\b\c.exe`:     "c.exe", // Windows zip 工具写出的反斜杠
+		`a/b\c.exe`:     "c.exe", // 混用
+		"c.exe":         "c.exe", // 顶层条目
+		`a\b\`:          "",      // 目录条目
+		`codescan-artex-2.3.0-windows-amd64\codescan-artex.exe`: "codescan-artex.exe",
+	}
+	for in, want := range cases {
+		if got := zipBaseName(in); got != want {
+			t.Errorf("zipBaseName(%q) = %q, 期望 %q", in, got, want)
+		}
 	}
 }
 
@@ -405,13 +469,18 @@ func TestCheckURLRejectsNonGitHub(t *testing.T) {
 }
 
 func TestAssetNameMatchesBuildScript(t *testing.T) {
-	// build.sh 的 package_binary 用的是 artex-<版本>-<os>-<arch>.zip，且版本号
+	// build.sh 的 package_binary 用的是 codescan-artex-<版本>-<os>-<arch>.zip，且版本号
 	// 去掉了 v 前缀。这里对错一个字符，所有平台的一键更新都会找不到资产。
-	if got := AssetName("v0.3.8", "linux", "amd64"); got != "artex-0.3.8-linux-amd64.zip" {
+	if got := AssetName("v0.3.8", "linux", "amd64"); got != "codescan-artex-0.3.8-linux-amd64.zip" {
 		t.Errorf("AssetName = %q", got)
 	}
-	if got := AssetName("0.3.8", "windows", "amd64"); got != "artex-0.3.8-windows-amd64.zip" {
+	if got := AssetName("0.3.8", "windows", "amd64"); got != "codescan-artex-0.3.8-windows-amd64.zip" {
 		t.Errorf("AssetName = %q", got)
+	}
+	// 当前仓库最新 Release 的真实资产名：换了仓库/改了包名后必须仍然对得上，
+	// 否则页面会显示"该版本没有提供对应发布包"、一键更新永远点不动。
+	if got := AssetName("v2.3.0", "windows", "amd64"); got != "codescan-artex-2.3.0-windows-amd64.zip" {
+		t.Errorf("与线上 Release 资产名不一致: AssetName = %q", got)
 	}
 }
 

@@ -608,7 +608,14 @@ func (s *Server) readTriggerBehavior(agentKey string) triggerBehavior {
 // merging by task / all / none); parallel → run each fire in its own concurrent
 // conversation up to trigger_max_parallel. Distinct agents always run concurrently.
 func (s *Server) StartTriggeredRun(agentKey, title, message string, taskID int64, mergeable bool, taskDesc, taskGoal string) {
-	if s.m.pg == nil || s.chatAgentRef() == nil {
+	if s.m.pg == nil {
+		return
+	}
+	if s.chatAgentRef() == nil {
+		// 没有全局 chatAgent = 没有激活的 LLM 配置。这里原本是静默 return，导致
+		// 触发器“看起来在工作”却一个会话都不产出（报告全空的元凶）。Scheduler
+		// 已在此之前停下、不推进水位线，这条日志用于兜住其它调用路径。
+		log.Printf("[trigger] %s 触发被丢弃：LLM 未就绪（未激活配置），事件未推进水位线将自动补发", agentKey)
 		return
 	}
 	cfg := s.readTriggerBehavior(agentKey) // DB read BEFORE the lock (never under queueMu)

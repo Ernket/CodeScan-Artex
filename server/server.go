@@ -34,8 +34,9 @@ import (
 
 // BuildVersion is the backend application version, injected from cmd/artex at
 // startup (which in turn gets it from -ldflags "-X main.version=<tag>").
-// Defaults to "dev" for local builds. Exposed to the frontend via GET /api/health.
-var BuildVersion = "dev"
+// Defaults to the current release so a plain `go build` still reports a
+// comparable version. Exposed to the frontend via GET /api/health.
+var BuildVersion = "0.3.1"
 
 // Server exposes the ARTEX backend over a JSON HTTP API for the shadcn/ui
 // frontend.
@@ -2311,7 +2312,9 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 	// 可见性范围对三种 scope 都必须生效:selected 走 id 精确匹配、all 不带任何
 	// filter,但都只能导出当前账号有权看到的发现(见 FindingScope / ListFindingsForExport)。
 	filter.Scope = s.findingScopeForRequest(r)
-	fs, err := s.m.pg.ListFindingsForExport(filter, ids)
+	// CSV 只输出报文数量与对应接口 id，用不着正文；其余格式都要正文才能渲染。
+	// 未知 format 一律按「要正文」处理——多读一段内存比渲染出空报文安全得多。
+	fs, err := s.m.pg.ListFindingsForExport(filter, ids, format != "csv")
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return

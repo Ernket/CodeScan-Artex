@@ -325,6 +325,9 @@ type FindingDTO struct {
 	ReportEvidenceVersion int64                      `json:"report_evidence_version"`
 	ReportStale           bool                       `json:"report_stale"`
 	TrafficBindings       []db.FindingTrafficBinding `json:"traffic_bindings,omitempty"`
+	// Packets 是 AI 依据源码推演的复测报文（按接口各一份）。仅导出路径填充，
+	// 详情页走 /packets 接口单独取。**不是抓包证据**，消费方不得当成真实流量。
+	Packets []*db.FindingPacket `json:"packets,omitempty"`
 
 	ID        string `json:"id"`
 	FindingID string `json:"finding_id,omitempty"` // standalone findings-table id — the handle for status updates
@@ -499,6 +502,11 @@ func findingFromDB(f *db.DBFinding, assets map[int64]*db.Asset) FindingDTO {
 		Evidence:  f.Evidence,
 		Report:    f.Report,
 		TS:        rfc3339(f.CreatedAt),
+	}
+	// 正文没加载时不能把归属引用当报文发出去：JSON 消费方会看到 raw_request 为空的
+	// 「报文」，误以为模型没写正文。宁可整个字段缺省（omitempty）。
+	if f.PacketBodiesLoaded {
+		d.Packets = f.Packets
 	}
 	d.Assets = findingAssetDTOs(f.AssetIDs, assets)
 	d.Interface, d.Permission = findingInterface(f.AssetIDs, assets)

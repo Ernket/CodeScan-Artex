@@ -23,6 +23,8 @@ type Scheduler struct {
 	s    *Server
 	pg   *db.DB
 	tick time.Duration
+	// warnedNoLLM 让“LLM 未就绪”只提示一次：step 每 5 秒一次，不加护栏会刷屏。
+	warnedNoLLM bool
 }
 
 const (
@@ -122,6 +124,21 @@ func (sc *Scheduler) step() {
 	if len(triggers) == 0 {
 		return
 	}
+	// LLM 未就绪时**不要推进事件水位线**。
+	//
+	// StartTriggeredRun 在 chatAgent == nil（没有激活的 LLM 配置）时直接 return，
+	// 但各 fire* 都会照常把水位线推到最新 activity id —— 事件就此被“消费”掉，
+	// 之后即使激活了 LLM 也补不回来。真实表现：任务跑完、漏洞入库，但每条
+	// findings.report 全空，报告撰写 agent 一次都没跑过。
+	// 这里提前停下：不扫描、不推进水位线，等 LLM 就绪后一次性补触发。
+	if sc.s.chatAgentRef() == nil {
+		if !sc.warnedNoLLM {
+			sc.warnedNoLLM = true
+			log.Printf("[scheduler] 未激活 LLM 配置 —— 暂停事件扫描，触发器事件将积压，激活后自动补触发")
+		}
+		return
+	}
+	sc.warnedNoLLM = false
 	sc.fireIntervals(triggers)
 	sc.fireFindings(triggers)
 	sc.fireGoals(triggers)

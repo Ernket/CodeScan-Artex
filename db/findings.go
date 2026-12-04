@@ -19,6 +19,16 @@ type DBFinding struct {
 	EvidenceVersion       int64
 	ReportEvidenceVersion int64
 	TrafficBindings       []FindingTrafficBinding // populated only for export
+	// Packets 是漏洞的「AI 推演复测报文」（finding_packets，按接口各一份）。
+	// 只在导出路径填充（ListFindingsForExport），列表/详情查询不带——详情页走
+	// ListFindingPackets 单独取。**它不是抓包证据**，导出件里必须显式标注。
+	//
+	// PacketBodiesLoaded 区分「带正文的完整报文」与「只有归属两列的引用」：CSV 导出只需要
+	// 数量与接口 id，走轻量查询省掉全部正文（见 ListFindingPacketRefsForFindings）。
+	// 为 false 时 RawRequest/RawResponse/校验结果都是空的，任何要正文的渲染路径都必须
+	// 先检查这个标记，否则会把空报文当成「模型没写正文」导出。
+	Packets            []*FindingPacket
+	PacketBodiesLoaded bool
 
 	ID              int64
 	TaskID          *int64
@@ -552,11 +562,74 @@ RETURNING id, created_at`, s.expID, audit.NodeID, utf8Clean(audit.Worker), utf8C
 	return intentID, audit, nil
 }
 
+// ListFindingPacketRefsForFindings 只读报文的「归属」两列（finding_id + asset_id），
+// 不碰 raw_request / raw_response 正文。
+//
+// CSV 导出只需要报文数量与对应接口（见 report.FindingsCSV），却跟着 Markdown/JSON 一起
+// 把每份 256 KB 上限的正文全量拉进内存——大批量导出时这是纯浪费。分组与排序口径与
+// ListFindingPacketsForFindings 完全一致，调用方可以互换。
+func (d *DB) ListFindingPacketRefsForFindings(findingIDs []int64) (map[int64][]*FindingPacket, error) {
+	out := map[int64][]*FindingPacket{}
+	if len(findingIDs) == 0 {
+		return out, nil
+	}
+	rows, err := d.Query(`
+SELECT finding_id,asset_id FROM finding_packets
+WHERE finding_id = ANY($1) ORDER BY finding_id, (asset_id > 0), asset_id`, findingIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		p := &FindingPacket{}
+		if err := rows.Scan(&p.FindingID, &p.AssetID); err != nil {
+			return nil, err
+		}
+		out[p.FindingID] = append(out[p.FindingID], p)
+	}
+	return out, rows.Err()
+}
+
+// ListFindingPacketsForFindings 一次读出多个漏洞的全部推演报文，按 finding id 分组返回。
+// 导出用它批量挂载（ListFindingsForExport），避免「每条漏洞一次查询」的 N+1。
+// 组内顺序与 ListFindingPackets 一致：「未指定接口」(asset_id=0) 排最前，其余按接口 id 升序。
+func (d *DB) ListFindingPacketsForFindings(findingIDs []int64) (map[int64][]*FindingPacket, error) {
+	out := map[int64][]*FindingPacket{}
+	if len(findingIDs) == 0 {
+		return out, nil
+	}
+	rows, err := d.Query(`
+SELECT finding_id,asset_id,source,raw_request,raw_response,grounded_refs,assumptions,validation,valid,generator,prompt_version,revision,created_at,updated_at
+FROM finding_packets WHERE finding_id = ANY($1) ORDER BY finding_id, (asset_id > 0), asset_id`, findingIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		p, err := scanFindingPacket(rows)
+		if err != nil {
+			return nil, err
+		}
+		if p == nil {
+			continue
+		}
+		out[p.FindingID] = append(out[p.FindingID], p)
+	}
+	return out, rows.Err()
+}
+
 // ListFindingsForExport returns findings for the 发现 page 导出功能，携带完整
 // report 字段、不分页。ids 非空时按这批 finding id 精确导出(勾选导出),忽略
 // filter;ids 为空时按 filter 导出(导出当前筛选/全部)。结果按严重等级降序、
 // 再按时间倒序,与「导出汇总报告」的分组顺序一致。
-func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) ([]*DBFinding, error) {
+//
+// 同时挂载每条漏洞的 AI 推演复测报文(Packets)：导出件此前完全不含这份内容——
+// 详情页「原始数据包」里看得到，导出后就没了。
+//
+// withPacketBodies=false 时只挂归属两列（数量 + 接口 id），不拉正文：CSV 导出用不上正文，
+// 大批量导出时每份报文 256 KB 上限的正文全是白读。调用方必须按渲染需要选对——
+// Markdown/JSON/zip 要正文，CSV 不要。
+func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64, withPacketBodies bool) ([]*DBFinding, error) {
 	const order = `ORDER BY CASE f.severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END DESC, f.created_at DESC`
 	cols := findingSelectCols + `, COALESCE(f.report, '')`
 
@@ -598,7 +671,6 @@ func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) ([]*DBFinding, 
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 
 	var out []*DBFinding
 	for rows.Next() {
@@ -607,12 +679,39 @@ func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) ([]*DBFinding, 
 		if err := rows.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
 			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt,
 			&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &f.Report); err != nil {
+			rows.Close()
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
 		out = append(out, f)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	// 先把结果集放掉，再发第二条查询：连接池里这条连接要还回去。
+	rows.Close()
+
+	// 报文单独批量取（一次查询覆盖全部 finding），不塞进上面的 SELECT：
+	// findings 一对多报文，join 会把每条漏洞的正文重复 N 份。
+	packetFindingIDs := make([]int64, 0, len(out))
+	for _, f := range out {
+		packetFindingIDs = append(packetFindingIDs, f.ID)
+	}
+	var packets map[int64][]*FindingPacket
+	if withPacketBodies {
+		packets, err = d.ListFindingPacketsForFindings(packetFindingIDs)
+	} else {
+		packets, err = d.ListFindingPacketRefsForFindings(packetFindingIDs)
+	}
+	if err != nil {
+		return nil, err
+	}
+	for _, f := range out {
+		f.Packets = packets[f.ID]
+		f.PacketBodiesLoaded = withPacketBodies
+	}
+	return out, nil
 }
 
 // FindingStats is the whole-table aggregate powering the 发现 page's stat cards

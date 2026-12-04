@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"path"
 	"runtime"
 	"strings"
 	"time"
@@ -236,14 +235,15 @@ func get(ctx context.Context, c *http.Client, rawURL string) (io.ReadCloser, err
 	return resp.Body, nil
 }
 
-// extractBinary 从发布包里取出 artex 可执行文件。
+// extractBinary 从发布包里取出可执行文件。
 //
-// 包内结构是 artex-<版本>-<os>-<arch>/artex，但这里按**基名**匹配而不是拼完整
-// 路径：版本号在包名里出现过一次，拼错一个字符就整个升级失败，按基名找更耐改。
+// 包内结构是 codescan-artex-<版本>-<os>-<arch>/codescan-artex[.exe]，但这里按**基名**
+// 匹配而不是拼完整路径：版本号在包名里出现过一次，拼错一个字符就整个升级失败，
+// 按基名找更耐改。
 func extractBinary(zipPath, dst string) error {
-	want := "artex"
+	want := "codescan-artex"
 	if runtime.GOOS == "windows" {
-		want = "artex.exe"
+		want = "codescan-artex.exe"
 	}
 	zr, err := zip.OpenReader(zipPath)
 	if err != nil {
@@ -252,7 +252,7 @@ func extractBinary(zipPath, dst string) error {
 	defer zr.Close()
 
 	for _, entry := range zr.File {
-		if entry.FileInfo().IsDir() || !strings.EqualFold(path.Base(entry.Name), want) {
+		if entry.FileInfo().IsDir() || !strings.EqualFold(zipBaseName(entry.Name), want) {
 			continue
 		}
 		rc, err := entry.Open()
@@ -280,6 +280,19 @@ func extractBinary(zipPath, dst string) error {
 		return f.Sync()
 	}
 	return fmt.Errorf("发布包里没有找到 %s", want)
+}
+
+// zipBaseName 取 zip 条目的基名，反斜杠和正斜杠都算分隔符。
+//
+// ZIP 规范（APPNOTE 4.4.17）要求条目名用正斜杠，但 Windows 上的 zip 工具
+// （包括 build.sh 在 Windows 下用的那个）会写出反斜杠分隔的条目名。path.Base
+// 只认正斜杠，拿到这种条目会把整条路径当成基名，于是永远匹配不上——线上
+// v2.3.0 的 Windows 发布包就是这样，一键更新会在解压这一步报"没有找到可执行文件"。
+func zipBaseName(name string) string {
+	if i := strings.LastIndexAny(name, `/\`); i >= 0 {
+		return name[i+1:]
+	}
+	return name
 }
 
 // checkWritable 提前确认目录可写。没有这一步，非 root 运行、或二进制被放在系统
