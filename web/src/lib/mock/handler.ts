@@ -200,6 +200,21 @@ function mockEvidencePreview(text: string): EvidenceBodyPreview {
 // 报文里写死了 Host/路径/参数，一份只对应一个接口，所以用 asset_id 标明归属
 // （"0" 表示未指定接口）。f-3 刻意只生成了两个接口中的一个，用来演示「未生成」提示。
 const mockFindingPackets: Record<string, FindingPacket[]> = {
+  "f-1": [
+    {
+      finding_id: "f-1",
+      asset_id: "18",
+      source: "manual",
+      raw_request: "GET /search HTTP/1.1\r\nHost: www.acme.com\r\n\r\n",
+      grounded_refs: [],
+      assumptions: [],
+      validation: { valid: true },
+      valid: true,
+      revision: 1,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    },
+  ],
   "f-3": [
     {
       finding_id: "f-3",
@@ -245,7 +260,16 @@ const mockFindingInterfaces: Record<string, FindingPacketInterface[]> = {
 function mockPacketCoverage(findingID: string): FindingPackets {
   const packets = mockFindingPackets[findingID] ?? [];
   const have = new Set(packets.filter((p) => p.asset_id !== "0").map((p) => p.asset_id));
-  const interfaces = (mockFindingInterfaces[findingID] ?? []).map((it) => ({
+  const finding = mockFindings.find((item) => item.id === findingID);
+  const slots =
+    mockFindingInterfaces[findingID] ??
+    (finding?.assets ?? []).flatMap((ref) => {
+      if (ref.type !== "endpoint") return [];
+      const asset = D.assets.find((item) => String(item.id) === ref.id);
+      if (!asset?.url?.trim()) return [];
+      return [{ asset_id: ref.id, label: `${asset.method || "GET"} ${asset.url}`, has_packet: false }];
+    });
+  const interfaces = slots.map((it) => ({
     ...it,
     has_packet: have.has(it.asset_id),
   }));
@@ -2320,7 +2344,18 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     const page = Number.isFinite(rawPage) && rawPage > 0 ? Math.floor(rawPage) : 1;
     const pageSize = Number.isFinite(rawPageSize) && rawPageSize > 0 ? Math.min(200, Math.floor(rawPageSize)) : 20;
     return {
-      items: list.slice((page - 1) * pageSize, page * pageSize).map(withFid),
+      items: list.slice((page - 1) * pageSize, page * pageSize).map((finding) => {
+        const { interfaces } = mockPacketCoverage(finding.id);
+        return {
+          ...withFid(finding),
+          packet_coverage: interfaces.length
+            ? {
+                generated: interfaces.filter((item) => item.has_packet).length,
+                total: interfaces.length,
+              }
+            : undefined,
+        };
+      }),
       total: list.length,
       page,
       page_size: pageSize,

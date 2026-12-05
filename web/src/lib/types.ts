@@ -502,6 +502,7 @@ export interface FindingAsset {
 
 export interface Finding {
   traffic_count?: number;
+  packet_coverage?: { generated: number; total: number };
   evidence_version?: number;
   report_evidence_version?: number;
   report_stale?: boolean;

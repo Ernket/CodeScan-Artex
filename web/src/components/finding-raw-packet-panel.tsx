@@ -2,7 +2,14 @@
 
 import * as React from "react";
 
-import { ChevronDownIcon, ChevronRightIcon, DownloadIcon, InfoIcon, PackageOpenIcon } from "lucide-react";
+import {
+  ArrowDownLeftIcon,
+  ArrowUpRightIcon,
+  ChevronRightIcon,
+  DownloadIcon,
+  InfoIcon,
+  PackageOpenIcon,
+} from "lucide-react";
 import { toast } from "sonner";
 
 import { LlmRetestPacketView } from "@/components/finding-llm-packet";
@@ -11,7 +18,8 @@ import { HttpCodeBlock } from "@/components/http-code-block";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api } from "@/lib/api";
@@ -23,6 +31,7 @@ import type {
   FindingRawPacket,
   FindingTraffic,
 } from "@/lib/types";
+import { cn } from "@/lib/utils";
 
 const SIDES = ["request", "response"] as const;
 type Side = (typeof SIDES)[number];
@@ -100,6 +109,11 @@ export function FindingRawPacketPanel({ finding, contextTask }: { finding: Findi
   const [loading, setLoading] = React.useState(false);
   const [downloading, setDownloading] = React.useState(false);
 
+  const applyPackets = React.useCallback((next: FindingPackets) => {
+    setPackets(next.packets);
+    setInterfaces(next.interfaces);
+  }, []);
+
   React.useEffect(() => {
     if (!findingId) return;
     let active = true;
@@ -135,6 +149,7 @@ export function FindingRawPacketPanel({ finding, contextTask }: { finding: Findi
       .then((value) => {
         if (!active) return;
         applyPackets(value);
+        setOpenAsset(value.interfaces.find((item) => item.has_packet)?.asset_id ?? null);
         setPacketsLoaded(true);
       })
       .catch(() => {
@@ -144,9 +159,7 @@ export function FindingRawPacketPanel({ finding, contextTask }: { finding: Findi
     return () => {
       active = false;
     };
-    // applyPackets 是稳定的 setState 包装，无需进依赖。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [findingId, contextTask]);
+  }, [findingId, contextTask, applyPackets]);
 
   React.useEffect(() => {
     if (!findingId || !bindingId) {
@@ -154,6 +167,7 @@ export function FindingRawPacketPanel({ finding, contextTask }: { finding: Findi
       return;
     }
     let active = true;
+    setPacket(null);
     setLoading(true);
     setError("");
     api
@@ -175,43 +189,74 @@ export function FindingRawPacketPanel({ finding, contextTask }: { finding: Findi
     };
   }, [findingId, bindingId, side, contextTask]);
 
-  function applyPackets(next: FindingPackets) {
-    setPackets(next.packets);
-    setInterfaces(next.interfaces);
-  }
-
   const template = interfaceTemplate(finding);
   const binding = traffic?.bindings.find((b) => b.id === bindingId) ?? traffic?.bindings[0] ?? null;
+  let source: string | null = null;
+  if (traffic?.bindings.length) source = "真实抓包";
+  else if (traffic && packetsLoaded) {
+    if (interfaces.length || packets.length) source = "非抓包证据";
+    else if (template) source = "接口模板";
+  }
 
   // 没有绑定流量时的兜底：有锚定接口就给出复测模板，否则说明无法生成。
   function renderWithoutTraffic() {
     if (!template) {
       return (
-        <div className="flex flex-col items-center gap-1 py-6 text-center">
-          <PackageOpenIcon className="size-6 text-muted-foreground" />
-          <p className="text-sm text-muted-foreground">该漏洞没有绑定流量证据，也没有锚定接口，无法生成原始数据包。</p>
-        </div>
+        <Empty className="border bg-muted/15">
+          <EmptyHeader>
+            <EmptyMedia variant="icon">
+              <PackageOpenIcon />
+            </EmptyMedia>
+            <EmptyTitle>暂无原始数据包</EmptyTitle>
+            <EmptyDescription>该漏洞未绑定流量证据，也未锚定接口。</EmptyDescription>
+          </EmptyHeader>
+        </Empty>
       );
     }
     return (
       <>
         <Alert>
           <InfoIcon />
-          <AlertDescription>
-            该漏洞没有绑定真实流量，下面是按锚定接口生成的复测模板
-            {finding.permission ? `（所需权限：${finding.permission}）` : ""}；请补齐 Cookie / 请求体后再发送。
+          <AlertDescription className="text-xs">
+            按锚定接口生成的模板，非抓包证据。{finding.permission ? `所需权限：${finding.permission}。` : ""}
           </AlertDescription>
         </Alert>
-        <HttpCodeBlock raw={template} />
+        <HttpCodeBlock raw={template} toolbar={{ label: "请求模板" }} />
       </>
     );
   }
 
   // 当前方向的报文：加载中显示骨架，取不到时给出说明。
   function renderPacket() {
-    if (loading && !packet) return <Skeleton className="h-40 w-full" />;
-    if (packet) return <HttpCodeBlock raw={packet.raw} />;
-    return <p className="text-sm text-muted-foreground">（未取到该方向的报文）</p>;
+    if (loading) return <Skeleton className="h-36 w-full rounded-md" />;
+    if (packet) {
+      return (
+        <HttpCodeBlock
+          raw={packet.raw}
+          toolbar={{
+            label: (
+              <div className="flex flex-wrap items-center gap-2">
+                <span>{side === "request" ? "请求报文" : "响应报文"}</span>
+                <span className="font-mono text-muted-foreground tabular-nums">{fmtBytes(packet.bytes)}</span>
+                {packet.truncated ? (
+                  <Badge variant="outline" title="下载 .http 可获取完整报文">
+                    正文超 1 MB，已截断
+                  </Badge>
+                ) : null}
+                {packet.binary ? <Badge variant="outline">二进制正文</Badge> : null}
+              </div>
+            ),
+            actions: (
+              <Button variant="ghost" size="xs" onClick={() => void download()} disabled={downloading}>
+                <DownloadIcon data-icon="inline-start" />
+                下载 .http
+              </Button>
+            ),
+          }}
+        />
+      );
+    }
+    return <p className="text-muted-foreground text-sm">（未取到该方向的报文）</p>;
   }
 
   async function download() {
@@ -232,53 +277,76 @@ export function FindingRawPacketPanel({ finding, contextTask }: { finding: Findi
     return (
       <>
         {packets.length > 0 ? (
-          <p className="text-xs text-muted-foreground">
-            该漏洞另有 {packets.length} 份 AI 推演报文（非抓包证据，按接口各一份），此处优先展示真实抓包；
-            清除绑定后才会回退到推演报文。
+          <p className="text-muted-foreground text-xs">
+            另有 {packets.length} 份推演报文（非抓包证据），当前优先展示真实抓包。
           </p>
         ) : null}
-        {traffic.bindings.length > 1 ? (
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span className="text-xs text-muted-foreground">证据</span>
-            {traffic.bindings.map((b, index) => (
-              <Button
-                key={b.id}
-                variant={b.id === bindingId ? "secondary" : "ghost"}
-                size="xs"
-                onClick={() => setBindingId(b.id)}
-              >
-                #{index + 1} {b.snapshot.method} · {roleLabel(b.role)}
-              </Button>
-            ))}
-          </div>
-        ) : null}
-
-        <Tabs value={side} onValueChange={(value) => setSide(value as Side)}>
+        <Tabs
+          value={side}
+          className="min-w-0 gap-3"
+          onValueChange={(value) => {
+            if (value === side) return;
+            setPacket(null);
+            setLoading(true);
+            setSide(value as Side);
+          }}
+        >
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <TabsList>
-              <TabsTrigger value="request">请求 Request</TabsTrigger>
-              <TabsTrigger value="response">响应 Response</TabsTrigger>
-            </TabsList>
-            {packet ? (
-              <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                <Badge variant="outline">{fmtBytes(packet.bytes)}</Badge>
-                {packet.truncated ? <Badge variant="outline">正文超 1 MB，已截断</Badge> : null}
-                {packet.binary ? <Badge variant="outline">二进制正文</Badge> : null}
+            {traffic.bindings.length > 1 && (
+              <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                <span className="mr-0.5 text-muted-foreground text-xs">证据</span>
+                {traffic.bindings.map((item, index) => (
+                  <Button
+                    key={item.id}
+                    variant={item.id === bindingId ? "secondary" : "outline"}
+                    size="xs"
+                    aria-pressed={item.id === bindingId}
+                    onClick={() => {
+                      if (item.id === bindingId) return;
+                      setPacket(null);
+                      setLoading(true);
+                      setBindingId(item.id);
+                    }}
+                  >
+                    <span className="text-muted-foreground tabular-nums">#{index + 1}</span>
+                    {roleLabel(item.role)}
+                  </Button>
+                ))}
               </div>
-            ) : null}
+            )}
+            {traffic.bindings.length === 1 && binding && (
+              <span className="text-muted-foreground text-xs">{roleLabel(binding.role)}</span>
+            )}
+            <TabsList aria-label="报文方向">
+              <TabsTrigger value="request">
+                <ArrowUpRightIcon className="size-3.5" />
+                请求
+              </TabsTrigger>
+              <TabsTrigger value="response">
+                <ArrowDownLeftIcon className="size-3.5" />
+                响应
+              </TabsTrigger>
+            </TabsList>
           </div>
+          {binding ? (
+            <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+              <Badge variant="secondary" className="font-mono">
+                {binding.snapshot.method}
+              </Badge>
+              <span className="wrap-anywhere min-w-0 flex-1 font-mono text-muted-foreground text-xs">
+                {binding.snapshot.url}
+              </span>
+              <Badge variant="outline" className="font-mono">
+                HTTP {binding.snapshot.status}
+              </Badge>
+            </div>
+          ) : null}
           {SIDES.map((value) => (
-            <TabsContent key={value} value={value} className="mt-2">
+            <TabsContent key={value} value={value} className="min-w-0">
               {value === side ? renderPacket() : null}
             </TabsContent>
           ))}
         </Tabs>
-        {binding ? (
-          <p className="text-xs text-muted-foreground">
-            {binding.snapshot.method} {binding.snapshot.url} · HTTP {binding.snapshot.status}
-            {packet?.truncated ? " · 正文超过 1 MB，请用「下载 .http」获取完整报文" : ""}
-          </p>
-        ) : null}
       </>
     );
   }
@@ -286,31 +354,31 @@ export function FindingRawPacketPanel({ finding, contextTask }: { finding: Findi
   // 一个接口槽位：有报文就展开看/改，没报文就明说「未生成」。
   function renderSlot(it: FindingPacketInterface, p: FindingPacket | null, single: boolean) {
     const open = single || openAsset === it.asset_id;
-    const label = (
-      <span className="flex min-w-0 items-center gap-1.5">
-        {single ? null : open ? (
-          <ChevronDownIcon className="size-3.5 shrink-0 text-muted-foreground" />
-        ) : (
-          <ChevronRightIcon className="size-3.5 shrink-0 text-muted-foreground" />
-        )}
-        <span className="truncate font-mono text-xs">{it.label}</span>
-      </span>
-    );
+    const Row = single ? "div" : "button";
     return (
-      <div key={it.asset_id} className={p ? "rounded-md border" : "rounded-md border border-dashed"}>
-        <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
-          {single ? (
-            <div className="flex min-w-0 flex-1 items-center">{label}</div>
-          ) : (
-            <button
-              type="button"
-              className="flex min-w-0 flex-1 items-center text-left"
-              onClick={() => setOpenAsset(open ? null : it.asset_id)}
-            >
-              {label}
-            </button>
+      <div key={it.asset_id} className="min-w-0 overflow-hidden rounded-md border">
+        <Row
+          {...(single
+            ? {}
+            : {
+                type: "button" as const,
+                "aria-expanded": open,
+                onClick: () => setOpenAsset(open ? null : it.asset_id),
+              })}
+          className={cn(
+            "flex min-h-10 w-full flex-wrap items-center justify-between gap-x-3 gap-y-1 px-3 py-2 text-left",
+            open && "border-b bg-muted/35",
+            !single &&
+              "cursor-pointer hover:bg-muted/55 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset",
           )}
-          <div className="flex shrink-0 items-center gap-1.5">
+        >
+          <span className="flex min-w-0 flex-[1_1_10rem] items-center gap-1.5">
+            {single ? null : (
+              <ChevronRightIcon className={cn("size-3.5 shrink-0 text-muted-foreground", open && "rotate-90")} />
+            )}
+            <span className="wrap-anywhere min-w-0 font-medium font-mono text-xs">{it.label}</span>
+          </span>
+          <span className="flex flex-wrap items-center gap-1.5">
             {p ? (
               <>
                 {p.valid ? null : <Badge variant="destructive">未通过校验</Badge>}
@@ -319,25 +387,20 @@ export function FindingRawPacketPanel({ finding, contextTask }: { finding: Findi
             ) : (
               <Badge variant="outline">未生成</Badge>
             )}
-          </div>
-        </div>
-        {open ? (
-          p ? (
-            <div className="px-3 pb-3">
+          </span>
+        </Row>
+        {open && (
+          <div className="min-w-0 p-3">
+            {p ? (
               <LlmRetestPacketView
                 findingId={findingId}
                 packet={p}
                 contextTask={contextTask}
                 onChanged={applyPackets}
               />
-            </div>
-          ) : (
-            <div className="flex flex-col gap-2 px-3 pb-3">
-              <p className="text-xs text-muted-foreground">
-                还没有这个接口的复测报文。可让复核 Agent 依据源码补一份（复核进行中会调用 save_finding_packet 写入），
-                或在此人工补写——不要直接套用别的接口的报文，各接口的路径与传参并不相同。
-              </p>
-              <div>
+            ) : (
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-muted-foreground text-xs">该接口尚无复测报文。</p>
                 <FindingPacketComposer
                   findingId={findingId}
                   assetId={it.asset_id}
@@ -346,9 +409,9 @@ export function FindingRawPacketPanel({ finding, contextTask }: { finding: Findi
                   onChanged={applyPackets}
                 />
               </div>
-            </div>
-          )
-        ) : null}
+            )}
+          </div>
+        )}
       </div>
     );
   }
@@ -365,20 +428,18 @@ export function FindingRawPacketPanel({ finding, contextTask }: { finding: Findi
     return (
       <>
         {interfaces.length > 0 ? (
-          <>
-            <Alert>
-              <InfoIcon />
-              <AlertDescription>
-                报文里写死了 Host、路径与请求参数，<strong>一份报文只对应一个接口</strong>。请按接口逐个复测：
-                某个接口有报文，不代表其它涉及接口也验证过了。
-              </AlertDescription>
-            </Alert>
-            <div className="flex flex-wrap items-center gap-1.5">
-              <Badge variant="outline">涉及接口 {interfaces.length}</Badge>
-              <Badge variant="secondary">已生成 {covered}</Badge>
-              {missing > 0 ? <Badge variant="destructive">未生成 {missing}</Badge> : null}
+          <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-muted-foreground text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              <span>
+                报文覆盖{" "}
+                <strong className="font-medium text-foreground tabular-nums">
+                  {covered} / {interfaces.length}
+                </strong>
+              </span>
+              {missing > 0 ? <Badge variant="outline">未生成 {missing}</Badge> : null}
             </div>
-          </>
+            <span>每份报文仅对应一个接口</span>
+          </div>
         ) : null}
 
         {interfaces.map((it) => renderSlot(it, byAsset.get(it.asset_id) ?? null, single))}
@@ -386,12 +447,10 @@ export function FindingRawPacketPanel({ finding, contextTask }: { finding: Findi
         {unassigned ? (
           <div className="flex flex-col gap-2.5 rounded-md border border-dashed px-3 py-2.5">
             <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-xs font-medium">未指定接口的报文</span>
+              <span className="font-medium text-xs">未指定接口的报文</span>
               <Badge variant="destructive">未指定接口</Badge>
             </div>
-            <p className="text-xs text-muted-foreground">
-              这份报文没有声明它属于哪个接口，无法确认它对应哪一个涉及接口；请核对 Host 与路径后归位，不要当作已覆盖全部接口。
-            </p>
+            <p className="text-muted-foreground text-xs">未关联已登记接口，不计入接口覆盖。</p>
             <LlmRetestPacketView
               findingId={findingId}
               packet={unassigned}
@@ -407,7 +466,7 @@ export function FindingRawPacketPanel({ finding, contextTask }: { finding: Findi
   // 主内容：没有独立记录 id / 还在加载 / 有真实抓包 / 有推演报文或接口槽位 / 退回复测模板。
   function renderBody() {
     if (!findingId) {
-      return <p className="text-sm text-muted-foreground">该漏洞没有独立记录 ID，无法读取报文。</p>;
+      return <p className="text-muted-foreground text-sm">该漏洞没有独立记录 ID，无法读取报文。</p>;
     }
     if (traffic === null || !packetsLoaded) return <Skeleton className="h-40 w-full" />;
     if (traffic.bindings.length > 0) return renderTraffic();
@@ -417,25 +476,12 @@ export function FindingRawPacketPanel({ finding, contextTask }: { finding: Findi
 
   return (
     <Card>
-      <CardHeader>
-        <div className="flex flex-wrap items-start justify-between gap-2">
-          <div className="flex flex-col gap-1">
-            <CardTitle className="text-sm">原始数据包</CardTitle>
-            <CardDescription className="text-xs">
-              完整 HTTP 报文（起始行 + 头部 + 空行 + 正文），点右上角复制即可直接粘贴复测。优先展示真实抓包；
-              没有抓包时按接口展示 AI 依据源码推演的报文（非证据），未生成的接口会明确标出。
-            </CardDescription>
-          </div>
-          {traffic && traffic.bindings.length > 0 ? (
-            <Button variant="outline" size="sm" onClick={() => void download()} disabled={downloading || !packet}>
-              <DownloadIcon data-icon="inline-start" />
-              下载 .http
-            </Button>
-          ) : null}
-        </div>
+      <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2">
+        <CardTitle>原始数据包</CardTitle>
+        {source ? <Badge variant="outline">{source}</Badge> : null}
       </CardHeader>
-      <CardContent className="flex flex-col gap-3">
-        {error ? <p className="text-sm text-destructive">{error}</p> : null}
+      <CardContent className="flex min-w-0 flex-col gap-3">
+        {error ? <p className="text-destructive text-sm">{error}</p> : null}
         {renderBody()}
       </CardContent>
     </Card>

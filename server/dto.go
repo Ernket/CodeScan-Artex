@@ -321,6 +321,7 @@ func coverageAssetRefDTO(ref db.AssetRef) CoverageAssetRefDTO {
 
 type FindingDTO struct {
 	TrafficCount          int                        `json:"traffic_count"`
+	PacketCoverage        *findingPacketCoverageDTO  `json:"packet_coverage,omitempty"`
 	EvidenceVersion       int64                      `json:"evidence_version"`
 	ReportEvidenceVersion int64                      `json:"report_evidence_version"`
 	ReportStale           bool                       `json:"report_stale"`

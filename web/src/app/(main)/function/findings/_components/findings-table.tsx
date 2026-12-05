@@ -37,7 +37,7 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { statusMeta } from "@/lib/status";
+import { statusMeta, toneClasses } from "@/lib/status";
 import type { ActiveFindingRetest, Finding, FindingStatus, Severity } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -88,6 +88,27 @@ export function fmtTime(ts: string) {
 }
 
 const COLUMN_COUNT = 9;
+
+function PacketCoverageBadge({ coverage }: { coverage: Finding["packet_coverage"] }) {
+  if (!coverage || coverage.total === 0) return null;
+  const { generated, total } = coverage;
+  let label = "部分接口未生成";
+  let tone: "green" | "amber" | "red" = "amber";
+  if (generated === total) {
+    label = total === 1 ? "复测报文已生成" : "复测报文齐全";
+    tone = "green";
+  } else if (generated === 0) {
+    label = "复测报文未生成";
+    tone = "red";
+  }
+
+  return (
+    <Badge variant="outline" className={cn(toneClasses[tone], "tabular-nums")}>
+      {label}
+      {total > 1 ? ` ${generated}/${total}` : ""}
+    </Badge>
+  );
+}
 
 interface FindingsTableProps {
   items: Finding[];
@@ -215,7 +236,12 @@ export function FindingsTable({
                       <span className="truncate font-medium">{f.name || f.vulnclass || "未分类"}</span>
                     )}
                     <span className="truncate text-xs text-muted-foreground">{f.summary}</span>
-                    <Badge variant="outline">流量证据 {f.traffic_count ?? 0} 条</Badge>
+                    {(f.packet_coverage || (f.traffic_count ?? 0) > 0) && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <PacketCoverageBadge coverage={f.packet_coverage} />
+                        {(f.traffic_count ?? 0) > 0 && <Badge variant="outline">流量证据 {f.traffic_count} 条</Badge>}
+                      </div>
+                    )}
                   </div>
                 </TableCell>
                 <TableCell>
@@ -290,7 +316,12 @@ export function FindingsTable({
                       </Button>
                     ) : null}
                     {!retest && f.finding_id && !f.inherited ? (
-                      <Button size="sm" variant="ghost" onClick={() => onRetest(f)} title="在独立会话中复核该漏洞是否真实成立">
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => onRetest(f)}
+                        title="在独立会话中复核该漏洞是否真实成立"
+                      >
                         <RotateCcwIcon data-icon="inline-start" />
                         复核
                       </Button>

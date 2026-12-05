@@ -41,6 +41,11 @@ type packetInterfaceDTO struct {
 	HasPacket bool   `json:"has_packet"`
 }
 
+type findingPacketCoverageDTO struct {
+	Generated int `json:"generated"`
+	Total     int `json:"total"`
+}
+
 func (s *Server) registerFindingPacket(mux *http.ServeMux) {
 	base := "/api/exploration/findings/{id}/packets"
 	mux.HandleFunc("GET "+base, s.listFindingPackets)
@@ -86,14 +91,42 @@ func (s *Server) findingPacketInterfaces(f *db.DBFinding) ([]packetInterfaceDTO,
 			byID[a.ID] = a
 		}
 	}
-	for _, id := range f.AssetIDs {
-		a := byID[id]
-		if a == nil || a.Type != "endpoint" || strings.TrimSpace(a.URL) == "" {
-			continue
-		}
+	for _, a := range packetInterfaceAssets(f.AssetIDs, byID) {
 		out = append(out, packetInterfaceDTO{AssetID: a.ID, Label: assetLabel(a)})
 	}
 	return out, nil
+}
+
+func packetInterfaceAssets(ids []int64, assets map[int64]*db.Asset) []*db.Asset {
+	var interfaces []*db.Asset
+	seen := make(map[int64]bool, len(ids))
+	for _, id := range ids {
+		asset := assets[id]
+		if id <= 0 || seen[id] || asset == nil || asset.Type != "endpoint" || strings.TrimSpace(asset.URL) == "" {
+			continue
+		}
+		seen[id] = true
+		interfaces = append(interfaces, asset)
+	}
+	return interfaces
+}
+
+func summarizeFindingPacketCoverage(ids []int64, assets map[int64]*db.Asset, refs []*db.FindingPacket) *findingPacketCoverageDTO {
+	interfaces := packetInterfaceAssets(ids, assets)
+	if len(interfaces) == 0 {
+		return nil
+	}
+	have := make(map[int64]bool, len(refs))
+	for _, ref := range refs {
+		have[ref.AssetID] = true
+	}
+	coverage := &findingPacketCoverageDTO{Total: len(interfaces)}
+	for _, asset := range interfaces {
+		if have[asset.ID] {
+			coverage.Generated++
+		}
+	}
+	return coverage
 }
 
 // packetCoverage 组装列表响应：全部报文 + 接口槽位（标出哪些已有报文）。

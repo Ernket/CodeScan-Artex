@@ -36,7 +36,7 @@ import (
 // startup (which in turn gets it from -ldflags "-X main.version=<tag>").
 // Defaults to the current release so a plain `go build` still reports a
 // comparable version. Exposed to the frontend via GET /api/health.
-var BuildVersion = "0.3.1"
+var BuildVersion = "0.3.2"
 
 // Server exposes the ARTEX backend over a JSON HTTP API for the shadcn/ui
 // frontend.
@@ -2107,9 +2107,21 @@ func (s *Server) findings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		assets := s.resolveFindingAssets(fs)
+		findingIDs := make([]int64, 0, len(fs))
+		for _, f := range fs {
+			findingIDs = append(findingIDs, f.ID)
+		}
+		refs, refsErr := s.m.pg.ListFindingPacketRefsForFindings(findingIDs)
+		if refsErr != nil {
+			log.Printf("[findings] resolve packet coverage: %v", refsErr)
+		}
 		out := make([]FindingDTO, 0, len(fs))
 		for _, f := range fs {
-			out = append(out, findingFromDB(f, assets))
+			dto := findingFromDB(f, assets)
+			if refsErr == nil {
+				dto.PacketCoverage = summarizeFindingPacketCoverage(f.AssetIDs, assets, refs[f.ID])
+			}
+			out = append(out, dto)
 		}
 		writeJSON(w, 200, map[string]any{"items": out, "total": total, "page": page, "page_size": limit})
 		return

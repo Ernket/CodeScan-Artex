@@ -135,6 +135,23 @@ func packetByAsset(packets []map[string]any, assetID float64) map[string]any {
 	return nil
 }
 
+func TestSummarizeFindingPacketCoverage(t *testing.T) {
+	assets := map[int64]*db.Asset{
+		1: {ID: 1, Type: "endpoint", URL: "https://example.invalid/one"},
+		2: {ID: 2, Type: "endpoint", URL: "https://example.invalid/two"},
+		3: {ID: 3, Type: "endpoint", URL: " "},
+		4: {ID: 4, Type: "domain", URL: "https://example.invalid"},
+	}
+	refs := []*db.FindingPacket{{AssetID: 0}, {AssetID: 1}, {AssetID: 4}, {AssetID: 5}}
+	coverage := summarizeFindingPacketCoverage([]int64{1, 1, 2, 3, 4, 5}, assets, refs)
+	if coverage == nil || *coverage != (findingPacketCoverageDTO{Generated: 1, Total: 2}) {
+		t.Fatalf("coverage = %+v, want 1/2", coverage)
+	}
+	if coverage := summarizeFindingPacketCoverage([]int64{3, 4, 5}, assets, refs); coverage != nil {
+		t.Fatalf("coverage without interfaces = %+v, want nil", coverage)
+	}
+}
+
 // TestFindingPacketsPerInterfaceAPI 覆盖这次改造的核心：一个漏洞锚定多个接口时，
 // 列表接口把每个接口都列成槽位（没报文的也要出现），每份报文按接口独立读写。
 func TestFindingPacketsPerInterfaceAPI(t *testing.T) {
@@ -155,6 +172,34 @@ func TestFindingPacketsPerInterfaceAPI(t *testing.T) {
 	}
 
 	list := fmt.Sprintf("/api/exploration/findings/%d/packets", f.FindingID)
+	finding, err := s.m.pg.GetFinding(f.FindingID)
+	if err != nil || finding == nil || finding.TaskID == nil {
+		t.Fatalf("load finding for list filter: finding=%+v err=%v", finding, err)
+	}
+	assertListCoverage := func(generated int) {
+		t.Helper()
+		response := req("GET", fmt.Sprintf("/api/exploration/findings?page=1&limit=20&task_id=%d", *finding.TaskID), "")
+		var page struct {
+			Items []FindingDTO `json:"items"`
+		}
+		if response.Code != 200 {
+			t.Fatalf("list: %d %s", response.Code, response.Body)
+		}
+		if err := json.Unmarshal(response.Body.Bytes(), &page); err != nil {
+			t.Fatal(err)
+		}
+		if len(page.Items) != 1 || page.Items[0].FindingID != fmt.Sprint(f.FindingID) {
+			t.Fatalf("unexpected finding page: %+v", page.Items)
+		}
+		item := page.Items[0]
+		if item.PacketCoverage == nil || *item.PacketCoverage != (findingPacketCoverageDTO{Generated: generated, Total: 2}) {
+			t.Fatalf("coverage = %+v, want %d/2", item.PacketCoverage, generated)
+		}
+		if len(item.Packets) != 0 {
+			t.Fatal("finding list must not include packet bodies")
+		}
+	}
+	assertListCoverage(0)
 
 	// 空态：两份报文都没有，但两个接口槽位必须都在，且 has_packet=false。
 	packets, interfaces := packetListResponse(t, req("GET", list, "").Body.String())
@@ -176,7 +221,7 @@ func TestFindingPacketsPerInterfaceAPI(t *testing.T) {
 	// 按接口各写一份。
 	raw1 := "GET /api/user HTTP/1.1\r\nHost: pk.example.com\r\nCookie: <会话 Cookie>\r\n\r\n"
 	raw2 := "POST /api/order HTTP/1.1\r\nHost: pk.example.com\r\nCookie: <会话 Cookie>\r\n\r\n{}"
-	for _, tc := range []struct {
+	for index, tc := range []struct {
 		asset int64
 		raw   string
 	}{{ep1, raw1}, {ep2, raw2}} {
@@ -185,6 +230,7 @@ func TestFindingPacketsPerInterfaceAPI(t *testing.T) {
 		if w.Code != 200 {
 			t.Fatalf("PATCH 接口 %d 失败: %d %s", tc.asset, w.Code, w.Body)
 		}
+		assertListCoverage(index + 1)
 	}
 
 	packets, interfaces = packetListResponse(t, req("GET", list, "").Body.String())
@@ -207,6 +253,7 @@ func TestFindingPacketsPerInterfaceAPI(t *testing.T) {
 	if w := req("DELETE", fmt.Sprintf("%s/%d", list, ep1), ""); w.Code != 200 {
 		t.Fatalf("DELETE 失败: %d %s", w.Code, w.Body)
 	}
+	assertListCoverage(1)
 	packets, interfaces = packetListResponse(t, req("GET", list, "").Body.String())
 	if len(packets) != 1 || packetByAsset(packets, float64(ep1)) != nil {
 		t.Fatalf("删除接口1后应只剩接口2的报文: %v", packets)
