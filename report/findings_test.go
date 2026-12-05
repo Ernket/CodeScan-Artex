@@ -446,6 +446,137 @@ func TestNoTrafficRendersNothing(t *testing.T) {
 	}
 }
 
+// ---- HTML 单文件报告 ----
+
+// HTML 报告与 Markdown 保持同一信息口径：摘要、流量证据、推演报文都要在。
+func TestFindingsHTMLIncludesFindingsAndPackets(t *testing.T) {
+	f := trafficFinding()
+	html := FindingsHTML([]*db.DBFinding{f}, time.Now())
+	for _, want := range []string{
+		"<!DOCTYPE html>",
+		"漏洞发现报告",
+		"未鉴权接口",
+		"AI 推演复测报文（非抓包证据）",
+		"接口资产 #42",
+		"GET /api/user?id=1 HTTP/1.1",
+		"Host: app.example.com",
+		"src/main/java/com/x/UserController.java:88",
+		"关联流量证据",
+		"https://app.example.com/api/user?id=1",
+	} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("HTML 报告缺少 %q\n---\n%s", want, html)
+		}
+	}
+}
+
+// 打开导出的 .html 就是本机 file:// 上下文：模型写的脚本、事件属性、图片必须被清洗，
+// 否则看报告本身就会执行代码或向外发起请求。
+func TestFindingsHTMLSanitizesUntrustedContent(t *testing.T) {
+	f := packetFinding()
+	f.Name = `<script>alert("title")</script>`
+	f.Summary = `<b>加粗</b>`
+	f.Report = "## 报告\n\n<script>alert('report')</script>\n\n" +
+		"<img src=\"https://evil.example/ping\" onerror=\"alert(1)\">\n\n" +
+		"[点我](javascript:alert(1))\n\n" +
+		"<iframe src=\"https://evil.example\"></iframe>\n"
+	html := FindingsHTML([]*db.DBFinding{f}, time.Now())
+
+	script := "<script>" + findingsHTMLScript + "</script>"
+	if !strings.Contains(html, script) || !strings.Contains(html, "script-src 'sha256-") {
+		t.Fatal("missing trusted directory script or its content security policy")
+	}
+	html = strings.Replace(html, script, "", 1)
+	for _, bad := range []string{"<script", "<img", "<iframe", "onerror", "javascript:"} {
+		if strings.Contains(strings.ToLower(html), bad) {
+			t.Fatalf("HTML 报告未清洗 %q\n---\n%s", bad, html)
+		}
+	}
+	// 正文内容不能整段丢掉，只是必须以转义/纯文本形态出现。
+	for _, want := range []string{"加粗", "报告", "点我"} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("清洗时丢了内容 %q\n---\n%s", want, html)
+		}
+	}
+	if !strings.Contains(html, "&lt;b&gt;加粗&lt;/b&gt;") {
+		t.Fatalf("摘要应作为纯文本转义:\n%s", html)
+	}
+}
+
+func TestFindingsHTMLDirectoryAndRiskSummary(t *testing.T) {
+	task := int64(8)
+	report := FindingsHTML([]*db.DBFinding{
+		{ID: 10, TaskID: &task, Severity: db.SeverityCritical, Status: db.FindingFixed},
+		{ID: 11, TaskID: &task, Severity: db.SeverityCritical, Status: db.FindingConfirmed, Name: "标题 & 说明"},
+		{ID: 12, Severity: db.SeverityHigh},
+		{ID: 13, Severity: db.SeverityHigh, Status: db.FindingRiskAccepted},
+	}, time.Now())
+	for _, want := range []string{
+		"报告范围：1 个任务 · 2 条未关联任务",
+		`<strong id="open-critical">严重 1</strong>`,
+		`<strong id="open-high">高危 1</strong>`,
+		`data-severity="critical" data-status="confirmed"><a href="#finding-11">`,
+		`data-severity="high" data-status="pending"><a href="#finding-12">`,
+		`<option value="pending">待处理</option>`,
+		`id="finding-11" tabindex="-1"`,
+		"标题 &amp; 说明",
+	} {
+		if !strings.Contains(report, want) {
+			t.Errorf("missing %q", want)
+		}
+	}
+}
+
+func TestFindingsHTMLHighlightsAndCollapsedDetails(t *testing.T) {
+	finding := trafficFinding()
+	finding.Evidence = "原始证据内容"
+	finding.Report = "## 影响与危害\n\n影响正文。\n\n### 业务影响\n\n次级描述。\n\n" +
+		"## 根因分析\n\n仅完整报告展示。\n\n## **修复建议**\n\n- 回归检查。\n"
+	report := FindingsHTML([]*db.DBFinding{finding}, time.Now())
+	highlightsStart := strings.Index(report, `<section class="highlights md"`)
+	fullReportStart := strings.Index(report, `<details class="disclosure"><summary>完整报告`)
+	if highlightsStart < 0 || fullReportStart <= highlightsStart {
+		t.Fatal("highlights must precede the collapsed full report")
+	}
+	highlights := report[highlightsStart:fullReportStart]
+	for _, want := range []string{"影响正文。", "次级描述。", "修复建议", "<li>回归检查。</li>"} {
+		if !strings.Contains(highlights, want) {
+			t.Errorf("highlights missing %q", want)
+		}
+	}
+	if strings.Contains(highlights, "仅完整报告展示。") || !strings.Contains(report[fullReportStart:], "仅完整报告展示。") {
+		t.Fatal("content outside the highlights must stay in the full report")
+	}
+	for _, want := range []string{
+		`<details class="disclosure"><summary>证据原文`,
+		`<details class="evidence-entry packet">`,
+		"原始证据内容",
+		"关联流量证据",
+	} {
+		if !strings.Contains(report, want) {
+			t.Errorf("missing collapsed evidence content %q", want)
+		}
+	}
+}
+
+// 正文未加载（CSV 轻量查询那条路径）时不能渲染空报文。
+func TestFindingsHTMLSkipsPacketsWhenBodiesNotLoaded(t *testing.T) {
+	f := packetFinding()
+	f.PacketBodiesLoaded = false
+	f.Packets = []*db.FindingPacket{{FindingID: 7, AssetID: 42}}
+	html := FindingsHTML([]*db.DBFinding{f}, time.Now())
+	if strings.Contains(html, "AI 推演复测报文") {
+		t.Fatalf("正文未加载时不应渲染报文小节:\n%s", html)
+	}
+}
+
+func TestFindingsHTMLEmpty(t *testing.T) {
+	html := FindingsHTML(nil, time.Now())
+	if !strings.Contains(html, "无匹配的漏洞") {
+		t.Fatalf("空报告缺少空状态:\n%s", html)
+	}
+}
+
 // ---- P3：正文未加载时不能把空正文当「模型没写」导出 ----
 
 func TestPacketRefsOnlyRendersNothing(t *testing.T) {

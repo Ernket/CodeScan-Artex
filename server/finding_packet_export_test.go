@@ -32,18 +32,18 @@ func TestFindingsExportIncludesRetestPackets(t *testing.T) {
 		t.Fatalf("测试报文应通过校验: %v", v.Errors)
 	}
 
-	// md-single / csv / json：正文或列里必须能看见报文。
-	for _, format := range []string{"md-single", "csv", "json"} {
+	// md-single / html / csv / json：正文或列里必须能看见报文。
+	for _, format := range []string{"md-single", "html", "csv", "json"} {
 		w := req("GET", fmt.Sprintf("/api/exploration/findings/export?scope=selected&ids=%d&format=%s", f.FindingID, format), "")
 		if w.Code != 200 {
 			t.Fatalf("%s: %d %s", format, w.Code, w.Body)
 		}
 		body := w.Body.String()
 		switch format {
-		case "md-single":
+		case "md-single", "html":
 			for _, want := range []string{"AI 推演复测报文（非抓包证据）", "GET /api/user/1 HTTP/1.1", "src/main/java/com/x/UserController.java:88"} {
 				if !strings.Contains(body, want) {
-					t.Fatalf("md-single 缺少 %q:\n%s", want, body)
+					t.Fatalf("%s 缺少 %q:\n%s", format, want, body)
 				}
 			}
 		case "csv":
