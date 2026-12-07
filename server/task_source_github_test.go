@@ -90,6 +90,7 @@ func TestHandlerRegistersUploadRoutes(t *testing.T) {
 	}{
 		{http.MethodPost, "/api/tasks/import/github", `{"repo_url":"not-a-url"}`, http.StatusBadRequest},
 		{http.MethodPost, "/api/tasks/import/github", `{"repo_url":"https://gitlab.com/a/b"}`, http.StatusBadRequest},
+		{http.MethodPost, "/api/tasks/import/github/commits", `{"repo_url":"https://gitlab.com/a/b"}`, http.StatusBadRequest},
 		// 未登录 → 401（鉴权中间件在业务校验之前）。
 		{http.MethodGet, "/api/task-uploads/abc", ``, http.StatusUnauthorized},
 		{http.MethodPost, "/api/task-uploads/abc/confirm", `{"accept":true}`, http.StatusUnauthorized},

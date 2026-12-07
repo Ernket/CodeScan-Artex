@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/internal/sourcehistory"
 	acperm "github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -55,6 +56,7 @@ func compactIntents(ns []*db.Node, parentsOf, yieldsOf map[int64][]int64) []map[
 // ToolSet exposes the PG-backed dual graph (asset + exploration) to an LLM agent.
 // One ToolSet is created per planner/worker run; per-run signals live here.
 type ToolSet struct {
+	historyTaskDir  string
 	findingRecorder FindingRecorder
 	as              *db.AssetStore   // asset store (optional; nil = asset tools not available)
 	cs              *db.CompanyStore // company store (optional)
@@ -1382,16 +1384,18 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		"evidence":         strMax("证据/PoC 文本：源码位置（文件:行号）+ 该处代码片段，一条一处，不要把整份文件贴进来", maxEvidenceChars),
 		"evidence_hint_id": idp("可选：本任务中对应此漏洞的提示节点 ID，自动携带其结构化 traffic_refs；不能引用继承提示或其他漏洞的提示"),
 		"retest_packets":   RetestPacketSchema(),
+		"history_impact":   historyImpactSchema(),
 		"traffic_refs": map[string]any{"type": "array", "description": "可选；HTTP/HTTPS 漏洞先检索并逐条核实请求/响应确实支持漏洞结论，再按复现顺序填写真实 ID。TCP 等非 HTTP 漏洞、未采集或找不到确切记录时省略或传 []，不阻止上报；可在 evidence 说明原因并提供其他可验证证据。不要猜测 ID、按域名/时间推定关联或仅为补包重复探测。用途 baseline 正常对照 / proof 漏洞证明 / verification 补充验证 / supporting 辅助证据。",
 			"items": obj(map[string]any{"traffic_id": str("traffic_search 返回的真实流量 ID"), "role": map[string]any{"type": "string", "enum": []string{"baseline", "proof", "verification", "supporting"}}, "note": str("该流量如何支持漏洞结论")}, "traffic_id")},
 	}, "vulnclass", "severity", "summary", "evidence"), func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 		var a struct {
 			VulnClass, Name, Severity, Summary, Evidence string
-			IntentID                                     json.RawMessage   `json:"intent_id"`
-			AssetIDs                                     []json.RawMessage `json:"asset_ids"`
-			TrafficRefs                                  []db.TrafficRef   `json:"traffic_refs"`
-			EvidenceHintID                               json.RawMessage   `json:"evidence_hint_id"`
-			RetestPackets                                []retestPacketArg `json:"retest_packets"`
+			IntentID                                     json.RawMessage       `json:"intent_id"`
+			AssetIDs                                     []json.RawMessage     `json:"asset_ids"`
+			TrafficRefs                                  []db.TrafficRef       `json:"traffic_refs"`
+			EvidenceHintID                               json.RawMessage       `json:"evidence_hint_id"`
+			RetestPackets                                []retestPacketArg     `json:"retest_packets"`
+			HistoryImpact                                *sourcehistory.Impact `json:"history_impact"`
 			// RetestPacket 是改造前的单份报文参数，继续接受：模型（或老库的工具 schema）
 			// 仍可能发它，丢掉一份已经写好的报文比兼容它更糟。它没有接口归属，按「未指定接口」保存。
 			RetestPacket *retestPacketArg `json:"retest_packet"`
@@ -1417,7 +1421,11 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		if err != nil {
 			return actool.Errorf(err.Error()), nil
 		}
-		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: pidList(a.AssetIDs),
+		impact, err := t.verifyHistoryImpact(a.HistoryImpact)
+		if err != nil {
+			return actool.Errorf(err.Error()), nil
+		}
+		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: pidList(a.AssetIDs), HistoryImpact: impact,
 			// 幂等键：同一任务内「漏洞类别 + 证据」相同的上报只留一条。提示词一直要求
 			// "报之前先 list_findings 查重"，但那只是纪律；重试/回放会让同一处缺陷被报两次，
 			// 报告里于是出现重复条目、覆盖度也虚高。
@@ -1453,6 +1461,9 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			packets = append(packets, *a.RetestPacket)
 		}
 		inlinePackets, skippedPackets := capInlinePackets(packets)
+		if impact != nil {
+			inlinePackets, skippedPackets = nil, nil
+		}
 		packetStatus, packetNote := t.saveRetestPackets(ctx, recorded.FindingID, input.AssetIDs, inlinePackets)
 		if len(skippedPackets) > 0 {
 			skippedStatus, skippedNote := packetSkipNote(ctx, skippedPackets)

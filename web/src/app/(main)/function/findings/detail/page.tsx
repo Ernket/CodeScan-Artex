@@ -26,6 +26,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api } from "@/lib/api";
 import { statusMeta } from "@/lib/status";
 import type { Finding, FindingStatus, Severity } from "@/lib/types";
+import { FindingVersionImpact } from "@/components/source-history";
 
 import { FindingLineageView } from "./lineage";
 
@@ -198,6 +199,7 @@ function FindingDetailInner() {
               />
               {/* 原始数据包：完整报文 + 一键复制，方便直接粘贴复测 */}
               <FindingRawPacketPanel finding={finding} contextTask={contextTaskId || undefined} />
+              {finding.history_impact && <FindingVersionImpact impact={finding.history_impact} />}
               {/* 证据下方：详细报告(Markdown 渲染) */}
               <Card>
                 <CardHeader className="flex-row items-center justify-between">

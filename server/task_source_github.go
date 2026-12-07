@@ -18,6 +18,7 @@ import (
 	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/githubsrc"
+	"github.com/Autumn-27/artex/internal/sourcehistory"
 )
 
 // =====================================================================
@@ -50,7 +51,9 @@ type githubImportJob struct {
 	done   chan struct{}
 	// confirm carries the user's decision while the goroutine waits in
 	// awaiting_confirm. Buffered so a double click cannot block the handler.
-	confirm chan bool
+	confirm  chan bool
+	history  *sourcehistory.Window
+	selected []sourcehistory.Commit
 	// cancelled distinguishes "user asked to stop" from "the process is
 	// shutting down" — only the former deletes the row instead of marking it failed.
 	cancelled atomic.Bool
@@ -70,9 +73,12 @@ func (s *Server) githubClient() *githubsrc.Client {
 
 // importGithubReq is the body of POST /api/tasks/import/github.
 type importGithubReq struct {
-	RepoURL      string `json:"repo_url"`
-	Ref          string `json:"ref"`
-	ConfirmLarge bool   `json:"confirm_large"`
+	RepoURL          string                `json:"repo_url"`
+	Ref              string                `json:"ref"`
+	ConfirmLarge     bool                  `json:"confirm_large"`
+	History          *sourcehistory.Window `json:"history,omitempty"`
+	HistorySelection []string              `json:"history_selection,omitempty"`
+	Authorized       bool                  `json:"authorized,omitempty"`
 }
 
 // POST /api/tasks/import/github — 校验 + 估算 + 建行 + 起后台任务，立即返回 202。
@@ -125,6 +131,28 @@ func (s *Server) importTaskSourceGithub(w http.ResponseWriter, r *http.Request) 
 
 	// 元数据查询是同步的：只有两次小请求，不传大文件，放在这里可以避免
 	// 「先建行、再发现要确认」的脏状态。
+	var previewHead string
+	var selected []sourcehistory.Commit
+	if req.History != nil || req.HistorySelection != nil {
+		if sp.Provider != githubsrc.ProviderGitHub || sp.Origin != "" || !req.Authorized {
+			writeErr(w, 400, "历史审计仅支持已获审计授权的公开 GitHub 仓库")
+			return
+		}
+		if req.HistorySelection != nil {
+			if req.History != nil {
+				writeErr(w, 400, "历史审计不能同时指定日期和提交")
+				return
+			}
+			previewHead, selected, err = s.verifyHistorySelection(sp, req.HistorySelection)
+			if err != nil {
+				writeErr(w, 400, err.Error())
+				return
+			}
+		} else if _, _, err := req.History.Bounds(); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+	}
 	metaCtx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
 	// 自建主机先探测平台（GitLab → GitHub Enterprise）。探测结果按 origin 缓存，
@@ -180,7 +208,13 @@ func (s *Server) importTaskSourceGithub(w http.ResponseWriter, r *http.Request) 
 	// 这个仓库」的校验（不属于时 GitHub 返回 422），多花的一次配额是值得的。
 	commit := ""
 	cctx, ccancel := context.WithTimeout(r.Context(), 20*time.Second)
-	commit, err = s.githubClient().ResolveCommit(cctx, sp)
+	if previewHead != "" {
+		commit = previewHead
+	} else if req.History == nil {
+		commit, err = s.githubClient().ResolveCommit(cctx, sp)
+	} else {
+		commit, err = s.githubClient().ResolveHistoryBranch(cctx, sp)
+	}
 	ccancel()
 	if err != nil {
 		log.Printf("[github] %s 解析 commit 失败: %v", sp.String(), err)
@@ -199,11 +233,11 @@ func (s *Server) importTaskSourceGithub(w http.ResponseWriter, r *http.Request) 
 	filename := fmt.Sprintf("%s@%s", sp.String(), shortSHA(commit))
 
 	up, err := s.m.pg.TaskUploads().CreateTaskUpload(db.NewTaskUpload{
-		ID:             uploadID,
-		Filename:       filename,
-		StoredPath:     "", // 不保留原始归档（解压后即删）
-		SourcePath:     sourceDir,
-		CreatedBy:      &createdBy,
+		ID:         uploadID,
+		Filename:   filename,
+		StoredPath: "", // 不保留原始归档（解压后即删）
+		SourcePath: sourceDir,
+		CreatedBy:  &createdBy,
 		// "github" 在这里的含义是「从代码托管平台拉取」，GitHub 与 GitLab 共用
 		// 同一个值：它是已经落库的判别值（决定详情页显示 commit 角标、创建任务时
 		// 走 source 目录而非 zip），拆成两个值需要数据迁移，收益只是名字好听。
@@ -228,9 +262,11 @@ func (s *Server) importTaskSourceGithub(w http.ResponseWriter, r *http.Request) 
 
 	ctx, cancelJob := context.WithCancel(s.ctx)
 	job := &githubImportJob{
-		cancel:  cancelJob,
-		done:    make(chan struct{}),
-		confirm: make(chan bool, 1),
+		cancel:   cancelJob,
+		done:     make(chan struct{}),
+		confirm:  make(chan bool, 1),
+		history:  req.History,
+		selected: selected,
 	}
 	s.importJobs.Store(uploadID, job)
 	jobCfg := cfg
@@ -452,6 +488,13 @@ func (s *Server) runGithubImport(ctx context.Context, id string, sp githubsrc.Sp
 	if stats.Files == 0 {
 		return fmt.Errorf("%w：压缩包内没有可解压的文件", errNotZip)
 	}
+	if job.history != nil || len(job.selected) > 0 {
+		historyCtx, cancel := context.WithTimeout(ctx, time.Duration(cfg.TimeoutSeconds)*time.Second)
+		defer cancel()
+		if err := s.prepareSourceHistory(historyCtx, dir, sp, commit, wrapperPrefix, job.history, job.selected); err != nil {
+			return err
+		}
+	}
 	if _, mErr := s.m.pg.TaskUploads().MarkTaskUploadReady(id, n, stats.Files, stats.Bytes); mErr != nil {
 		return mErr
 	}
@@ -518,6 +561,9 @@ func (s *Server) taskUploadView(up *db.TaskUpload) map[string]any {
 	}
 	if up.State == db.UploadStateReady {
 		v["entries"] = topLevelEntries(up.SourcePath)
+		if history := sourceHistoryForUpload(up); history != nil {
+			v["source_history"] = history
+		}
 	}
 	return v
 }
@@ -582,6 +628,8 @@ func shortSHA(commit string) string {
 // 里面可能带完整 URL 或本机路径。
 func importGithubMessage(err error) string {
 	switch {
+	case errors.Is(err, errHistoryUnavailable) && !errors.Is(err, githubsrc.ErrRateLimited):
+		return errHistoryUnavailable.Error()
 	case err == nil:
 		return ""
 	case errors.Is(err, errCancelled):

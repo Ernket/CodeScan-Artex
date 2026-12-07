@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/internal/sourcehistory"
 	"github.com/Autumn-27/artex/traffic"
 )
 
@@ -69,11 +70,12 @@ type TaskDTO struct {
 	SourcePath     string `json:"source_path,omitempty"`
 	// 源码来源（仅 GitHub 导入时填充）。审计结论要能回溯到「哪次提交」，
 	// 这些字段从消费掉的那行 task_uploads 读出，不额外存一份。
-	SourceOrigin string `json:"source_origin,omitempty"`
-	SourceURL    string `json:"source_url,omitempty"`
-	SourceRef    string `json:"source_ref,omitempty"`
-	SourceCommit string `json:"source_commit,omitempty"`
-	CanWrite     bool   `json:"can_write"` // 当前用户是否可写该任务（部门访客=false）
+	SourceOrigin  string                  `json:"source_origin,omitempty"`
+	SourceURL     string                  `json:"source_url,omitempty"`
+	SourceRef     string                  `json:"source_ref,omitempty"`
+	SourceCommit  string                  `json:"source_commit,omitempty"`
+	SourceHistory *sourcehistory.Manifest `json:"source_history,omitempty"`
+	CanWrite      bool                    `json:"can_write"` // 当前用户是否可写该任务（部门访客=false）
 }
 
 // FindingSeverityDTO 是任务列表里按严重度分档的漏洞计数（严重/高/中/低）。
@@ -320,6 +322,7 @@ func coverageAssetRefDTO(ref db.AssetRef) CoverageAssetRefDTO {
 // ---- Finding (frontend "Finding") ----
 
 type FindingDTO struct {
+	HistoryImpact         *sourcehistory.Impact      `json:"history_impact,omitempty"`
 	TrafficCount          int                        `json:"traffic_count"`
 	PacketCoverage        *findingPacketCoverageDTO  `json:"packet_coverage,omitempty"`
 	EvidenceVersion       int64                      `json:"evidence_version"`
@@ -396,25 +399,27 @@ func assetLabel(a *db.Asset) string {
 // findingPayload mirrors the JSON written by the worker's report_finding tool
 // (agent/tools.go addFinding): {vulnclass, severity, summary, evidence:{by,poc}}.
 type findingPayload struct {
-	VulnClass string          `json:"vulnclass"`
-	Name      string          `json:"name"`
-	Severity  string          `json:"severity"`
-	Summary   string          `json:"summary"`
-	Evidence  json.RawMessage `json:"evidence"`
+	HistoryImpact *sourcehistory.Impact `json:"history_impact"`
+	VulnClass     string                `json:"vulnclass"`
+	Name          string                `json:"name"`
+	Severity      string                `json:"severity"`
+	Summary       string                `json:"summary"`
+	Evidence      json.RawMessage       `json:"evidence"`
 }
 
 func findingDTO(n *db.Node) FindingDTO {
 	var p findingPayload
 	_ = json.Unmarshal(n.Payload, &p)
 	d := FindingDTO{
-		ID:        i64s(n.ID),
-		VulnClass: p.VulnClass,
-		Name:      p.Name,
-		Severity:  p.Severity,
-		Status:    db.FindingPending,
-		Summary:   p.Summary,
-		Evidence:  rawString(p.Evidence),
-		TS:        rfc3339(n.CreatedAt),
+		HistoryImpact: p.HistoryImpact,
+		ID:            i64s(n.ID),
+		VulnClass:     p.VulnClass,
+		Name:          p.Name,
+		Severity:      p.Severity,
+		Status:        db.FindingPending,
+		Summary:       p.Summary,
+		Evidence:      rawString(p.Evidence),
+		TS:            rfc3339(n.CreatedAt),
 	}
 	if n.SourceTaskID > 0 {
 		d.SourceTaskID = i64s(n.SourceTaskID)
@@ -491,9 +496,10 @@ func findingFromDB(f *db.DBFinding, assets map[int64]*db.Asset) FindingDTO {
 		status = db.FindingPending
 	}
 	d := FindingDTO{
-		ID:           i64s(f.ID),
-		FindingID:    i64s(f.ID),
-		TrafficCount: f.TrafficCount, EvidenceVersion: f.EvidenceVersion, ReportEvidenceVersion: f.ReportEvidenceVersion,
+		HistoryImpact: f.HistoryImpact,
+		ID:            i64s(f.ID),
+		FindingID:     i64s(f.ID),
+		TrafficCount:  f.TrafficCount, EvidenceVersion: f.EvidenceVersion, ReportEvidenceVersion: f.ReportEvidenceVersion,
 		ReportStale: f.Report != "" && f.EvidenceVersion != f.ReportEvidenceVersion, TrafficBindings: f.TrafficBindings,
 		VulnClass: f.VulnClass,
 		Name:      f.Name,

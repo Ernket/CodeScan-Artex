@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Autumn-27/artex/internal/sourcehistory"
 	"github.com/Autumn-27/artex/notify"
 )
 
@@ -326,6 +327,7 @@ func (d *DB) EditFindingTraffic(ctx context.Context, findingID, bindingID, versi
 }
 
 type RecordFindingInput struct {
+	HistoryImpact                                        *sourcehistory.Impact
 	TaskID, ExplorationID, IntentID                      int64
 	VulnClass, Name, Severity, Summary, Evidence, Worker string
 	AssetIDs                                             []int64
@@ -390,7 +392,17 @@ func RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput, pre
 			return existing, nil
 		}
 	}
-	payload, _ := json.Marshal(map[string]any{"vulnclass": in.VulnClass, "name": in.Name, "severity": in.Severity, "summary": in.Summary, "evidence": map[string]any{"by": in.Worker, "poc": in.Evidence}})
+	fields := map[string]any{"vulnclass": in.VulnClass, "name": in.Name, "severity": in.Severity, "summary": in.Summary, "evidence": map[string]any{"by": in.Worker, "poc": in.Evidence}}
+	var impactJSON any
+	if in.HistoryImpact != nil {
+		fields["history_impact"] = in.HistoryImpact
+		encoded, err := json.Marshal(in.HistoryImpact)
+		if err != nil {
+			return nil, err
+		}
+		impactJSON = string(encoded)
+	}
+	payload, _ := json.Marshal(fields)
 	out := &RecordedFinding{}
 	if err := tx.QueryRow(`INSERT INTO exploration_nodes(exploration_id,kind,payload,priority,state,origin)
 VALUES($1,'finding',$2,9,'confirmed',$3) RETURNING id`, in.ExplorationID, string(payload), in.Worker).Scan(&out.NodeID); err != nil {
@@ -411,8 +423,8 @@ VALUES($1,'finding',$2,9,'confirmed',$3) RETURNING id`, in.ExplorationID, string
 		assets = []int64{}
 	}
 	raw, _ := json.Marshal(assets)
-	if err := tx.QueryRow(`INSERT INTO findings(task_id,node_id,vulnclass,name,severity,severity_raw,summary,evidence,worker,asset_ids,dedupe_key)
-VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,$10,NULLIF($11,'')) RETURNING id`, in.TaskID, out.NodeID, in.VulnClass, in.Name, in.Severity, in.SeverityRaw, in.Summary, in.Evidence, in.Worker, string(raw), strings.TrimSpace(in.DedupeKey)).Scan(&out.FindingID); err != nil {
+	if err := tx.QueryRow(`INSERT INTO findings(task_id,node_id,vulnclass,name,severity,severity_raw,summary,evidence,worker,asset_ids,dedupe_key,history_impact)
+VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,$10,NULLIF($11,''),$12) RETURNING id`, in.TaskID, out.NodeID, in.VulnClass, in.Name, in.Severity, in.SeverityRaw, in.Summary, in.Evidence, in.Worker, string(raw), strings.TrimSpace(in.DedupeKey), impactJSON).Scan(&out.FindingID); err != nil {
 		// 并发下同一键会撞唯一索引（idx_findings_dedupe）。整个事务（含刚建的节点）随之
 		// 回滚，不留半条记录；调用方拿到明确原因，可用 list_findings 确认已有那条。
 		if strings.Contains(err.Error(), "idx_findings_dedupe") {

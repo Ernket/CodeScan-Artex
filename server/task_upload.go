@@ -199,7 +199,7 @@ func (s *Server) listTaskUploads(w http.ResponseWriter, r *http.Request) {
 		// created_by 必须返回：抽屉恢复时要按归属过滤，否则管理员会把别人正在
 		// 下载的导入「接手」过来（恢复后建任务就会消费掉别人的 staging）。
 		// 其余字段是让恢复出来的行能直接渲染成对应的状态卡片（尤其 failed 的原因）。
-		out = append(out, map[string]any{
+		item := map[string]any{
 			"upload_id": up.ID, "filename": up.Filename,
 			"file_count": up.FileCount, "total_bytes": up.TotalBytes, "created_at": up.CreatedAt,
 			"origin": up.Origin, "state": up.State, "source_url": up.SourceURL,
@@ -207,7 +207,11 @@ func (s *Server) listTaskUploads(w http.ResponseWriter, r *http.Request) {
 			"downloaded_bytes": up.DownloadedBytes, "declared_bytes": up.DeclaredBytes,
 			"size_confirmed": up.SizeConfirmed, "error_message": up.ErrorMessage,
 			"created_by": up.CreatedBy,
-		})
+		}
+		if history := sourceHistoryForUpload(up); history != nil {
+			item["source_history"] = history
+		}
+		out = append(out, item)
 	}
 	writeJSON(w, 200, map[string]any{"uploads": out})
 }
@@ -305,6 +309,9 @@ func (s *Server) attachUploadToTask(caller *db.User, t *Task, uploadID string) e
 	dest := filepath.Join(s.m.dir, "tasks", t.ID, "source")
 	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
 		return fmt.Errorf("创建任务目录失败: %w", err)
+	}
+	if err := moveSourceHistory(up, filepath.Dir(dest)); err != nil {
+		return fmt.Errorf("迁移历史审计材料失败: %w", err)
 	}
 	if err := os.Rename(up.SourcePath, dest); err != nil {
 		// 跨盘/被占用时退化为复制。

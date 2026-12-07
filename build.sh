@@ -8,7 +8,7 @@
 #   ARTEX_TARGET_OS=linux             One target OS in single-target mode.
 #   ARTEX_TARGET_ARCH=amd64           One target arch in single-target mode.
 #   ARTEX_TARGETS=linux/amd64,...     Comma-separated targets for multi-target mode.
-#   ARTEX_BUILD_VERSION=v0.3.3        Version embedded in the binary and archive name.
+#   ARTEX_BUILD_VERSION=v0.3.5        Version embedded in the binary and archive name.
 #   ARTEX_OUTPUT=/path/to/artex       Explicit binary path in single-target mode.
 #   ARTEX_OUTPUT_DIR=dist             Directory for default binary paths.
 #   ARTEX_PACKAGE=1                   Create a zip archive for each target.
@@ -93,8 +93,8 @@ ARTEX_GOSUMDB="${ARTEX_GOSUMDB:-sum.golang.org}"
 # 版本号在此维护，发版时改这一处。刻意不再回退到 `git describe`：非 tag 构建会得到
 # "2.3.0-1-g6e61f64-dirty" 这类脏值，而 selfupdate.parseVersion 只认纯净三段式，
 # 脏值会被判为不可比较、一键更新直接禁用。显式传入 ARTEX_BUILD_VERSION 仍可覆盖。
-ARTEX_BUILD_VERSION="${ARTEX_BUILD_VERSION:-0.3.3}"
-# Release tags are commonly passed as v0.3.3; keep the binary version consistent.
+ARTEX_BUILD_VERSION="${ARTEX_BUILD_VERSION:-0.3.5}"
+# Release tags are commonly passed as v0.3.5; keep the binary version consistent.
 ARTEX_BUILD_VERSION="${ARTEX_BUILD_VERSION#v}"
 ARTEX_OUTPUT_DIR="${ARTEX_OUTPUT_DIR:-dist}"
 ARTEX_PACKAGE_DIR="${ARTEX_PACKAGE_DIR:-$ARTEX_OUTPUT_DIR}"

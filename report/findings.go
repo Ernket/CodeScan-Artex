@@ -84,6 +84,7 @@ func FindingsMarkdown(fs []*db.DBFinding, generatedAt time.Time) string {
 			b.WriteString(rep)
 			b.WriteString("\n\n")
 		}
+		b.WriteString(historyImpactMarkdown(f.HistoryImpact, 4))
 		b.WriteString(findingTrafficMarkdown(f, false, 4))
 		b.WriteString(findingPacketsMarkdown(f, false, 4))
 		b.WriteString("---\n\n")
@@ -116,6 +117,7 @@ func SingleFindingMarkdown(f *db.DBFinding, generatedAt time.Time) string {
 		b.WriteString(rep)
 		b.WriteString("\n")
 	}
+	b.WriteString(historyImpactMarkdown(f.HistoryImpact, 2))
 	b.WriteString(findingTrafficMarkdown(f, true, 2))
 	b.WriteString(findingPacketsMarkdown(f, true, 2))
 	return b.String()
@@ -152,7 +154,7 @@ func FindingsCSV(fs []*db.DBFinding) []byte {
 	var buf bytes.Buffer
 	buf.WriteString("\xEF\xBB\xBF") // UTF-8 BOM
 	w := csv.NewWriter(&buf)
-	_ = w.Write([]string{"ID", "名称", "类别", "严重等级", "状态", "所属任务", "发现时间", "概述", "流量证据数量", "流量证据ID", "复测报文数量", "复测报文接口"})
+	_ = w.Write([]string{"ID", "名称", "类别", "严重等级", "状态", "所属任务", "发现时间", "概述", "流量证据数量", "流量证据ID", "复测报文数量", "复测报文接口", "版本影响"})
 	for _, f := range items {
 		_ = w.Write([]string{
 			fmt.Sprintf("%d", f.ID),
@@ -165,6 +167,7 @@ func FindingsCSV(fs []*db.DBFinding) []byte {
 			strings.TrimSpace(f.Summary),
 			fmt.Sprint(len(f.TrafficBindings)), findingTrafficIDs(f),
 			fmt.Sprint(len(f.Packets)), findingPacketAssetIDs(f),
+			strings.TrimSpace(historyImpactText(f.HistoryImpact)),
 		})
 	}
 	w.Flush()

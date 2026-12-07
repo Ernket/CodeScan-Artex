@@ -97,6 +97,7 @@ type findingHTML struct {
 	CreatedAt    string
 	Summary      string
 	Evidence     string
+	History      string
 	Report       template.HTML
 	Highlights   template.HTML
 	Traffic      *trafficHTML
@@ -215,6 +216,7 @@ func buildFindingHTML(f *db.DBFinding) findingHTML {
 		CreatedAt:    f.CreatedAt.Format("2006-01-02 15:04:05"),
 		Summary:      strings.TrimSpace(f.Summary),
 		Evidence:     strings.TrimSpace(f.Evidence),
+		History:      historyImpactText(f.HistoryImpact),
 	}
 	if rep := strings.TrimSpace(f.Report); rep != "" {
 		out.Report, out.Highlights = findingReportHTML(rep)
@@ -523,10 +525,11 @@ footer{margin:18px 0 24px;padding-top:12px;border-top:1px solid var(--line);colo
     {{with .Traffic}}{{if .Stale}}<p class="warn">证据已变更，详细报告待更新。</p>{{end}}{{end}}
     {{if .Highlights}}<section class="highlights md" aria-label="影响与修复">{{.Highlights}}</section>{{end}}
 
-    {{if or .Report .Evidence .Traffic .Packets}}
+    {{if or .Report .Evidence .Traffic .Packets .History}}
     <div class="disclosures">
     {{if .Report}}<details class="disclosure"><summary>完整报告</summary><div class="detail-body md">{{.Report}}</div></details>{{end}}
     {{if .Evidence}}<details class="disclosure"><summary>证据原文</summary><div class="detail-body"><pre>{{.Evidence}}</pre></div></details>{{end}}
+    {{if .History}}<details class="disclosure"><summary>版本影响</summary><div class="detail-body"><pre>{{.History}}</pre></div></details>{{end}}
     {{with .Traffic}}
     <details class="disclosure">
       <summary>关联流量证据 <span class="detail-count">{{.Count}} 条</span></summary>

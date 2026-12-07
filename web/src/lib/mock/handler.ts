@@ -2,6 +2,8 @@
 // 未命中的一律返回安全默认（[] / {} / {ok:true}），保证任何页面都不崩。
 // 只在 NEXT_PUBLIC_MOCK=1 时经由 api.ts 的 http() 短路进入这里。
 
+import { demoHistoryCommitPage, demoSelectedHistory, demoSourceHistory, demoVersionImpact } from "./source-history";
+
 import {
   classifyCompanyScopeLine,
   companyScopeRuleError,
@@ -1102,6 +1104,8 @@ function parseBody(body?: BodyInit | null): Record<string, unknown> {
   }
 }
 
+let historyUpload: ReturnType<typeof demoSourceHistory> | undefined;
+
 export async function mockHandle<T>(method: string, rawPath: string, body?: BodyInit | null): Promise<T> {
   advanceMockRetests();
   await delay();
@@ -1173,10 +1177,17 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   // ── 仓库源码导入（GitHub / GitLab）：demo 模式直接给一个已就绪的假上传 ──
   // 走 http() 的请求会被这里拦下，未命中的一律返回 {}，界面会卡在既不是 loading
   // 也不是失败的中间态，所以这两条必须显式实现。
+  if (path === "/tasks/import/github/commits" && m === "POST") {
+    return demoHistoryCommitPage(String(b.cursor ?? ""));
+  }
   if (path === "/tasks/import/github" && m === "POST") {
+    const window = b.history as { from?: string; to?: string } | undefined;
+    historyUpload = Array.isArray(b.history_selection)
+      ? demoSelectedHistory(b.history_selection.map(String), String(b.repo_url || "https://github.com/demo/repo"), String(b.ref ?? ""))
+      : window?.from && window.to ? demoSourceHistory({ from: window.from, to: window.to }, String(b.ref || "main")) : undefined;
     return {
       upload_id: "mock-gh-1",
-      state: "ready",
+      state: "fetching",
       repo: "demo/repo",
       ref: "",
       web_url: "https://github.com/demo/repo",
@@ -1193,7 +1204,8 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       origin: "github",
       state: "ready",
       source_url: "https://github.com/demo/repo",
-      resolved_commit: "abc1234def5678abc1234def5678abc1234def56",
+      resolved_commit: historyUpload?.head ?? "abc1234def5678abc1234def5678abc1234def56",
+      source_history: historyUpload,
       file_count: 128,
       total_bytes: 2_400_000,
       downloaded_bytes: 1_200_000,
@@ -1324,8 +1336,14 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     const categoryID = typeof b.category_id === "number" ? b.category_id : undefined;
     const category = categoryID === undefined ? undefined : mockTaskCategories.find((item) => item.id === categoryID);
     if (categoryID !== undefined && !category) throw new Error("任务分类不存在");
+    const importedHistory = b.upload_id === "mock-gh-1" ? historyUpload : undefined;
     const created: Task = {
       id,
+      source_history: importedHistory,
+      source_path: importedHistory ? `tasks/${id}/source` : undefined,
+      source_origin: importedHistory ? "github" : undefined,
+      source_url: importedHistory?.repo_url,
+      source_commit: importedHistory?.head,
       name: String(b.name ?? ""),
       category_id: category?.id,
       category_name: category?.name,
@@ -2307,6 +2325,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     return {
       ...f,
       finding_id: f.id,
+      history_impact: f.id === mockFindings[0]?.id ? demoVersionImpact : undefined,
       traffic_count: mockTrafficCount(f.id),
       ...(inherited ? { inherited: true, source_task_id: f.task_id } : {}),
     };

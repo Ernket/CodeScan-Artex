@@ -111,6 +111,7 @@ import type {
   DepartmentMembershipInput,
   Permissions,
   TaskUpload,
+  GithubHistoryCommitPage,
   ImportGithubResult,
   TaskDependency,
   TaskDependencyList,
@@ -357,10 +358,16 @@ export const api = {
   // ---- 仓库导入：GitHub / GitLab（见 docs/github-source-import.md）----
   // importFromGithub 第一次调用可能返回 needs_confirm（仓库体积超过软上限）：
   // 此时后端没有建行也没有下载，带 confirmLarge=true 重发即可。
-  importFromGithub: (repoUrl: string, ref?: string, confirmLarge?: boolean, signal?: AbortSignal) =>
+  githubHistoryCommits: (repoUrl: string, ref: string, cursor: string, signal?: AbortSignal) =>
+    http<GithubHistoryCommitPage>("/tasks/import/github/commits", {
+      method: "POST",
+      body: JSON.stringify({ repo_url: repoUrl, ref, cursor }),
+      signal,
+    }),
+  importFromGithub: (repoUrl: string, ref?: string, confirmLarge?: boolean, signal?: AbortSignal, historySelection?: string[]) =>
     http<ImportGithubResult>("/tasks/import/github", {
       method: "POST",
-      body: JSON.stringify({ repo_url: repoUrl, ref: ref ?? "", confirm_large: confirmLarge ?? false }),
+      body: JSON.stringify({ repo_url: repoUrl, ref: ref ?? "", confirm_large: confirmLarge ?? false, history_selection: historySelection, authorized: historySelection ? true : undefined }),
       signal,
     }),
   // taskUpload 轮询一次导入状态。注意路径是 task-uploads 而不是 tasks/uploads：

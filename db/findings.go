@@ -10,11 +10,14 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Autumn-27/artex/internal/sourcehistory"
 )
 
 // DBFinding is a row in the standalone findings table. It persists across task
 // deletion unless the caller explicitly requests related finding cleanup.
 type DBFinding struct {
+	HistoryImpact         *sourcehistory.Impact
 	TrafficCount          int
 	EvidenceVersion       int64
 	ReportEvidenceVersion int64
@@ -631,7 +634,7 @@ FROM finding_packets WHERE finding_id = ANY($1) ORDER BY finding_id, (asset_id >
 // Markdown/JSON/zip 要正文，CSV 不要。
 func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64, withPacketBodies bool) ([]*DBFinding, error) {
 	const order = `ORDER BY CASE f.severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END DESC, f.created_at DESC`
-	cols := findingSelectCols + `, COALESCE(f.report, '')`
+	cols := findingSelectCols + `, COALESCE(f.report, ''), f.history_impact`
 
 	var q string
 	var args []any
@@ -676,13 +679,20 @@ func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64, withPacketBodie
 	for rows.Next() {
 		f := &DBFinding{}
 		var aidsJSON string
+		var historyJSON []byte
 		if err := rows.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
 			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt,
-			&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &f.Report); err != nil {
+			&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &f.Report, &historyJSON); err != nil {
 			rows.Close()
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
+		if len(historyJSON) > 0 {
+			if err := json.Unmarshal(historyJSON, &f.HistoryImpact); err != nil {
+				rows.Close()
+				return nil, err
+			}
+		}
 		out = append(out, f)
 	}
 	if err := rows.Err(); err != nil {
@@ -870,13 +880,14 @@ func (d *DB) FindingVisible(id int64, scope FindingScope) (bool, error) {
 func (d *DB) GetFinding(id int64) (*DBFinding, error) {
 	f := &DBFinding{}
 	var aidsJSON string
-	err := d.QueryRow(`SELECT `+findingSelectCols+`, COALESCE(f.report, '')
+	var historyJSON []byte
+	err := d.QueryRow(`SELECT `+findingSelectCols+`, COALESCE(f.report, ''), f.history_impact
 		FROM findings f
 		LEFT JOIN tasks t ON f.task_id = t.id
 		WHERE f.id = $1`, id).Scan(
 		&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
 		&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt,
-		&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &f.Report)
+		&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &f.Report, &historyJSON)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -884,6 +895,11 @@ func (d *DB) GetFinding(id int64) (*DBFinding, error) {
 		return nil, err
 	}
 	_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
+	if len(historyJSON) > 0 {
+		if err := json.Unmarshal(historyJSON, &f.HistoryImpact); err != nil {
+			return nil, err
+		}
+	}
 	return f, nil
 }
 

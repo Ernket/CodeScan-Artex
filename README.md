@@ -466,6 +466,8 @@ CGO_ENABLED=0 go build -tags embedui -trimpath -o codescan-artex ./cmd/artex
 
 ### 源码导入（GitHub / GitLab / 自建实例）
 
+公开 GitHub 仓库还可在「新建任务 → 仓库链接 → 历史提交」对已获授权的单分支执行静态审计。点击「获取提交」，可翻页浏览并勾选最多 12 条提交，无需填写日期。服务端固定预览时的分支头 SHA，只准备所选提交、第一父提交与前 8 个标签的可用快照。大小或上游限制导致的覆盖缺口会显示在任务详情中。发现详情和导出按标签记录源码影响，未经快照核对的版本标为未知，不等同于对发布二进制或已部署实例的判断。
+
 新建任务时可以直接粘贴仓库地址，平台会解析出项目与 `ref`、固定到具体 commit，再下载归档：
 
 - `https://github.com/{owner}/{repo}`，或带分支的 `https://github.com/{owner}/{repo}/tree/{ref}`

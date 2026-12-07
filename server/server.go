@@ -36,7 +36,7 @@ import (
 // startup (which in turn gets it from -ldflags "-X main.version=<tag>").
 // Defaults to the current release so a plain `go build` still reports a
 // comparable version. Exposed to the frontend via GET /api/health.
-var BuildVersion = "0.3.3"
+var BuildVersion = "0.3.5"
 
 // Server exposes the ARTEX backend over a JSON HTTP API for the shadcn/ui
 // frontend.
@@ -712,6 +712,7 @@ func (s *Server) Handler() http.Handler {
 	// 状态查询走顶层字面量 task-uploads —— /api/tasks/uploads/{id} 与
 	// /api/tasks/{id}/coverage 是二义模式，注册时会 panic（见 docs §5.5）。
 	mux.HandleFunc("POST /api/tasks/import/github", s.importTaskSourceGithub)
+	mux.HandleFunc("POST /api/tasks/import/github/commits", s.previewTaskHistory)
 	mux.HandleFunc("GET /api/task-uploads/{id}", s.getTaskUpload)
 	mux.HandleFunc("POST /api/task-uploads/{id}/confirm", s.confirmTaskUpload)
 	mux.HandleFunc("DELETE /api/tasks/uploads/{id}", s.deleteTaskUpload)
@@ -1899,6 +1900,7 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 			dto.SourceCommit = up.ResolvedCommit
 		}
 	}
+	dto.SourceHistory = s.taskHistory(t)
 	archiveBlockers, _ := s.m.PG().TaskArchiveBlockers()
 	applyTaskArchiveBlocker(&dto, archiveBlockers)
 	writeJSON(w, 200, dto)

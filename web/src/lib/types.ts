@@ -48,6 +48,7 @@ export interface Task {
   source_url?: string;
   source_ref?: string;
   source_commit?: string;
+  source_history?: SourceHistory;
   can_write?: boolean; // 当前账号对该任务是否有写权限（部门访客=false，前端据此只读）
 }
 
@@ -501,6 +502,7 @@ export interface FindingAsset {
 }
 
 export interface Finding {
+  history_impact?: FindingHistoryImpact;
   traffic_count?: number;
   packet_coverage?: { generated: number; total: number };
   evidence_version?: number;
@@ -1773,7 +1775,46 @@ export interface Permissions {
 /** 一次源码包上传（后端已解压到 staging，创建任务时消费）。 */
 export type TaskUploadState = "fetching" | "awaiting_confirm" | "extracting" | "ready" | "failed";
 
+export interface HistoryWindow {
+  from: string;
+  to: string;
+}
+
+export interface GithubHistoryCommitPage {
+  items: { sha: string; date: string; title: string; author: string; token: string }[];
+  next_cursor: string;
+  selection_limit: number;
+}
+
+export interface SourceHistory extends Partial<HistoryWindow> {
+  repo_url: string;
+  branch: string;
+  head: string;
+  commits: { sha: string; parent?: string; date: string; changes_available: boolean }[];
+  tags: { name: string; sha: string }[] | null;
+  snapshots: Record<string, boolean>;
+  commits_complete: boolean;
+  tags_complete: boolean;
+  warnings?: string[];
+}
+
+export interface HistoryLocation {
+  sha: string;
+  path: string;
+  line: number;
+}
+
+export interface FindingHistoryImpact {
+  repo_url: string;
+  observed: HistoryLocation;
+  introduced?: HistoryLocation;
+  fixed?: HistoryLocation;
+  versions: { tag: string; sha: string; status: "affected" | "fixed" | "unaffected" | "unknown"; evidence?: HistoryLocation }[];
+  tags_complete: boolean;
+}
+
 export interface TaskUpload {
+  source_history?: SourceHistory;
   upload_id: string;
   filename: string;
   file_count: number;

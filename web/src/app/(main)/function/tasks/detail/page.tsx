@@ -20,6 +20,7 @@ import {
 import { toast } from "sonner";
 
 import { StatusBadge } from "@/components/status-badge";
+import { SourceHistorySummary } from "@/components/source-history";
 import { TaskLLMProfileChain } from "@/components/task-llm-profile-chain";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import {
@@ -597,6 +598,7 @@ function TaskDetailInner() {
             {startError}
           </p>
         )}
+        {task.source_history && <div className="min-w-0 border-t pt-3"><SourceHistorySummary history={task.source_history} showCommits /></div>}
         {/* Tabs */}
         <div className="no-scrollbar min-w-0 overflow-x-auto">
           <TabsList variant="default" className="min-w-max">

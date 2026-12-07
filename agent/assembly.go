@@ -64,6 +64,10 @@ func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) 
 	// 无论它来自 SDK 默认集、DB 绑定、MCP 还是自定义工具。
 	out = stripCodeAuditDeniedTools(out)
 	out, def.FindingGuidance = findingWorkflowTools(agentKey, out)
+	out = sourceHistoryTools(ctx, out)
+	if ctx.Value(sourceHistoryContextKey{}) == true {
+		def.FindingGuidance = ""
+	}
 	// 每次 AugmentTools 调用 = 一次 run：这里创建该 run 专属的重复失败熔断器，
 	// 并把它套在所有工具最外层（连 panic 兜底之后，覆盖 domain/SDK/MCP/skill）。
 	// 见 repeatguard.go：同一 (工具, 参数) 连续失败 3 次后停止探索、只放行写回。
