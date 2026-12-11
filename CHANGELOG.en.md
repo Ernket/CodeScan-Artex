@@ -6,6 +6,27 @@ Important changes to this project are documented in this file. The format is bas
 
 ## [Unreleased]
 
+## [0.3.6] - 2026-12-12
+
+### Automatic Finding Review
+
+#### Added
+
+- **A review session starts automatically once a finding is stored**: after `report_finding` succeeds, the platform queues a new review agent (`finding_reviewer`) on a serial queue and re-checks the finding in its own session. Every finding triggers a review by default; duplicate reports (deduplicated) are not reviewed twice.
+- **Loads the PUA skill for a blue-team self-attack**: the review agent can see the `pua` skill by default and uses its self-attack / teardown methods to challenge the original report line by line instead of endorsing it. When `pua` is not installed, an equivalent built-in prompt is used.
+- **Severity is decided by whether the black-box attack chain closes**: a new three-part test — entry reachable → input controllable → impact achievable. When the endpoint is internal, the ids/tokens the chain needs are unobtainable on the black-box side, or an internal foothold is required, the chain does not connect and **downgrading is the correct conclusion**; the prompt requires stating which line of code or external condition breaks it.
+- **Reviews can change severity, confirm findings, or flag false positives**: an automatic review that returns `confirmed` must also give a severity; the system rewrites `findings.severity` and the exploration-graph node payload in the same transaction and marks the finding confirmed. `refuted` marks it a false positive; `inconclusive` keeps the original state. Manual reviews only give a verdict and cannot set severity.
+- **Evidence changes during review invalidate the conclusion**: before writing a conclusion the platform verifies that the finding's `status`/`severity`/`evidence_version` still match the snapshot; on mismatch the conclusion is kept but the finding is **not** updated, and the reason is recorded.
+- **Severity changes are visible**: the review panel on the finding detail page distinguishes automatic from manual reviews and shows the original and reviewed severity (e.g. "high → low").
+
+#### API & internals
+
+- New `finding_reviewer` agent (display name "漏洞自动复核") with a built-in prompt, bound to `get_finding_retest_context` / `record_finding_retest_result` / `save_finding_packet`, and automatically bound to the `pua` skill once (a manual unbind is not overridden).
+- `record_finding_retest_result` gains an optional `severity` argument (`critical|high|medium|low`) routed by session type to `RecordFindingReviewResult` / `RecordFindingRetestResult`; a one-off migration adds it to `tools.schema` on existing databases (otherwise the DB schema would overwrite the code definition and the model would never see the argument).
+- `finding_retests` gains `automatic` and `reviewed_severity` columns; the "one automatic review per finding" unique index is dropped in favour of constraining only **in-flight** (`pending`/`running`) reviews, and whether a past conclusion still counts is decided by the `evidence_version` in its snapshot (`HasFreshAutomaticReview`) — reviews can be retried after a failure or an evidence update.
+- Automatic reviews are consumed by a single-worker serial queue (capacity 1024; when full the item is dropped and logged) so dozens of findings cannot start sessions at once and exhaust the LLM quota.
+- Session teardown now recognises both `retester` and `finding_reviewer`; previously only the former was handled, so a crashed automatic review would stay "reviewing" forever and block all later reviews of that finding.
+
 ## [0.3.5] - 2026-12-08
 
 ### Source History Audit

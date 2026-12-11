@@ -8,6 +8,7 @@ import { ArrowDownIcon, ArrowUpIcon, ArrowUpRightIcon, ChevronRightIcon } from "
 import { toast } from "sonner";
 
 import { StatusBadge } from "@/components/status-badge";
+import { FindingVersionImpact } from "@/components/source-history";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger } from "@/components/ui/select";
@@ -146,7 +147,7 @@ function Row({
   );
 }
 
-export function FindingsTab({ taskId, canWrite = true }: { taskId: string; canWrite?: boolean }) {
+export function FindingsTab({ taskId, canWrite = true, range = false, notStarted = false }: { taskId: string; canWrite?: boolean; range?: boolean; notStarted?: boolean }) {
   const [findings, setFindings] = React.useState<Finding[]>([]);
   const [sortPreference, setSortPreference] = useStoredSortPreference(
     FINDING_SORT_PREFERENCE_KEY,
@@ -199,6 +200,64 @@ export function FindingsTab({ taskId, canWrite = true }: { taskId: string; canWr
       if (compared !== 0) return sortPreference.direction === "asc" ? compared : -compared;
       return b.id.localeCompare(a.id, undefined, { numeric: true });
     });
+
+  if (range) {
+    const scoped = items.filter((finding) => !finding.inherited && finding.history_impact?.mode === "change_range");
+    const openCount = scoped.filter((finding) => finding.history_impact?.period_status === "open").length;
+    const fixedCount = scoped.filter((finding) => finding.history_impact?.period_status === "fixed").length;
+    return (
+      <section className="grid gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-sm font-semibold">区间发现</h2>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {openCount > 0 && <Badge variant="destructive">期末仍存在 {openCount}</Badge>}
+            {fixedCount > 0 && <Badge variant="secondary">期末已修复 {fixedCount}</Badge>}
+            <Badge variant="outline">{scoped.length} 项</Badge>
+          </div>
+        </div>
+        {scoped.length === 0 && (
+          <Card size="sm">
+            <CardContent className="text-muted-foreground py-5 text-sm">
+              {notStarted ? "区间材料已就绪，开启任务后在这里查看引入、影响与期末状态。" : "暂无已确认的区间发现。没有报告不代表完整覆盖。"}
+            </CardContent>
+          </Card>
+        )}
+        {scoped.map((finding) => (
+          <Card size="sm" key={finding.id}>
+            <CardContent className="grid min-w-0 gap-3">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div className="flex min-w-0 flex-wrap items-center gap-2">
+                  <StatusBadge domain="severity" value={finding.severity} />
+                  <h3 className="text-sm font-medium">{findingLabel(finding)}</h3>
+                  <StatusBadge domain="finding" value={finding.status} />
+                </div>
+                {finding.finding_id && (
+                  <Link
+                    className="text-muted-foreground hover:text-foreground inline-flex shrink-0 items-center gap-1 text-xs hover:underline"
+                    href={`/function/findings/detail?id=${encodeURIComponent(finding.finding_id)}`}
+                  >
+                    查看证据 <ArrowUpRightIcon className="size-3" />
+                  </Link>
+                )}
+              </div>
+              <p className="text-muted-foreground text-sm whitespace-pre-wrap">{finding.summary}</p>
+              {finding.history_impact && <FindingVersionImpact impact={finding.history_impact} embedded />}
+              {finding.evidence && (
+                <details className="min-w-0 border-t pt-2">
+                  <summary className="text-muted-foreground hover:text-foreground cursor-pointer text-xs font-medium">
+                    证据 / 代码位置
+                  </summary>
+                  <pre className="bg-muted/40 mt-2 overflow-auto rounded-md px-3 py-2 font-mono text-xs whitespace-pre-wrap">
+                    {finding.evidence}
+                  </pre>
+                </details>
+              )}
+            </CardContent>
+          </Card>
+        ))}
+      </section>
+    );
+  }
 
   return (
     <Card className="overflow-hidden py-0">

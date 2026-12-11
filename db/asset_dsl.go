@@ -245,8 +245,12 @@ func ParseDSL(s string) (*astNode, error) {
 	if err != nil {
 		return nil, err
 	}
-	if p.peek().kind != tkEOF {
-		return nil, fmt.Errorf("DSL 语法错误：意外的内容 '%s'", p.peek().kind)
+	if t := p.peek(); t.kind != tkEOF {
+		got := t.kind
+		if t.expr != nil && t.expr.Value != "" {
+			got = t.expr.Value
+		}
+		return nil, fmt.Errorf("DSL 语法错误：无法解析 %q；支持 field=value（模糊）、field==value（精确）、field!=value、port>8080、裸词全文检索，可用 AND/OR 和括号组合", got)
 	}
 	return node, nil
 }

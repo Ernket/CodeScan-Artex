@@ -34,6 +34,7 @@ type Commit struct {
 	Parent  string    `json:"parent,omitempty"`
 	Date    time.Time `json:"date"`
 	Changes bool      `json:"changes_available"`
+	Merge   bool      `json:"merge,omitempty"`
 }
 
 type Tag struct {
@@ -43,6 +44,10 @@ type Tag struct {
 
 type Manifest struct {
 	Window
+	Mode            string          `json:"mode,omitempty"`
+	Baseline        string          `json:"baseline,omitempty"`
+	Tip             string          `json:"tip,omitempty"`
+	RangeCoverage   *RangeCoverage  `json:"range_coverage,omitempty"`
 	RepoURL         string          `json:"repo_url"`
 	Branch          string          `json:"branch"`
 	Head            string          `json:"head"`
@@ -67,9 +72,11 @@ func Load(taskDir string) (*Manifest, error) {
 }
 
 type Location struct {
-	SHA  string `json:"sha"`
-	Path string `json:"path"`
-	Line int    `json:"line"`
+	SHA      string `json:"sha"`
+	Path     string `json:"path"`
+	Line     int    `json:"line"`
+	Side     string `json:"side,omitempty"`
+	Revision string `json:"revision,omitempty"`
 }
 
 type Version struct {
@@ -80,15 +87,24 @@ type Version struct {
 }
 
 type Impact struct {
-	RepoURL    string    `json:"repo_url,omitempty"`
-	Observed   Location  `json:"observed"`
-	Introduced *Location `json:"introduced,omitempty"`
-	Fixed      *Location `json:"fixed,omitempty"`
-	Versions   []Version `json:"versions"`
-	TagsListed bool      `json:"tags_complete"`
+	Mode         string    `json:"mode,omitempty"`
+	PeriodStatus string    `json:"period_status,omitempty"`
+	Symbol       string    `json:"symbol,omitempty"`
+	Affected     *Location `json:"affected,omitempty"`
+	AtEnd        *Location `json:"at_end,omitempty"`
+	RepoURL      string    `json:"repo_url,omitempty"`
+	Observed     Location  `json:"observed"`
+	Introduced   *Location `json:"introduced,omitempty"`
+	Fixed        *Location `json:"fixed,omitempty"`
+	Versions     []Version `json:"versions"`
+	TagsListed   bool      `json:"tags_complete"`
 }
 
 func (m *Manifest) VerifyImpact(taskDir string, input Impact) (*Impact, error) {
+	if m.Mode == RangeMode {
+		return nil, errors.New("区间审计必须使用实际变更证据")
+	}
+	input.Mode, input.PeriodStatus, input.Symbol, input.Affected, input.AtEnd = "", "", "", nil, nil
 	commits, observed := map[string]Commit{}, map[string]bool{}
 	for _, commit := range m.Commits {
 		commits[commit.SHA] = commit
@@ -97,8 +113,13 @@ func (m *Manifest) VerifyImpact(taskDir string, input Impact) (*Impact, error) {
 			observed[commit.Parent] = true
 		}
 	}
+	if m.Head != "" {
+		// head 快照就是任务 source/ 的工作树，提示词也要求模型在期末核对时引用它；
+		// 只允许 commits 会让 observed 无法指向模型实际阅读的版本。
+		observed[m.Head] = true
+	}
 	if !observed[input.Observed.SHA] {
-		return nil, errors.New("历史证据必须来自清单中的提交或其第一父提交")
+		return nil, errors.New("历史证据必须来自清单中的提交、其第一父提交或 head 快照")
 	}
 	if err := m.verifyLine(taskDir, input.Observed); err != nil {
 		return nil, err

@@ -6,6 +6,27 @@
 
 ## [Unreleased]
 
+## [0.3.6] - 2026-12-12
+
+### 漏洞自动复核
+
+#### 新增的功能
+
+- **漏洞落库后自动起复核会话**：`report_finding` 写入成功后，平台按串行队列自动拉起一个新的复核 Agent（`finding_reviewer`），在独立会话里复核这条漏洞。默认每条漏洞都触发，重复上报（去重命中）不重复复核。
+- **加载 PUA 做蓝军自攻击**：复核 Agent 默认可见 `pua` skill，按它的自攻击 / teardown 方法把原报告当对手逐条找茬，而不是给原报告背书；`pua` 未安装时按同等强度执行内置提示词。
+- **按黑盒攻击链是否闭合判定危害等级**：新增「入口可达 → 输入可控 → 危害可达成」三段判定。接口是内部接口、攻击链需要的 id/token 在黑盒侧拿不到、或需要内网立足点才能触达时，攻击链串不起来，**降级是正确结论**；提示词要求写清断在哪一行代码或哪个外部条件。
+- **复核可改等级、确认漏洞、标记误报**：自动复核在 `confirmed` 时必须同时给出等级，系统在同一事务里改写 `findings.severity` 与探索图节点 payload，并把状态改为「已确认」；`refuted` 改为「误报」；`inconclusive` 保留原状态。人工复核只给结论，不接受等级。
+- **复核期间证据变更即作废**：结论落库前校验漏洞的 `status`/`severity`/`evidence_version` 是否与快照一致，不一致则留存结论但**不**更新漏洞，并在记录上写明原因。
+- **等级变化可见**：漏洞详情复核面板区分「自动复核 / 人工复核」，并展示「等级：高危 → 低危」的原等级与复核等级。
+
+#### 接口与内部实现
+
+- 新增 agent `finding_reviewer`（用户可见名称「漏洞自动复核」）与内置提示词，工具绑定 `get_finding_retest_context` / `record_finding_retest_result` / `save_finding_packet`，并自动绑定 `pua` skill（一次性，用户解绑后不覆盖）。
+- `record_finding_retest_result` 新增可选参数 `severity`（`critical|high|medium|low`）：按会话类型分流到 `RecordFindingReviewResult` / `RecordFindingRetestResult`；老库由一次性迁移补进 `tools.schema`（否则 DB schema 会覆盖代码里的定义，模型永远看不到该参数）。
+- `finding_retests` 新增 `automatic`、`reviewed_severity` 列；删除「一个漏洞一生只能自动复核一次」的唯一索引，改为只约束**在飞**（`pending`/`running`）的复核，历史结论是否仍算数按快照里的 `evidence_version` 判断（`HasFreshAutomaticReview`）——复核失败或证据更新后都能重新触发。
+- 自动复核用单 worker 串行队列消费（容量 1024，满则丢弃该条并记日志），避免几十条漏洞同时起会话把 LLM 额度打穿。
+- 复核会话收尾封存逻辑同时识别 `retester` 与 `finding_reviewer`；此前只认前者，自动复核一旦跑挂会永远停在「复核中」，并堵死该漏洞后续所有复核。
+
 ## [0.3.5] - 2026-12-08
 
 ### 源码历史审计

@@ -68,7 +68,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
-import { SourceHistorySummary } from "@/components/source-history";
+import { HistoryRangePreview, SourceHistorySummary } from "@/components/source-history";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import {
   Combobox,
@@ -143,7 +143,8 @@ import type {
   TaskCategory,
   TaskStatus,
   TaskUpload,
-  GithubHistoryCommitPage,
+  GithubHistoryRangePreview,
+  HistoryWindow,
   UserAccount,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -3262,7 +3263,7 @@ function CategoryManagementSheet({
 // 「创建任务」的路径完全一样，后端也不需要区分来源。这里只负责四件事：
 // 发起、轮询、确认大包、取消。
 // ---------------------------------------------------------------------
-type GithubImportTarget = { url: string; ref: string; historySelection?: string[] };
+type GithubImportTarget = { url: string; ref: string; range?: { window: HistoryWindow; proof: string } };
 
 type PendingLarge = GithubImportTarget & {
   estimated: number;
@@ -3276,8 +3277,8 @@ function GithubSourceBox({ value, onChange }: { value: TaskUpload | null; onChan
   const [url, setUrl] = React.useState("");
   const [ref, setRef] = React.useState("");
   const [auditMode, setAuditMode] = React.useState<"snapshot" | "history">("snapshot");
-  const [preview, setPreview] = React.useState<GithubHistoryCommitPage | null>(null);
-  const [selected, setSelected] = React.useState<string[]>([]);
+  const [range, setRange] = React.useState<HistoryWindow>({ from: "", to: "" });
+  const [preview, setPreview] = React.useState<GithubHistoryRangePreview | null>(null);
   const [loadingCommits, setLoadingCommits] = React.useState(false);
   const [commitError, setCommitError] = React.useState("");
   const previewRequest = React.useRef<AbortController | null>(null);
@@ -3301,27 +3302,22 @@ function GithubSourceBox({ value, onChange }: { value: TaskUpload | null; onChan
     previewRequest.current = null;
     active?.abort();
     setPreview(null);
-    setSelected([]);
     setLoadingCommits(false);
     setCommitError("");
   }
 
-  async function loadCommits(cursor = "") {
-    if (!url.trim() || previewRequest.current) return;
-    if (!cursor) resetCommitPreview();
+  async function loadCommits() {
+    if (!url.trim() || !range.from || !range.to || previewRequest.current) return;
+    resetCommitPreview();
     const ctrl = new AbortController();
     previewRequest.current = ctrl;
     setLoadingCommits(true);
     setCommitError("");
     const timer = window.setTimeout(() => ctrl.abort(), 25_000);
     try {
-      const page = await api.githubHistoryCommits(url.trim(), ref.trim(), cursor, ctrl.signal);
+      const page = await api.githubHistoryRange(url.trim(), ref.trim(), range, ctrl.signal);
       if (previewRequest.current !== ctrl) return;
-      setPreview((previous) => {
-        if (!cursor || !previous) return page;
-        const seen = new Set(previous.items.map((item) => item.sha));
-        return { ...page, items: [...previous.items, ...page.items.filter((item) => !seen.has(item.sha))] };
-      });
+      setPreview(page);
     } catch (error) {
       if (previewRequest.current === ctrl) {
         setCommitError(ctrl.signal.aborted ? "获取提交超时，请重试" : (error as Error).message);
@@ -3362,20 +3358,20 @@ function GithubSourceBox({ value, onChange }: { value: TaskUpload | null; onChan
   }, [value?.upload_id, value?.state, value?.origin]);
 
   async function start(confirmLarge: boolean, snapshot?: GithubImportTarget) {
-    const target = snapshot ?? { url: url.trim(), ref: ref.trim(), historySelection: isHistory ? selected : undefined };
+    const target = snapshot ?? { url: url.trim(), ref: ref.trim(), range: isHistory && preview ? { window: range, proof: preview.proof } : undefined };
     if (!target.url) {
       toast.error("请填写仓库地址");
       return;
     }
-    if (target.historySelection && !snapshot && (!authorized || target.historySelection.length === 0)) {
-      toast.error("请勾选提交并确认仓库审计授权");
+    if (isHistory && !snapshot && (!authorized || !preview?.items.length || !target.range?.proof)) {
+      toast.error("请先预览区间并确认仓库审计授权");
       return;
     }
     setStarting(true);
     const ctrl = new AbortController();
     const timer = window.setTimeout(() => ctrl.abort(), 30_000);
     try {
-      const res = await api.importFromGithub(target.url, target.ref, confirmLarge, ctrl.signal, target.historySelection);
+      const res = await api.importFromGithub(target.url, target.ref, confirmLarge, ctrl.signal, undefined, target.range);
       if ("needs_confirm" in res) {
         // 后端此时没有建行、没有下载，直接重发即可，不会留下脏状态。
         setPending({
@@ -3399,7 +3395,7 @@ function GithubSourceBox({ value, onChange }: { value: TaskUpload | null; onChan
         source_url: res.web_url ?? target.url,
         source_ref: res.ref ?? target.ref,
       });
-      toast.success("已开始拉取源码");
+      toast.success(target.range ? "已开始准备区间审计材料" : "已开始拉取源码");
     } catch (e) {
       const err = e as Error;
       toast.error(err.name === "AbortError" ? "发起导入超时，请稍后重试" : `发起导入失败：${err.message}`);
@@ -3445,7 +3441,7 @@ function GithubSourceBox({ value, onChange }: { value: TaskUpload | null; onChan
         }}>
           <TabsList aria-label="仓库审计模式" className="w-fit max-w-full">
             <TabsTrigger value="snapshot" disabled={starting}>源码快照</TabsTrigger>
-            <TabsTrigger value="history" disabled={starting}>历史提交</TabsTrigger>
+            <TabsTrigger value="history" disabled={starting}>历史区间审计</TabsTrigger>
           </TabsList>
         </Tabs>
         <Input
@@ -3471,12 +3467,7 @@ function GithubSourceBox({ value, onChange }: { value: TaskUpload | null; onChan
             aria-label={isHistory ? "审计分支" : "分支或标签"}
             className="min-w-0 flex-1"
           />
-          {isHistory ? (
-            <Button type="button" variant="outline" onClick={() => void loadCommits()} disabled={starting || loadingCommits || !url.trim()}>
-              {loadingCommits && !preview ? <Loader2Icon className="animate-spin" /> : <GitBranchIcon />}
-              {preview ? "重新获取" : "获取提交"}
-            </Button>
-          ) : (
+          {!isHistory && (
             <Button type="button" onClick={() => void start(false)} disabled={starting}>
               {starting ? <Loader2Icon className="animate-spin" /> : <GitBranchIcon />}
               拉取源码
@@ -3484,66 +3475,40 @@ function GithubSourceBox({ value, onChange }: { value: TaskUpload | null; onChan
           )}
         </div>
         {isHistory && (
-          <div className="grid min-w-0 gap-2" aria-busy={loadingCommits}>
-            {preview && preview.items.length > 0 ? (
-              <>
-                <div className="min-w-0 rounded-md border">
-                  <div className="bg-muted/40 flex flex-wrap items-center justify-between gap-x-2 border-b px-3 py-1.5 text-xs">
-                    <span className="font-medium" id={`${fields}-commits`}>GitHub 提交</span>
-                    <div className="flex items-center gap-2">
-                      <span className="text-muted-foreground tabular-nums" aria-live="polite">已选 {selected.length} / {preview.selection_limit}</span>
-                      <Button type="button" variant="ghost" size="sm" className="h-6 px-2 text-xs" onClick={() => setSelected([])} disabled={starting || selected.length === 0}>清空</Button>
-                    </div>
-                  </div>
-                  <ul aria-labelledby={`${fields}-commits`} className="max-h-60 min-w-0 divide-y overflow-y-auto overscroll-contain">
-                    {preview.items.map((commit) => {
-                      const checked = selected.includes(commit.token);
-                      const id = `${fields}-${commit.sha}`;
-                      return (
-                        <li key={commit.sha} className="hover:bg-muted/40 flex min-w-0 items-start gap-3 px-3 py-2">
-                          <Checkbox
-                            id={id}
-                            className="mt-0.5"
-                            checked={checked}
-                            disabled={starting || (!checked && selected.length >= preview.selection_limit)}
-                            onCheckedChange={(enabled) => setSelected((current) => enabled === true
-                              ? current.length < preview.selection_limit && !current.includes(commit.token) ? [...current, commit.token] : current
-                              : current.filter((token) => token !== commit.token))}
-                          />
-                          <label htmlFor={id} className="grid min-w-0 flex-1 cursor-pointer gap-0.5">
-                            <span className="min-w-0 text-sm [overflow-wrap:anywhere]" title={commit.title}>{commit.title || "无提交说明"}</span>
-                            <span className="text-muted-foreground flex min-w-0 flex-wrap items-baseline gap-x-2 text-xs">
-                              <code title={commit.sha}>{commit.sha.slice(0, 7)}</code>
-                              {commit.author && <span className="min-w-0 truncate" title={commit.author}>{commit.author}</span>}
-                              <time dateTime={commit.date} title={commit.date} className="tabular-nums">{new Date(commit.date).toLocaleDateString()}</time>
-                            </span>
-                          </label>
-                        </li>
-                      );
-                    })}
-                  </ul>
-                  {preview.next_cursor && (
-                    <div className="border-t px-2 py-1">
-                      <Button type="button" size="sm" variant="ghost" onClick={() => void loadCommits(preview.next_cursor)} disabled={starting || loadingCommits}>
-                        {loadingCommits && <Loader2Icon className="animate-spin" />}
-                        加载更早提交
-                      </Button>
-                    </div>
-                  )}
-                </div>
-                <div className="flex flex-col items-start gap-2 sm:flex-row sm:items-center sm:justify-between">
-                  <div className="flex items-start gap-2">
-                    <Checkbox id={`${fields}-authorized`} checked={authorized} onCheckedChange={(checked) => setAuthorized(checked === true)} disabled={starting} />
-                    <FieldLabel htmlFor={`${fields}-authorized`} className="text-xs font-normal">我有权审计这个公开 GitHub 仓库</FieldLabel>
-                  </div>
-                  <Button type="button" onClick={() => void start(false)} disabled={starting || loadingCommits || !selected.length || !authorized}>
-                    {starting ? <Loader2Icon className="animate-spin" /> : <GitBranchIcon />}
-                    导入所选提交
-                  </Button>
-                </div>
-              </>
-            ) : preview ? <FieldDescription>该分支没有可选择的提交。</FieldDescription> : null}
+          <div className="grid min-w-0 gap-3 rounded-lg border p-3" aria-busy={loadingCommits}>
+            <div>
+              <h3 className="text-sm font-semibold">审计时间窗口</h3>
+              <FieldDescription>按 UTC 提交时间，含起止日期。最多 90 天、40 条第一父链提交；合并按并入分支时的改动计入。</FieldDescription>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <label htmlFor={`${fields}-from`} className="grid min-w-0 gap-1 text-xs">起始日期
+                <Input id={`${fields}-from`} type="date" value={range.from} max={range.to || undefined} disabled={starting} onChange={(event) => { resetCommitPreview(); setRange({ ...range, from: event.target.value }); }} />
+              </label>
+              <label htmlFor={`${fields}-to`} className="grid min-w-0 gap-1 text-xs">结束日期
+                <Input id={`${fields}-to`} type="date" value={range.to} min={range.from || undefined} disabled={starting} onChange={(event) => { resetCommitPreview(); setRange({ ...range, to: event.target.value }); }} />
+              </label>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <FieldDescription>只审区间改动；保留引入、回滚与修复证据。</FieldDescription>
+              <Button type="button" variant="outline" size="sm" onClick={() => void loadCommits()} disabled={starting || loadingCommits || !url.trim() || !range.from || !range.to || range.to < range.from}>
+                {loadingCommits ? <Loader2Icon className="animate-spin" /> : <GitBranchIcon />}
+                {preview ? "重新预览" : "预览区间"}
+              </Button>
+            </div>
+            {preview && <HistoryRangePreview preview={preview} repo={url.trim()} />}
             {commitError && <p role="alert" className="text-destructive text-xs">{commitError}</p>}
+            {preview?.items.length ? (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-3">
+                <div className="flex items-center gap-2">
+                  <Checkbox id={`${fields}-authorized`} checked={authorized} onCheckedChange={(checked) => setAuthorized(checked === true)} disabled={starting} />
+                  <FieldLabel htmlFor={`${fields}-authorized`} className="text-xs font-normal">我有权审计这个公开 GitHub 仓库</FieldLabel>
+                </div>
+                <Button type="button" onClick={() => void start(false)} disabled={starting || loadingCommits || !authorized}>
+                  {starting ? <Loader2Icon className="animate-spin" /> : <GitBranchIcon />}
+                  准备区间材料
+                </Button>
+              </div>
+            ) : null}
           </div>
         )}
         {!isHistory && <FieldDescription>支持公开 GitHub / GitLab 仓库及已配置的自建实例。源码固定到具体提交，不含子模块或 Git LFS 文件实体。</FieldDescription>}
@@ -3690,6 +3655,7 @@ function CreateTaskSheet({
   // 创建成功后 upload_id 已被后端消费，回到 idle。上传失败也回 idle 并提示原因。
   // 「重新上传」先 api.deleteTaskUpload(old) 丢弃上一次的 staging 目录，避免留下没人用的上传。
   const [sourceUpload, setSourceUpload] = React.useState<TaskUpload | null>(null);
+  const isRangeTask = sourceUpload?.source_history?.mode === "change_range";
   const [sourceUploading, setSourceUploading] = React.useState(false);
   const [sourcePercent, setSourcePercent] = React.useState(0);
   const [sourceDragActive, setSourceDragActive] = React.useState(false);
@@ -3841,7 +3807,7 @@ function CreateTaskSheet({
       toast.error("请选择任务归属部门");
       return;
     }
-    if (sourceTaskIDs.length > MAX_SOURCE_TASKS) {
+    if (!isRangeTask && sourceTaskIDs.length > MAX_SOURCE_TASKS) {
       toast.error(`最多关联 ${MAX_SOURCE_TASKS} 个来源任务`);
       return;
     }
@@ -3857,12 +3823,12 @@ function CreateTaskSheet({
         description: description.trim(),
         goal: goal.trim(),
         llmProfileIds: llmProfileIDs.map(Number),
-        sourceTaskIds: sourceTaskIDs,
-        companyIds: companyIDs,
+        sourceTaskIds: isRangeTask ? [] : sourceTaskIDs,
+        companyIds: isRangeTask ? [] : companyIDs,
         timeoutSeconds: timeoutSec,
         seedFirstIntent,
         planHeartbeatSeconds: heartbeatSec,
-        coverageEnabled,
+        coverageEnabled: isRangeTask ? false : coverageEnabled,
         departmentId: departmentValue === DEPT_NONE_VALUE ? null : Number(departmentValue),
         uploadId: sourceUpload?.upload_id,
         interceptRules: interceptRules
@@ -4136,6 +4102,7 @@ function CreateTaskSheet({
                 onChange={(e) => setGoal(e.target.value)}
               />
             </div>
+            {isRangeTask ? <FieldDescription>区间审计使用独立材料，不继承其他任务或企业资产范围。</FieldDescription> : <>
             <Field>
               <FieldLabel htmlFor="source-tasks">关联任务</FieldLabel>
               <SourceTaskPicker
@@ -4162,6 +4129,7 @@ function CreateTaskSheet({
                 作为范围上下文；不会自动生成意图或强制改变执行目标。
               </FieldDescription>
             </Field>
+            </>}
             <Field>
               <FieldLabel htmlFor="task-intercept-rules">任务级资产拦截 / 允许规则（可选）</FieldLabel>
               <AssetInterceptRulesEditor value={interceptRules} onChange={setInterceptRules} />

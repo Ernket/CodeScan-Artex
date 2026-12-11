@@ -1181,8 +1181,17 @@ CREATE TABLE IF NOT EXISTS finding_retests (
     finished_at TIMESTAMPTZ
 );
 CREATE INDEX IF NOT EXISTS idx_finding_retests_history ON finding_retests(finding_id, id DESC);
+ALTER TABLE finding_retests ADD COLUMN IF NOT EXISTS automatic BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE finding_retests ADD COLUMN IF NOT EXISTS reviewed_severity TEXT NOT NULL DEFAULT ''
+    CHECK (reviewed_severity IN ('','critical','high','medium','low'));
 CREATE UNIQUE INDEX IF NOT EXISTS idx_finding_retests_active ON finding_retests(finding_id)
     WHERE status IN ('pending','running');
+-- 早期版本给 automatic 建过一条 UNIQUE(finding_id) 的全生命周期索引，含义是「一个漏洞
+-- 一生只有一次自动复核」。那个语义在两个地方是错的：复核失败（额度耗尽/服务重启/模型
+-- 没存结论）会让该漏洞的自动复核被永久封死；证据更新后也无法重跑。并发去重已由上面的
+-- idx_finding_retests_active 覆盖（在飞最多一条），历史结论是否还算数由代码按
+-- evidence_version 判断（db.HasFreshAutomaticReview），所以这条索引应当删除。
+DROP INDEX IF EXISTS idx_finding_retests_automatic;
 
 -- 删除会话保留复测记录，同时解除尚未结束的复测占用。
 CREATE OR REPLACE FUNCTION stop_deleted_conversation_retest() RETURNS trigger LANGUAGE plpgsql AS $$

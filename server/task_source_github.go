@@ -51,9 +51,10 @@ type githubImportJob struct {
 	done   chan struct{}
 	// confirm carries the user's decision while the goroutine waits in
 	// awaiting_confirm. Buffered so a double click cannot block the handler.
-	confirm  chan bool
-	history  *sourcehistory.Window
-	selected []sourcehistory.Commit
+	confirm       chan bool
+	history       *sourcehistory.Window
+	selected      []sourcehistory.Commit
+	rangeManifest *sourcehistory.Manifest
 	// cancelled distinguishes "user asked to stop" from "the process is
 	// shutting down" — only the former deletes the row instead of marking it failed.
 	cancelled atomic.Bool
@@ -73,12 +74,14 @@ func (s *Server) githubClient() *githubsrc.Client {
 
 // importGithubReq is the body of POST /api/tasks/import/github.
 type importGithubReq struct {
-	RepoURL          string                `json:"repo_url"`
-	Ref              string                `json:"ref"`
-	ConfirmLarge     bool                  `json:"confirm_large"`
-	History          *sourcehistory.Window `json:"history,omitempty"`
-	HistorySelection []string              `json:"history_selection,omitempty"`
-	Authorized       bool                  `json:"authorized,omitempty"`
+	RepoURL           string                `json:"repo_url"`
+	Ref               string                `json:"ref"`
+	ConfirmLarge      bool                  `json:"confirm_large"`
+	History           *sourcehistory.Window `json:"history,omitempty"`
+	HistorySelection  []string              `json:"history_selection,omitempty"`
+	HistoryRange      *sourcehistory.Window `json:"history_range,omitempty"`
+	HistoryRangeProof string                `json:"history_range_proof,omitempty"`
+	Authorized        bool                  `json:"authorized,omitempty"`
 }
 
 // POST /api/tasks/import/github — 校验 + 估算 + 建行 + 起后台任务，立即返回 202。
@@ -133,12 +136,30 @@ func (s *Server) importTaskSourceGithub(w http.ResponseWriter, r *http.Request) 
 	// 「先建行、再发现要确认」的脏状态。
 	var previewHead string
 	var selected []sourcehistory.Commit
-	if req.History != nil || req.HistorySelection != nil {
+	if req.HistoryRange == nil && req.HistoryRangeProof != "" {
+		writeErr(w, 400, errHistoryPreview.Error())
+		return
+	}
+	if req.History != nil || req.HistorySelection != nil || req.HistoryRange != nil {
 		if sp.Provider != githubsrc.ProviderGitHub || sp.Origin != "" || !req.Authorized {
 			writeErr(w, 400, "历史审计仅支持已获审计授权的公开 GitHub 仓库")
 			return
 		}
-		if req.HistorySelection != nil {
+		if req.HistoryRange != nil {
+			if req.History != nil || req.HistorySelection != nil {
+				writeErr(w, 400, "区间审计不能与旧历史模式同时使用")
+				return
+			}
+			if _, _, err := req.HistoryRange.Bounds(); err != nil {
+				writeErr(w, 400, err.Error())
+				return
+			}
+			previewHead, err = s.verifyRangeProof(sp, *req.HistoryRange, req.HistoryRangeProof)
+			if err != nil {
+				writeErr(w, 400, err.Error())
+				return
+			}
+		} else if req.HistorySelection != nil {
 			if req.History != nil {
 				writeErr(w, 400, "历史审计不能同时指定日期和提交")
 				return
@@ -186,7 +207,7 @@ func (s *Server) importTaskSourceGithub(w http.ResponseWriter, r *http.Request) 
 	//
 	// GitLab 匿名请求拿不到 statistics.repository_size，SizeKnown=false、估算为 0：
 	// 不预估，也就不问这一句（Product 决定：GitLab 不设体积上限，见 runGithubImport）。
-	if cfg.MaxZipBytes > 0 && estimate > cfg.MaxZipBytes && !req.ConfirmLarge {
+	if req.HistoryRange == nil && cfg.MaxZipBytes > 0 && estimate > cfg.MaxZipBytes && !req.ConfirmLarge {
 		writeJSON(w, http.StatusAccepted, map[string]any{
 			"needs_confirm":         true,
 			"repo":                  sp.String(),
@@ -207,8 +228,25 @@ func (s *Server) importTaskSourceGithub(w http.ResponseWriter, r *http.Request) 
 	// 一条「仓库不存在」——既慢又指错方向。解析这一步同时完成了「该 commit 属于
 	// 这个仓库」的校验（不属于时 GitHub 返回 422），多花的一次配额是值得的。
 	commit := ""
+	var rangeManifest *sourcehistory.Manifest
 	cctx, ccancel := context.WithTimeout(r.Context(), 20*time.Second)
-	if previewHead != "" {
+	if req.HistoryRange != nil {
+		selection, rangeErr := s.githubClient().ListHistoryRange(cctx, sp, previewHead, *req.HistoryRange)
+		if rangeErr != nil {
+			ccancel()
+			writeErr(w, historyRangeErrorStatus(rangeErr), importGithubMessage(rangeErr))
+			return
+		}
+		commits := make([]sourcehistory.Commit, 0, len(selection.Commits))
+		for _, row := range selection.Commits {
+			commits = append(commits, row.Commit)
+		}
+		commit = commits[len(commits)-1].SHA
+		estimate = 0
+		rangeManifest = &sourcehistory.Manifest{Window: *req.HistoryRange, Mode: sourcehistory.RangeMode, RepoURL: sp.WebURL(),
+			Branch: sp.Ref, Head: previewHead, Baseline: selection.Baseline, Tip: commit, Commits: commits, CommitsComplete: true,
+			Tags: []sourcehistory.Tag{}, Snapshots: map[string]bool{}}
+	} else if previewHead != "" {
 		commit = previewHead
 	} else if req.History == nil {
 		commit, err = s.githubClient().ResolveCommit(cctx, sp)
@@ -262,11 +300,12 @@ func (s *Server) importTaskSourceGithub(w http.ResponseWriter, r *http.Request) 
 
 	ctx, cancelJob := context.WithCancel(s.ctx)
 	job := &githubImportJob{
-		cancel:   cancelJob,
-		done:     make(chan struct{}),
-		confirm:  make(chan bool, 1),
-		history:  req.History,
-		selected: selected,
+		cancel:        cancelJob,
+		done:          make(chan struct{}),
+		confirm:       make(chan bool, 1),
+		history:       req.History,
+		selected:      selected,
+		rangeManifest: rangeManifest,
 	}
 	s.importJobs.Store(uploadID, job)
 	jobCfg := cfg
@@ -396,6 +435,19 @@ func (s *Server) runGithubImport(ctx context.Context, id string, sp githubsrc.Sp
 		s.importJobs.Delete(id)
 		close(job.done)
 	}()
+	if job.rangeManifest != nil {
+		if _, err := s.m.pg.TaskUploads().MarkTaskUploadExtracting(id); err != nil {
+			return err
+		}
+		historyCtx, cancel := context.WithTimeout(ctx, time.Duration(cfg.TimeoutSeconds)*time.Second)
+		defer cancel()
+		files, size, err := s.prepareRangeHistory(historyCtx, dir, sp, wrapperPrefix, *job.rangeManifest)
+		if err != nil {
+			return err
+		}
+		_, err = s.m.pg.TaskUploads().MarkTaskUploadReady(id, 0, int64(files), size)
+		return err
+	}
 
 	// 下载单独计时：确认窗口不能和下载共用一份预算，否则下得越久等得越短。
 	dlCtx, dlCancel := context.WithTimeout(ctx, time.Duration(cfg.TimeoutSeconds)*time.Second)
@@ -628,6 +680,9 @@ func shortSHA(commit string) string {
 // 里面可能带完整 URL 或本机路径。
 func importGithubMessage(err error) string {
 	switch {
+	case errors.Is(err, githubsrc.ErrHistoryRangeEmpty), errors.Is(err, githubsrc.ErrHistoryRangeLimit),
+		errors.Is(err, githubsrc.ErrHistoryRangeDepth), errors.Is(err, githubsrc.ErrHistoryRangeOrder):
+		return err.Error()
 	case errors.Is(err, errHistoryUnavailable) && !errors.Is(err, githubsrc.ErrRateLimited):
 		return errHistoryUnavailable.Error()
 	case err == nil:

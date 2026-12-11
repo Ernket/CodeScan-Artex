@@ -1,4 +1,4 @@
-import type { FindingHistoryImpact, GithubHistoryCommitPage, HistoryWindow, SourceHistory } from "@/lib/types";
+import type { FindingHistoryImpact, GithubHistoryCommitPage, GithubHistoryRangePreview, HistoryWindow, SourceHistory } from "@/lib/types";
 
 const head = "3d8e417".padEnd(40, "0");
 const previous = "8cdf2e1".padEnd(40, "0");
@@ -57,6 +57,33 @@ export function demoSourceHistory(window: HistoryWindow, branch = "main"): Sourc
 
 const after = { sha: head, path: "src/access/policy.ts", line: 108 };
 const before = { sha: previous, path: "src/access/policy.ts", line: 96 };
+
+export function demoRangePreview(window: HistoryWindow): GithubHistoryRangePreview {
+  const rows = [...mockCommits].reverse().filter((row) => row.date.slice(0, 10) >= window.from && row.date.slice(0, 10) <= window.to);
+  if (!rows.length) throw new Error("该日期范围内没有第一父链提交");
+  return { items: rows, head, tip: rows[rows.length - 1].sha, baseline: rows[0].parent, proof: "mock-range", selection_limit: 40 };
+}
+
+export function demoRangeHistory(window: HistoryWindow, branch: string): SourceHistory {
+  const preview = demoRangePreview(window);
+  const partial = preview.tip !== head;
+  return {
+    ...window, mode: "change_range", repo_url: repo, branch, head, baseline: preview.baseline, tip: preview.tip,
+    commits: mockCommits.filter((item) => preview.items.some((row) => row.sha === item.sha)).reverse().map((item) => ({ ...item, changes_available: true })),
+    tags: [], snapshots: {}, tags_complete: false, commits_complete: true,
+    range_coverage: {
+      files: 12, empty_files: 2, missing: partial ? 3 : 0, incomplete_commits: 0, context_ready: true,
+      missing_reasons: partial ? { no_patch: 2, patch_budget: 1 } : undefined,
+    },
+    warnings: partial ? ["3 项文件变更未取得可核对的文本证据。"] : undefined,
+  };
+}
+
+export const demoRangeImpact: FindingHistoryImpact = {
+  mode: "change_range", repo_url: repo, observed: before, introduced: before, fixed: after,
+  affected: { sha: head, path: "src/export/WorkspaceExports.ts", line: 42 }, at_end: after,
+  symbol: "resolveWorkspacePolicy", period_status: "fixed", versions: [], tags_complete: false,
+};
 
 export const demoVersionImpact: FindingHistoryImpact = {
   repo_url: repo,

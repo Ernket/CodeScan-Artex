@@ -498,7 +498,7 @@ func (e *Engine) SteerWork(intentID int64, msg string) error {
 	running := e.work[intentID] != nil
 	e.workMu.Unlock()
 	if !running {
-		return fmt.Errorf("意图 %d 当前没有运行中的 work（可能已结束或未被领取）", intentID)
+		return fmt.Errorf("意图 %d 当前没有运行中的 work（可能已完成、尚未领取或已暂停）；若它已完成，请用 node_detail/list_findings 核对其产出，不要据此判定它没有产出", intentID)
 	}
 	e.steerMu.Lock()
 	e.steerBox[intentID] = append(e.steerBox[intentID], msg)

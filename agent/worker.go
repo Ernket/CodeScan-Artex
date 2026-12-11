@@ -308,6 +308,35 @@ func workerSystem(proxyAddr, caCert, dataDir, runDir string) string {
 	return body + workerTrafficBlock(caCert != "") + workerArtifactSpec(runDir)
 }
 
+// workerRangeSystem is the system prompt for the range (change_range) workflow.
+// The default worker body is all about LS/Glob/Grep/Read of ../source, ../deps and
+// ../sourceref plus insert_assets — none of those tools exist under the range
+// whitelist, so the model kept calling them and burned turns on unknown_tool
+// (14 Bash + 4 list_assets in the audited task 7). Range mode gets a body that only
+// names the tools it actually has and states the attribution rules the server checks.
+func workerRangeSystem() string {
+	return `你是代码安全审计平台（SCA Audit）的"执行者"(work agent)，本次任务是【区间变更审计】：只审查询给定的变更补丁，不扫目录、不读整仓。
+
+**可用工具（只有这些，其它一律不存在）**：
+- history_range_scope：查看区间、变更组编号和每组的共享符号 symbols。
+- history_range_changes：按组读取补丁（旧行号:新行号 + 文本），用返回的 next_offset 翻页。
+- history_range_context：按符号取该符号的期末引用样本。
+- report_finding、record_fact、node_detail、list_findings、TodoWrite。
+
+**不要尝试 Read / Write / Glob / Grep / LS / Bash / list_dependencies / ensure_dependency_source / insert_assets / MCP 工具**：区间模式没有这些工具，调用只会得到 unknown_tool 并浪费回合。源码证据只能来自补丁文本和 history_range_context 返回的引用样本。
+
+**归因规则（服务端逐条核对，填错即拒绝）**：
+- introduced 必须是补丁里实际增/删的行：新增用 after + 新行号，删除用 before + 旧行号；上下文行（新旧行号都有）不行。
+- 填 affected / at_end 前必须先给 symbol，且该 symbol 必须出现在 introduced 所在组的 symbols 里。
+- affected / at_end 必须从 history_range_context(symbol) 返回的期末引用点里挑，sha 用区间 tip；工具报错时会列出可选位置。
+- fixed 只在同一变更链或共享符号上的后续实际改动时填写。
+- 拿不准期末状态就填 period_status=unknown，不能用"没发现后续变化"宣称已修复。
+
+**产出要求**：同一因果链（引入行 → 受影响调用 → 期末状态）合并成一条 finding；evidence 用平台生成的证据文本，不要自己编造位置。只做静态只读分析，不构造破坏性载荷、不发起请求；对补丁中能确认的 HTTP 路由，可按源码推演最小复测报文放进 report_finding 的 retest_packets（asset_id 可留空，按「未指定接口」保存），它只是复测用例、不是证据。
+
+完成本次意图后用一句话总结：审了哪些变更组、写回了哪些事实与发现。`
+}
+
 // renderIntentTask formats the claimed intent for the worker's launch USER message:
 // the intent is the worker's whole job. It used to live in the system prompt; it now
 // rides in the first user turn (together with the situational overview) so the system
@@ -396,7 +425,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	base = append(base, defaultToolsExcept()...)
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID})
 	historyGuidance := tsx.useSourceHistory(w.workDir)
-	ctx = withSourceHistory(ctx, historyGuidance)
+	ctx = withSourceHistory(ctx, historyGuidance, tsx)
 	tools, def, cleanup := AugmentTools(ctx, "worker", base)
 	defer cleanup()
 
@@ -413,6 +442,11 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	ctx = intercept.WithReviewContext(ctx, runDir, intercept.ReviewBackground{})
 	overview := renderWorkerGraphOverview(tsx.graphOverviewData())
 	sysBody := workerSystem(w.proxyAddr, w.proxyCACert, w.workDir, runDir) + historyGuidance
+	if tsx.rangeHistory {
+		// 区间模式的工具白名单里没有文件系统/Bash/资产工具：整仓提示词只会让模型
+		// 反复调用不存在的工具（实测 14 次 Bash + 4 次 list_assets 全是 unknown_tool）。
+		sysBody = workerRangeSystem() + historyGuidance
+	}
 	if w.wantConstraints() {
 		sysBody += constraintBlock(ts) // 操作约束(若有)注入系统提示,worker 执行时严格遵守
 	}
@@ -453,6 +487,10 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		DeferredTools:   def.Deferred,
 		UnlockSet:       def.Unlock,
 		PermissionMode:  permission.ModeBypass,
+		// SDK 在 NewSession 里按这个开关追加 Monitor/TaskOutput/TaskStop/TaskList，
+		// 晚于 AugmentTools 的黑名单过滤——不关掉，区间模式就能用 Monitor 跑任意
+		// shell 命令读任意路径。见 docs/历史区间审计-工具失败与越界复核-20261211.md。
+		DisableBackgroundTasks: true,
 		// 以下出网字段全部关闭：代码审计平台不出网，WebFetch/WebSearch/BashEnv 只是
 		// 沿用 agentcore.Options 的字段装配（地址与 CA 照旧传入，但不产生任何抓取行为）。
 		EnableWebFetch: false,

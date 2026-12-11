@@ -57,6 +57,7 @@ func compactIntents(ns []*db.Node, parentsOf, yieldsOf map[int64][]int64) []map[
 // One ToolSet is created per planner/worker run; per-run signals live here.
 type ToolSet struct {
 	historyTaskDir  string
+	rangeHistory    bool
 	findingRecorder FindingRecorder
 	as              *db.AssetStore   // asset store (optional; nil = asset tools not available)
 	cs              *db.CompanyStore // company store (optional)
@@ -1403,6 +1404,11 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		if res, ok := decodeToolArgs("report_finding", in, &a); !ok {
 			return res, nil
 		}
+		// name 不在 required 里（区间/普通模式都是），但空标题在列表和报告里只能
+		// 退化显示类别名；这里用 vulnclass 兜底，至少保留可读的具体条目。
+		if strings.TrimSpace(a.Name) == "" {
+			a.Name = strings.TrimSpace(a.VulnClass)
+		}
 		if t.ts == nil {
 			return actool.Errorf("report_finding 需要任务上下文；平台对话请通过 add_task_hint 向对应任务交接漏洞，并在提示中携带已有的 traffic_refs，由任务 Agent 登记。已登记漏洞可用 bind_finding_traffic 补绑。"), nil
 		}
@@ -1414,6 +1420,11 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		if !findingTrafficBindingEnabled() {
 			a.TrafficRefs, a.EvidenceHintID = nil, nil
 		}
+		if t.rangeHistory {
+			// 区间审计没有抓包和资产锚点，但仍保留按源码推演的复测报文（asset_id 可空，
+			// 落库为「未指定接口」），否则详情页的原始数据包永远为空。
+			a.TrafficRefs, a.EvidenceHintID, a.AssetIDs = nil, nil, nil
+		}
 		if len(a.EvidenceHintID) > 0 && pid(a.EvidenceHintID) <= 0 {
 			return actool.Errorf("evidence_hint_id 必须为有效的提示节点 ID；无交接提示时省略"), nil
 		}
@@ -1421,15 +1432,30 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		if err != nil {
 			return actool.Errorf(err.Error()), nil
 		}
-		impact, err := t.verifyHistoryImpact(a.HistoryImpact)
+		var impact *sourcehistory.Impact
+		if t.rangeHistory {
+			impact, a.Evidence, err = t.verifyRangeFinding(a.HistoryImpact)
+		} else {
+			impact, err = t.verifyHistoryImpact(a.HistoryImpact)
+		}
 		if err != nil {
 			return actool.Errorf(err.Error()), nil
+		}
+		dedupeKey := findingDedupeKey(a.VulnClass, a.Evidence)
+		if impact != nil {
+			// 同一处缺陷换措辞、换 intent 再报时证据文本必然不同；有历史证据时改按
+			// 位置（path:line）去重，避免同一行被登记成多条 finding。
+			if loc := impact.Introduced; loc != nil {
+				dedupeKey = "loc:" + loc.Path + ":" + fmt.Sprintf("%d", loc.Line)
+			} else if impact.Observed.Path != "" {
+				dedupeKey = "loc:" + impact.Observed.Path + ":" + fmt.Sprintf("%d", impact.Observed.Line)
+			}
 		}
 		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: pidList(a.AssetIDs), HistoryImpact: impact,
 			// 幂等键：同一任务内「漏洞类别 + 证据」相同的上报只留一条。提示词一直要求
 			// "报之前先 list_findings 查重"，但那只是纪律；重试/回放会让同一处缺陷被报两次，
-			// 报告里于是出现重复条目、覆盖度也虚高。
-			DedupeKey: findingDedupeKey(a.VulnClass, a.Evidence)}
+			// 报告里于是出现重复条目、覆盖度也虚高。有历史证据时改用位置键（见上）。
+			DedupeKey: dedupeKey}
 		var recorded *db.RecordedFinding
 		if t.findingRecorder != nil {
 			recorded, err = t.findingRecorder.Record(ctx, input, refs)
@@ -1461,9 +1487,6 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			packets = append(packets, *a.RetestPacket)
 		}
 		inlinePackets, skippedPackets := capInlinePackets(packets)
-		if impact != nil {
-			inlinePackets, skippedPackets = nil, nil
-		}
 		packetStatus, packetNote := t.saveRetestPackets(ctx, recorded.FindingID, input.AssetIDs, inlinePackets)
 		if len(skippedPackets) > 0 {
 			skippedStatus, skippedNote := packetSkipNote(ctx, skippedPackets)
@@ -1490,7 +1513,13 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			EvidenceNote   string `json:"evidence_note,omitempty"`
 			PacketStatus   string `json:"packet_status,omitempty"`
 			PacketNote     string `json:"packet_note,omitempty"`
+			PeriodStatus   string `json:"period_status,omitempty"`
 		}{RecordedFinding: recorded, EvidenceStatus: "bound", PacketStatus: packetStatus, PacketNote: packetNote}
+		if impact != nil {
+			// 回显服务端最终采纳的期末状态：模型填 open/fixed 但证据不足时会被降级为
+			// unknown，不回显会让它以为已经写进去了。
+			result.PeriodStatus = impact.PeriodStatus
+		}
 		switch {
 		case recorded.Deduped:
 			// 同一缺陷已存在：不要让它看起来像一次新的证据交接。

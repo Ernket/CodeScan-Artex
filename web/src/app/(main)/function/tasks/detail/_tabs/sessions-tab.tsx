@@ -18,6 +18,7 @@ import {
   RadioIcon,
   RotateCwIcon,
   ShieldAlertIcon,
+  ShieldCheckIcon,
   SquareIcon,
   Trash2Icon,
   UserIcon,
@@ -28,6 +29,7 @@ import {
 import { toast } from "sonner";
 
 import { ApprovalExecutionFocus, useApprovalFocus, useApprovalHistory } from "@/components/approval-execution-focus";
+import { FindingReviewDialog, retestStatusLabel, retestVerdictLabel } from "@/components/finding-review-dialog";
 import { MentionTextarea } from "@/components/mention-textarea";
 import { SideQuestionButton, SideQuestionWorkspace } from "@/components/side-question-workspace";
 import { TodoPopover } from "@/components/todo-popover";
@@ -63,6 +65,7 @@ import type {
   Session,
   SessionStatus,
   SessionTokenUsage,
+  TaskFindingRetest,
   TaskLLMResolution,
   TaskLLMResolutions,
   TaskNode,
@@ -524,6 +527,32 @@ export function SessionsTab({ taskId, canWrite = true }: { taskId: string; canWr
   // 下方的会话记录会被挤到只剩标题与输入框。折叠后记录区拿到几乎全部高度，
   // 点标题栏可展开选会话，选完自动收起。桌面端不受影响（lg 起始终展开）。
   const [listOpen, setListOpen] = React.useState(false);
+  // 漏洞复核会话：任务下的复核记录在「会话」页单独成组，点开只读查看完整过程。
+  const [taskRetests, setTaskRetests] = React.useState<TaskFindingRetest[]>([]);
+  const [review, setReview] = React.useState<TaskFindingRetest | null>(null);
+  React.useEffect(() => {
+    let live = true;
+    let timer: ReturnType<typeof setTimeout>;
+    const load = async () => {
+      try {
+        const rows = await api.taskFindingRetests(taskId);
+        if (live) setTaskRetests(rows);
+      } catch {
+        if (live) setTaskRetests([]);
+      } finally {
+        if (live) timer = setTimeout(() => void load(), 5000);
+      }
+    };
+    void load();
+    return () => {
+      live = false;
+      clearTimeout(timer);
+    };
+  }, [taskId]);
+  // 列表轮询到复核结束后，同步对话框里的状态与结论。
+  React.useEffect(() => {
+    setReview((current) => (current ? (taskRetests.find((item) => item.id === current.id) ?? current) : null));
+  }, [taskRetests]);
   // Per-session lazily-loaded caches, keyed by session_key (main | plan | intent:<id>).
   const [store, setStore] = React.useState<SessionStore>({});
   // Worker sessions derived from exploration intents (paged past the old 300 cap).
@@ -1733,6 +1762,46 @@ export function SessionsTab({ taskId, canWrite = true }: { taskId: string; canWr
                   </div>
                 );
               })}
+              {taskRetests.length > 0 && (
+                <div className="flex flex-col gap-0.5">
+                  <div className="flex items-center gap-1.5 px-2 py-1 text-xs font-medium text-muted-foreground">
+                    <ShieldCheckIcon className="size-3.5" />
+                    漏洞复核
+                    <span className="tabular-nums">{taskRetests.length}</span>
+                  </div>
+                  {taskRetests.map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => setReview(item)}
+                      title={`查看复核会话：${item.finding_name}`}
+                      className={cn(
+                        "flex w-full min-w-0 items-start gap-2 rounded-md px-2 py-1.5 text-left",
+                        "hover:bg-accent/60 focus-visible:bg-accent/60 focus-visible:outline-none",
+                      )}
+                    >
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate text-xs font-medium">{item.finding_name}</span>
+                        <span className="text-muted-foreground mt-0.5 block truncate text-[10px]">
+                          {new Date(item.finished_at || item.started_at || item.created_at).toLocaleString("zh-CN")}
+                        </span>
+                      </span>
+                      <Badge
+                        variant={
+                          item.verdict === "confirmed"
+                            ? "destructive"
+                            : item.verdict === "refuted"
+                              ? "secondary"
+                              : "outline"
+                        }
+                        className="mt-0.5 shrink-0"
+                      >
+                        {item.verdict ? retestVerdictLabel(item.verdict) : retestStatusLabel(item.status)}
+                      </Badge>
+                    </button>
+                  ))}
+                </div>
+              )}
               {mainLoaded && !workerSessions.length && (
                 <div className="px-2 py-1 text-xs text-muted-foreground">暂无运行中的 Worker 会话。</div>
               )}
@@ -2228,6 +2297,8 @@ export function SessionsTab({ taskId, canWrite = true }: { taskId: string; canWr
             </AlertDialogFooter>
           </AlertDialogContent>
         </AlertDialog>
+
+        <FindingReviewDialog review={review} onClose={() => setReview(null)} />
       </div>
     </TooltipProvider>
   );

@@ -43,6 +43,7 @@ import type {
   FindingQuery,
   FindingRawPacket,
   FindingRetest,
+  TaskFindingRetest,
   FindingStats,
   FindingStatus,
   FindingsPage,
@@ -112,6 +113,8 @@ import type {
   Permissions,
   TaskUpload,
   GithubHistoryCommitPage,
+  GithubHistoryRangePreview,
+  HistoryWindow,
   ImportGithubResult,
   TaskDependency,
   TaskDependencyList,
@@ -364,10 +367,16 @@ export const api = {
       body: JSON.stringify({ repo_url: repoUrl, ref, cursor }),
       signal,
     }),
-  importFromGithub: (repoUrl: string, ref?: string, confirmLarge?: boolean, signal?: AbortSignal, historySelection?: string[]) =>
+  githubHistoryRange: (repoUrl: string, ref: string, range: HistoryWindow, signal?: AbortSignal) =>
+    http<GithubHistoryRangePreview>("/tasks/import/github/commits", {
+      method: "POST",
+      body: JSON.stringify({ repo_url: repoUrl, ref, history_range: range }),
+      signal,
+    }),
+  importFromGithub: (repoUrl: string, ref?: string, confirmLarge?: boolean, signal?: AbortSignal, historySelection?: string[], range?: { window: HistoryWindow; proof: string }) =>
     http<ImportGithubResult>("/tasks/import/github", {
       method: "POST",
-      body: JSON.stringify({ repo_url: repoUrl, ref: ref ?? "", confirm_large: confirmLarge ?? false, history_selection: historySelection, authorized: historySelection ? true : undefined }),
+      body: JSON.stringify({ repo_url: repoUrl, ref: ref ?? "", confirm_large: confirmLarge ?? false, history_selection: historySelection, history_range: range?.window, history_range_proof: range?.proof, authorized: historySelection || range ? true : undefined }),
       signal,
     }),
   // taskUpload 轮询一次导入状态。注意路径是 task-uploads 而不是 tasks/uploads：
@@ -952,6 +961,8 @@ export const api = {
     ),
   activeFindingRetests: () =>
     get<{ retests: ActiveFindingRetest[] }>("/exploration/findings/retests/active").then((r) => arr(r.retests)),
+  taskFindingRetests: (taskId: string) =>
+    get<{ retests: TaskFindingRetest[] }>(`/tasks/${encodeURIComponent(taskId)}/retests`).then((r) => arr(r.retests)),
   startFindingRetest: (id: string, notes: string) =>
     post<{ retest: FindingRetest; created: boolean }>(`/exploration/findings/${encodeURIComponent(id)}/retests`, {
       notes,

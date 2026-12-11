@@ -134,17 +134,44 @@ func wrTool(name, desc string, schema map[string]any, run func(context.Context, 
 	})
 }
 
+// taskIDArg accepts both the numeric id models naturally emit and the string form
+// used by existing callers. The tool schemas deliberately omit the type keyword so
+// the SDK validator does not reject one of the two forms before it reaches here.
+type taskIDArg string
+
+func (t *taskIDArg) UnmarshalJSON(b []byte) error {
+	s := strings.TrimSpace(string(b))
+	if s == "" || s == "null" {
+		*t = ""
+		return nil
+	}
+	if s[0] == '"' {
+		var v string
+		if err := json.Unmarshal(b, &v); err != nil {
+			return err
+		}
+		*t = taskIDArg(strings.TrimSpace(v))
+		return nil
+	}
+	var n json.Number
+	if err := json.Unmarshal(b, &n); err != nil {
+		return err
+	}
+	*t = taskIDArg(n.String())
+	return nil
+}
+
 // delegateToTask resolves the `task_id` in the input, builds a ToolSet bound to
 // that task's store, strips task_id, and calls the chosen per-task tool — so the
 // cross-task read reuses the exact in-task logic against another task.
 func (s *Server) delegateToTask(ctx context.Context, name string, in json.RawMessage, pick func(*agent.ToolSet) actool.CoreTool) (actool.Result, error) {
 	var head struct {
-		TaskID string `json:"task_id"`
+		TaskID taskIDArg `json:"task_id"`
 	}
 	if res, ok := agent.DecodeToolArgs(name, in, &head); !ok {
 		return res, nil
 	}
-	taskID := strings.TrimSpace(head.TaskID)
+	taskID := strings.TrimSpace(string(head.TaskID))
 	if taskID == "" {
 		return actool.Errorf("task_id 为必填"), nil
 	}
@@ -328,28 +355,29 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 
 func (s *Server) toolPauseTask() actool.CoreTool {
 	return wrTool("pause_task", "暂停指定任务(停止其 planner/worker 循环)。",
-		objSchema(map[string]any{"task_id": strParam("要暂停的任务 id")}, "task_id"),
+		objSchema(map[string]any{"task_id": map[string]any{"description": "任务 id（数字或数字字符串）"}}, "task_id"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
-				TaskID string `json:"task_id"`
+				TaskID taskIDArg `json:"task_id"`
 			}
 			if res, ok := agent.DecodeToolArgs("pause_task", in, &a); !ok {
 				return res, nil
 			}
-			t, ok := s.m.Task(a.TaskID)
+			taskID := strings.TrimSpace(string(a.TaskID))
+			t, ok := s.m.Task(taskID)
 			if !ok {
-				return actool.Errorf("task 不存在: " + a.TaskID), nil
+				return actool.Errorf("task 不存在: " + taskID), nil
 			}
 			if _, err := s.applyTaskControlWithCause(t, "pause", agent.AbortPausedByOrchestrator); err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
-			return actool.Text("task paused: " + a.TaskID), nil
+			return actool.Text("task paused: " + taskID), nil
 		})
 }
 
 func (s *Server) toolGetTaskGraph() actool.CoreTool {
 	return roTool("get_task_graph", "读指定任务的探索图总览(同 graph_overview：资产计数/frontier/发现/覆盖等)，用 task_id 指定任务。",
-		objSchema(map[string]any{"task_id": strParam("任务 id")}, "task_id"),
+		objSchema(map[string]any{"task_id": map[string]any{"description": "任务 id（数字或数字字符串）"}}, "task_id"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			return s.delegateToTask(ctx, "get_task_graph", in, (*agent.ToolSet).GraphOverviewTool)
 		})
@@ -357,7 +385,7 @@ func (s *Server) toolGetTaskGraph() actool.CoreTool {
 
 func (s *Server) toolListTaskFindings() actool.CoreTool {
 	return roTool("list_task_findings", "读指定任务的确认漏洞(含 flag/PoC；每条带 id/task_id/intent_id/vulnclass/severity/摘要/状态)，用 task_id 指定任务。",
-		objSchema(map[string]any{"task_id": strParam("任务 id")}, "task_id"),
+		objSchema(map[string]any{"task_id": map[string]any{"description": "任务 id（数字或数字字符串）"}}, "task_id"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			return s.delegateToTask(ctx, "list_task_findings", in, (*agent.ToolSet).ListFindingsTool)
 		})
@@ -367,7 +395,7 @@ func (s *Server) toolAddHint() actool.CoreTool {
 	return wrTool("add_task_hint", "给指定任务注入战略提示(该任务的 planner 下轮生成意图时会读到)。\n"+
 		"★优先批量：多条提示放进 hints 数组一次提交（返回 ids 数组，与 hints 等长同序，失败项 id=0）；单条则省略 hints 直接给顶层 text。",
 		objSchema(map[string]any{
-			"task_id":      strParam("任务 id"),
+			"task_id":      map[string]any{"description": "任务 id（数字或数字字符串）"},
 			"hints":        map[string]any{"type": "array", "description": "【优先用这个】提示数组，每个元素字段同顶层（text/asset_ids/traffic_refs）。", "items": objSchema(map[string]any{"text": strParam("提示内容"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}}, "traffic_refs": agent.HintTrafficSchema()})},
 			"text":         strParam("[单条] 提示内容"),
 			"traffic_refs": agent.HintTrafficSchema(),
@@ -382,7 +410,7 @@ func (s *Server) toolGetWorkerTrace() actool.CoreTool {
 	return roTool("get_task_worker_trace",
 		"看指定任务里某个 work(意图)的执行过程：get_task_worker_trace(task_id, intent_id) 看步骤摘要；再带 step_ids=[...] 取那几步完整内容(一次最多 5 个,多传只返回前 5 个)。",
 		objSchema(map[string]any{
-			"task_id":   strParam("任务 id"),
+			"task_id":   map[string]any{"description": "任务 id（数字或数字字符串）"},
 			"intent_id": map[string]any{"type": "integer", "description": "意图 id(该任务里的 work)"},
 			"step_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "可选：要取完整内容的步骤 id(一次最多 5 个,多传只返回前 5 个,其余在 omitted_step_ids 里列出)"},
 		}, "task_id", "intent_id"),
@@ -393,7 +421,7 @@ func (s *Server) toolGetWorkerTrace() actool.CoreTool {
 
 func (s *Server) toolListWorkerTraces() actool.CoreTool {
 	return roTool("list_task_worker_traces", "列出指定任务里跑过哪些 work(意图) + 各自步数，用于发现哪些 work 值得翻看(再用 get_task_worker_trace)。",
-		objSchema(map[string]any{"task_id": strParam("任务 id")}, "task_id"),
+		objSchema(map[string]any{"task_id": map[string]any{"description": "任务 id（数字或数字字符串）"}}, "task_id"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			return s.delegateToTask(ctx, "list_task_worker_traces", in, (*agent.ToolSet).ListWorkerTracesTool)
 		})
@@ -401,7 +429,7 @@ func (s *Server) toolListWorkerTraces() actool.CoreTool {
 
 func (s *Server) toolSearchWorkerTraces() actool.CoreTool {
 	return roTool("search_task_worker_traces", "在指定任务里按关键字搜索所有 work 的执行过程(返回命中步骤摘要 + intent_id)。",
-		objSchema(map[string]any{"task_id": strParam("任务 id"), "q": strParam("搜索关键字")}, "task_id", "q"),
+		objSchema(map[string]any{"task_id": map[string]any{"description": "任务 id（数字或数字字符串）"}, "q": strParam("搜索关键字")}, "task_id", "q"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			return s.delegateToTask(ctx, "search_task_worker_traces", in, (*agent.ToolSet).SearchWorkerTracesTool)
 		})
@@ -411,7 +439,7 @@ func (s *Server) toolGetTaskNodeDetail() actool.CoreTool {
 	return roTool("get_task_node_detail",
 		"读指定任务里某个探索图节点的完整内容(发现/事实/意图/目标：摘要 + 详情/证据/PoC)。id 为探索节点 id(如 report_finding 返回、或 list_task_findings 里的 id)。写漏洞报告前用它取该漏洞的完整证据。",
 		objSchema(map[string]any{
-			"task_id": strParam("任务 id"),
+			"task_id": map[string]any{"description": "任务 id（数字或数字字符串）"},
 			"id":      map[string]any{"type": "integer", "description": "探索图节点 id(非资产 id)"},
 		}, "task_id", "id"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {

@@ -504,7 +504,11 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 	// Only the first turn executes a historical retest. Follow-up conversation
 	// turns may explain the sealed result; the result tool refuses to overwrite it.
 	finishStatus, finishReason := "failed", "复测未能启动"
-	if c.AgentKey == db.FindingRetestAgentKey {
+	// 自动复核（finding_reviewer）与手动复核（retester）共用同一套"会话跑完必须封存"
+	// 的语义。漏掉 finding_reviewer 的后果比手动那条更严重：自动复核由平台在后台发起，
+	// 没人会盯着它，一条跑挂了就永远停在 pending——前端一直显示"复核中"，而
+	// idx_finding_retests_active 还会把这个漏洞后续所有复核（含人工）全堵死。
+	if c.AgentKey == db.FindingRetestAgentKey || c.AgentKey == db.FindingReviewAgentKey {
 		// Read without the run cancellation so an immediate stop still seals pending.
 		r, err := s.m.pg.FindingRetestForConversation(context.Background(), c.ID)
 		if err != nil {

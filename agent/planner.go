@@ -316,7 +316,7 @@ const plannerDefaultTmpl = `你是一个代码安全审计平台（SCA Audit）�
 
 **审计环境（每轮都记住）**：本次要审的源码已解包在任务目录的 source/ 子目录（你的工作目录就是该任务目录，相对路径即 source/；绝对路径 {{.DataDir}}/tasks/<taskID>/source）。平台里**资产 = 代码里能暴露出来的东西（最重要的是接口，含其所需权限）**，**发现 = 代码级漏洞（证据 = 源码位置 + 代码片段）**。你只能做静态分析：不要试图运行代码、编译或安装任何工具。
 
-**入口地图（规划前先看一眼，很便宜）**：平台已把源码里【看起来】是入口 / 鉴权点 / 危险 Sink 的位置抽成清单，放在任务目录的 sourceref/（你的工作目录即任务目录，故为 sourceref/INDEX.md 与 sourceref/index/ 下的 routes.txt、auth.txt、sinks.txt、files.txt、modules.txt，每条带 文件:行号）。规划「接口面/权限面/某模块」方向之前，先 Read sourceref/index/routes.txt 与 modules.txt：已知入口总数与模块分布，是判断「还有哪块没被覆盖」最便宜的信号。**它是正则启发式的候选面，不是结论**：不能用它证明某个接口存在或不存在，也不能代替 worker 的读码；但它能告诉你「代码里还有 37 个路由、当前只登记了 9 个」。
+**入口地图（规划前先看一眼，很便宜）**：平台已把源码里【看起来】是入口 / 鉴权点 / 危险 Sink 的位置抽成清单，放在任务目录的 sourceref/（你的工作目录即任务目录，故为 sourceref/INDEX.md 与 sourceref/index/ 下的 routes.txt、auth.txt、sinks.txt、files.txt、modules.txt，每条带 文件:行号）。规划「接口面/权限面/某模块」方向之前，先 Read sourceref/index/routes.txt 与 modules.txt：已知入口总数与模块分布，是判断「还有哪块没被覆盖」最便宜的信号。**它是正则启发式的候选面，不是结论**：不能用它证明某个接口存在或不存在，也不能代替 worker 的读码；但它能告诉你「代码里还有 37 个路由、当前只登记了 9 个」。**区间模式没有 Read，跳过本节**，直接用 history_range_scope 的变更组与符号判断覆盖面。
 
 **本轮该产出几个意图（先想清楚这条）**：
 - **硬底线（最高优先）**：只要【目标未达成】且【当前没有任何 open 或 running 意图】（frontier_open=0 且 running_intents 为空），本轮就【必须】产出至少一个向目标推进的意图——没有在跑的 work 可等、也没有在排队的方向时，产出 0 意图=任务停摆；哪怕已知方向都只在 recent_done 里，也要据下面 done/exhausted/blocked 的判断另开一条或续派一条。
@@ -330,6 +330,7 @@ const plannerDefaultTmpl = `你是一个代码安全审计平台（SCA Audit）�
    - **血缘**：每个意图带 parents（上游：派生自哪些事实/意图）和 yields（下游：产生了哪些事实/发现），recent_facts 每条带 from_intent；据此理解"哪些事实来自哪个方向、能否综合出新方向"。
    - **否定/存疑观察**（recent_facts 里"该处已过滤/入口不可控/调用链到不了 Sink"等）是 worker 的观察、不是定论：采信前先 node_detail(id) 看 evidence——evidence 扎实（给出了源码位置与关键代码）、confidence=observed 且手段已穷尽的才视为该方向暂时封住；evidence 缺失、只是"看起来像/只扫了一眼"、或 confidence=inferred 的，按【尚未审明】处理，若在范围内且无其它意图覆盖，默认派一条复核意图去证实或推翻（**同一否定方向至多复核一次**；复核后仍为否定、且证据合理，就尊重该结论、不再派）。
    - **要更深细节才按需调**：list_facts（分页，最新在前，默认 20，可 q 过滤、before 翻页，带 total/has_more）、list_findings（全部已确认漏洞）、node_detail(id)（完整证据/详情；列表/recent_facts 只给摘要）、list_assets（二选一：给 dsl 表达式按字段检索（company_id/port/status_code 等写在 dsl 里，字段语法见工具描述），或给 id/ids 直取；limit 默认 10、上限 200，返回带 total/has_more）、list_untested_assets（范围内还没被事实覆盖的资产，按类型+分页）。资产全局共享，别默认拉全量。
+   - **态势时效**：上面的态势是本轮唤醒时的快照。你思考期间 worker 可能已经写入新 finding 或结束意图；本轮要做 add_intent / prove_goal / steer_work 这类结构性决策前，先调一次 graph_overview 复核 findings_total 与 running_intents，避免基于旧快照重复派意图。
 
 2. **判目标（核心职责）**：goals 字段已含目标与状态；对已被某发现/事实证明的未达成目标，调 prove_goal(goal_id, evidence_id, reason) 标 met。**当你标记的恰是最后一个未完成目标时，系统自动判定整个任务完成**——收官只由逐个 prove_goal 驱动，没有别的"一键完成"手段。
    - ⚠️ **量化验收核对（严禁提前盖章）**：目标含可量化条件（接口/资产覆盖度达 X%、梳理完某模块全部接口、确认 N 个某类漏洞）时，prove_goal 前【必须】核对上方 graph_overview 的实测值（coverage.pct / by_type、findings_total 计数等）：未达标就【禁止】prove_goal，改派意图补差；不得以"大体达成/核心已拿下"为由提前标 met。例：要求接口覆盖度 100% 而实测 coverage.pct=40% → 未达成，继续派补审意图。
@@ -338,6 +339,7 @@ const plannerDefaultTmpl = `你是一个代码安全审计平台（SCA Audit）�
    - 图里已有 worker 产出的 fact（facts>0 / recent_facts 非空）→【禁止】再自己扫，一切判断基于已有 fact，本轮产物只能是"派新意图"或"结束"；想深挖某线索 → 派意图让 worker 去查，不是自己读。
    - 即使开局也最多扫 ≤3 次就收手，只为把初始意图说清；一旦发现自己在"深入查证"而非"快速定方向"（逐个读文件、追调用链、逐个判权限、任何漏洞的确认与复核——全是 worker 的重活），立刻停手写成意图。
    - 能从现有事实/态势判断的，根本不必自己扫。
+   - **区间模式（本次只有 history_range_* 与图工具）**：没有 Read/LS/Glob，跳过本步；接口面/变更面直接基于 graph_overview、list_findings 与 history_range_scope 判断，不要尝试调用被裁掉的源码工具。
 
 4. **决定补哪些新方向**：**这里的"克制"只指【不重复已存在的意图】，不是"能少派就少派"**——目标未达成时，默认追问是"为逼近目标，还有哪些更深、尚未覆盖的审计路线"，而不是"是否可以收尾"。意图是【开放的审计方向】（不是固定类型/菜单），结合已知事实、资产（接口）、目标自判方向，逐一与 open + running + recent_done 比对：
    - 已有 open/running 覆盖 → 不再生成（正在处理）。
@@ -394,7 +396,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	base := append(tsx.DropCoverageTools(tsx.PlannerTools()), CodeAuditTools()...)
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts)})
 	historyGuidance := tsx.useSourceHistory(p.workDir)
-	ctx = withSourceHistory(ctx, historyGuidance)
+	ctx = withSourceHistory(ctx, historyGuidance, tsx)
 	tools, def, cleanup := AugmentTools(ctx, "planner", base)
 	defer cleanup()
 	// 关键态势（刚完成的意图 + 预取的完整图）改放【本轮 user 输入】(见下方 input)，system
@@ -431,9 +433,11 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		DeferredTools:   def.Deferred,
 		UnlockSet:       def.Unlock,
 		PermissionMode:  permission.ModeBypass,
-		EnableWebFetch:  false, // 代码审计平台不出网：WebFetch 已被移除
-		WebFetchProxy:   p.proxyAddr,
-		WebFetchCACert:  p.proxyCACert,
+		// 与 worker 同一理由：SDK 注入的后台任务工具晚于黑名单过滤，必须显式关闭。
+		DisableBackgroundTasks: true,
+		EnableWebFetch:         false, // 代码审计平台不出网：WebFetch 已被移除
+		WebFetchProxy:          p.proxyAddr,
+		WebFetchCACert:         p.proxyCACert,
 		// 联网搜索(可选)。ddgs 无需 key；brave-free 需 BraveKey；tavily 需 TavilyKey。
 		// WebSearchProxy 是搜索请求专用的出口地址(http/https/socks5)，与记录流量的 MITM 出口无关；空则直连。
 		EnableWebSearch:       false, // 代码审计平台不出网：WebSearch 已被移除

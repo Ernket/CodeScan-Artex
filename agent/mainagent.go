@@ -128,7 +128,7 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 	base := append(tsx.DropCoverageTools(tsx.MainAgentTools()), CodeAuditTools()...)
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts)})
 	historyGuidance := tsx.useSourceHistory(m.workDir)
-	ctx = withSourceHistory(ctx, historyGuidance)
+	ctx = withSourceHistory(ctx, historyGuidance, tsx)
 	tools, def, cleanup := AugmentTools(ctx, "mainagent", base)
 	defer cleanup()
 	// 本任务的工作目录 <workDir>/tasks/<taskID>，先建好。
@@ -143,9 +143,11 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 		DeferredTools:   def.Deferred,
 		UnlockSet:       def.Unlock,
 		PermissionMode:  permission.ModeBypass,
-		EnableWebFetch:  false, // 代码审计平台不出网：WebFetch 已被移除
-		WebFetchProxy:   m.proxyAddr,
-		WebFetchCACert:  m.proxyCACert,
+		// 与 worker 同一理由：SDK 注入的后台任务工具晚于黑名单过滤，必须显式关闭。
+		DisableBackgroundTasks: true,
+		EnableWebFetch:         false, // 代码审计平台不出网：WebFetch 已被移除
+		WebFetchProxy:          m.proxyAddr,
+		WebFetchCACert:         m.proxyCACert,
 		// 联网搜索(可选)。ddgs 无需 key；brave-free 需 BraveKey；tavily 需 TavilyKey。
 		// WebSearchProxy 是搜索请求专用的出口地址(http/https/socks5)，与记录流量的 MITM 出口无关；空则直连。
 		EnableWebSearch:       false, // 代码审计平台不出网：WebSearch 已被移除

@@ -175,6 +175,8 @@ function FindingDetailInner() {
                   <p className="text-sm leading-relaxed whitespace-pre-wrap">{finding.summary || "（无摘要）"}</p>
                 </CardContent>
               </Card>
+              {/* 历史审计先把影响链摆在摘要后面：读结论顺序是「怎么引入 → 影响哪里 → 是否修复」。 */}
+              {finding.history_impact && <FindingVersionImpact impact={finding.history_impact} />}
               <FindingRetestPanel key={id} findingId={id} readOnly={finding.inherited} onCompleted={load} />
               <Card>
                 <CardHeader>
@@ -190,6 +192,7 @@ function FindingDetailInner() {
                   )}
                 </CardContent>
               </Card>
+              {/* 历史/区间审计同样保留流量与原始数据包：没有抓包时可在面板里人工补写复测报文。 */}
               <FindingTrafficPanel
                 key={id}
                 findingId={id}
@@ -199,7 +202,6 @@ function FindingDetailInner() {
               />
               {/* 原始数据包：完整报文 + 一键复制，方便直接粘贴复测 */}
               <FindingRawPacketPanel finding={finding} contextTask={contextTaskId || undefined} />
-              {finding.history_impact && <FindingVersionImpact impact={finding.history_impact} />}
               {/* 证据下方：详细报告(Markdown 渲染) */}
               <Card>
                 <CardHeader className="flex-row items-center justify-between">

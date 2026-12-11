@@ -191,6 +191,9 @@ func (s *Server) bindFindingTraffic(w http.ResponseWriter, r *http.Request) {
 		evidenceError(w, err)
 		return
 	}
+	// 证据变了，之前的复核结论就不再回答"现在这条漏洞还是不是这个级别"。
+	// 入队后会按证据版本判重跑（没变就直接跳过），所以这里无脑触发即可。
+	s.enqueueFindingReview(id)
 	writeJSON(w, 200, trafficSummary(out))
 }
 
@@ -238,6 +241,9 @@ func (s *Server) editFindingTraffic(w http.ResponseWriter, r *http.Request) {
 		evidenceError(w, err)
 		return
 	}
+	// 改用途/备注/顺序/删绑定都会 bump evidence_version，等同于证据变更：重新走一次
+	// 自动复核（没变版本时 HasFreshAutomaticReview 会跳过，不会白烧 token）。
+	s.enqueueFindingReview(id)
 	s.getFindingTraffic(w, r)
 }
 

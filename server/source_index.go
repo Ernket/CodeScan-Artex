@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/Autumn-27/artex/internal/sourcehistory"
 	"github.com/Autumn-27/artex/srcindex"
 )
 
@@ -51,6 +52,9 @@ func (s *Server) EnsureSourceIndex(t *Task) {
 		return
 	}
 	srcRoot := filepath.Join(s.m.dir, filepath.FromSlash(srcRel))
+	if history := readSourceHistory(filepath.Dir(srcRoot)); history != nil && history.Mode == sourcehistory.RangeMode {
+		return
+	}
 	if fi, err := os.Stat(srcRoot); err != nil || !fi.IsDir() {
 		return
 	}

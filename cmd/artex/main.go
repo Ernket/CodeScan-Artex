@@ -25,7 +25,7 @@ import (
 // version is the build version, injected at release time via
 // -ldflags "-X main.version=<tag>". Defaults to the current release so a plain
 // `go build` produces a binary that selfupdate can still compare against.
-var version = "0.3.5"
+var version = "0.3.6"
 
 const banner = `
  ___   ___   _        _    _   _  ___    ___  _____
@@ -115,6 +115,9 @@ func run() int {
 	}
 	log.Printf("[config] skill 目录: %s", skillDir)
 	srv := server.New(ctx, mgr, skillDir, *dataDir, config.BaseDir())
+	// 复核队列在内存里：重启会把排着的条目丢掉，这里补一次（有上限、跳过区间发现）。
+	// 必须在 New 之后（LLM 已按 DB/env 配好），否则复核会被前置检查逐条丢掉。
+	srv.ResumePendingFindingReviews()
 	httpSrv := &http.Server{
 		Addr:              *addr,
 		Handler:           srv.Handler(),

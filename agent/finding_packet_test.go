@@ -3,11 +3,14 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/internal/sourcehistory"
 )
 
 // reportFindingResult 拆开 report_finding 的返回文本：第一行是 node ID 契约，
@@ -145,6 +148,78 @@ func TestReportFindingSavesRetestPacket(t *testing.T) {
 	}
 	if len(p.Validation.Errors) == 0 {
 		t.Fatalf("应记录校验错误: %+v", p.Validation)
+	}
+}
+
+// TestRangeReportFindingKeepsRetestPackets 守住区间审计的报文：区间没有抓包、没有资产锚点，
+// 但 report_finding 仍应把推演报文按「未指定接口」落库，否则详情页的原始数据包永远是空的。
+func TestRangeReportFindingKeepsRetestPackets(t *testing.T) {
+	d := testDB(t)
+	defer d.Close()
+
+	task, err := d.CreateTask("区间报文上报测试", "目标", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(task.ID)
+
+	root := t.TempDir()
+	dir := filepath.Join(root, "tasks", strconv.FormatInt(task.ID, 10), sourcehistory.Dir)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tip := strings.Repeat("c", 40)
+	manifest := sourcehistory.Manifest{
+		Mode: sourcehistory.RangeMode, Tip: tip, CommitsComplete: true,
+		RangeCoverage: &sourcehistory.RangeCoverage{},
+		Commits:       []sourcehistory.Commit{{SHA: tip}},
+	}
+	bundle := sourcehistory.RangeBundle{Groups: []sourcehistory.RangeGroup{{
+		Path: "urls.py",
+		Changes: []sourcehistory.RangeChange{{
+			SHA: tip, Path: "urls.py",
+			Hunks: []sourcehistory.RangeHunk{{Lines: []sourcehistory.RangeLine{
+				{After: 1, Text: "    path('login/', views.login),"},
+			}}},
+		}},
+	}}}
+	rawManifest, _ := json.Marshal(manifest)
+	rawBundle, _ := json.Marshal(bundle)
+	for name, data := range map[string][]byte{"manifest.json": rawManifest, sourcehistory.RangeFile: rawBundle} {
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ts := NewToolSet(d.Exploration(task.ExplorationID), "worker-range")
+	ts.SetTaskID(task.ID)
+	if ts.useSourceHistory(root) == "" || !ts.rangeHistory {
+		t.Fatal("range history material was not detected")
+	}
+
+	request := "GET /login/ HTTP/1.1\r\nHost: app.example.com\r\n\r\n"
+	out := callReportFinding(t, ts, map[string]any{
+		"vulnclass": "未授权访问", "severity": "high", "summary": "login 路由未做鉴权",
+		"history_impact": map[string]any{
+			"introduced":    map[string]any{"sha": tip, "path": "urls.py", "line": 1, "side": "after"},
+			"at_end":        map[string]any{"sha": tip, "path": "urls.py", "line": 1},
+			"period_status": "open",
+		},
+		"retest_packets": []map[string]any{{
+			"raw_request":   request,
+			"grounded_refs": []string{"urls.py:1"},
+		}},
+	})
+	if out["packet_status"] != "saved" {
+		t.Fatalf("区间发现的报文应保存，实际 status=%v note=%v", out["packet_status"], out["packet_note"])
+	}
+	fid := findingIDFrom(t, out)
+	p, err := d.GetFindingPacket(fid, 0)
+	if err != nil || p == nil {
+		t.Fatalf("区间报文未按「未指定接口」落库: %v %v", err, p)
+	}
+	if p.AssetID != 0 || p.RawRequest != request || !p.Valid {
+		t.Fatalf("区间报文落库内容不符: %+v", p)
 	}
 }
 

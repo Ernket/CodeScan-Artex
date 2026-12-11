@@ -2,7 +2,7 @@
 // 未命中的一律返回安全默认（[] / {} / {ok:true}），保证任何页面都不崩。
 // 只在 NEXT_PUBLIC_MOCK=1 时经由 api.ts 的 http() 短路进入这里。
 
-import { demoHistoryCommitPage, demoSelectedHistory, demoSourceHistory, demoVersionImpact } from "./source-history";
+import { demoHistoryCommitPage, demoRangeHistory, demoRangeImpact, demoRangePreview, demoSelectedHistory, demoSourceHistory, demoVersionImpact } from "./source-history";
 
 import {
   classifyCompanyScopeLine,
@@ -76,6 +76,54 @@ const mockTaskCategories = structuredClone(D.taskCategories);
 const mockConversations = structuredClone(D.conversations);
 const mockRetests: FindingRetest[] = [];
 const mockRetestMessages: Record<number, Activity[]> = {};
+
+// ── 性能压测数据：大量漏洞复核会话 ──────────────────────────────────────────
+// 只挂在 demo 任务 t-acme-web 的漏洞上，用来观察「会话」页在内容多时的表现；
+// 全部是已结束状态，不会触发轮询或改变演示流程。
+{
+  const taskFindings = mockFindings.filter((finding) => finding.task_id === "t-acme-web");
+  const baseConversationID = mockConversations.reduce((max, item) => Math.max(max, item.id), 0);
+  const verdicts: FindingRetest["verdict"][] = ["confirmed", "refuted", "inconclusive"];
+  for (let i = 0; i < 100; i += 1) {
+    const finding = taskFindings[i % taskFindings.length];
+    if (!finding) break;
+    const findingID = D.findings.findIndex((item) => item.id === finding.id) + 1;
+    const conversationID = baseConversationID + i + 1;
+    const ts = new Date(Date.now() - (i + 1) * 3 * 60_000).toISOString();
+    const verdict = verdicts[i % verdicts.length];
+    mockConversations.unshift({
+      id: conversationID,
+      agent_key: "retester",
+      title: `复核 #${finding.id} · ${finding.name || finding.vulnclass}`,
+      pinned: false,
+      created_at: ts,
+      updated_at: ts,
+    });
+    mockRetests.push({
+      id: 9000 + i,
+      finding_id: findingID,
+      conversation_id: conversationID,
+      status: "completed",
+      verdict,
+      notes: "性能压测数据：模拟大量复核记录。",
+      summary:
+        verdict === "confirmed"
+          ? "压测复核：漏洞真实。"
+          : verdict === "refuted"
+            ? "压测复核：漏洞不成立。"
+            : "压测复核：无法确认。",
+      evidence: "",
+      error: "",
+      created_at: ts,
+      started_at: ts,
+      finished_at: ts,
+    });
+    mockRetestMessages[conversationID] = [
+      { seq: 1, worker: "retester", ts, kind: "user", summary: `请复核漏洞 #${finding.id}`, detail: "" },
+      { seq: 2, worker: "retester", ts, kind: "text", summary: "压测复核记录：演示环境未执行真实验证。", detail: "" },
+    ];
+  }
+}
 
 // ── 关联流量证据(finding traffic) ─────────────────────────────────────────────
 // 后端把请求/响应快照独立存到 evidence 表,前端详情页用 FindingTrafficPanel 展示。
@@ -308,6 +356,28 @@ function stopMockRetest(conversationID: number) {
   }
 }
 const mockIntents = structuredClone(D.intents);
+
+// ── 性能压测数据：大量 Worker 会话 ──────────────────────────────────────────
+// 会话页的 Worker 列表由意图派生，这里压到 340 条（首屏 300，其余走「加载更早」），
+// 用来看长列表的渲染与切换开销。
+// id 必须跟后端一致是数字自增 id：前端按 Number(id) 排序、用最小 id 当翻页游标，
+// 非数字 id 会让「加载更早」直接 return。
+{
+  const template = mockIntents.find((node) => node.type === "intent");
+  if (template) {
+    for (let i = 0; i < 340; i += 1) {
+      const seq = i + 1;
+      mockIntents.unshift({
+        ...structuredClone(template),
+        id: String(900_000 + seq), // unshift 使最终顺序为 900340…900001，倒序即最新在前
+        payload: JSON.stringify({ summary: `性能压测 Worker ${seq}：批量核对接口权限与输入校验` }),
+        priority: (i % 9) + 1,
+        state: i % 6 === 0 ? "running" : "done",
+        ts: new Date(Date.now() - seq * 90_000).toISOString(),
+      });
+    }
+  }
+}
 const mockCompanies = structuredClone(D.companies);
 const mockAssets = structuredClone(D.assets);
 const mockActivity = structuredClone(D.activity);
@@ -1178,11 +1248,16 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   // 走 http() 的请求会被这里拦下，未命中的一律返回 {}，界面会卡在既不是 loading
   // 也不是失败的中间态，所以这两条必须显式实现。
   if (path === "/tasks/import/github/commits" && m === "POST") {
+    const range = b.history_range as { from?: string; to?: string } | undefined;
+    if (range?.from && range.to) return demoRangePreview({ from: range.from, to: range.to });
     return demoHistoryCommitPage(String(b.cursor ?? ""));
   }
   if (path === "/tasks/import/github" && m === "POST") {
     const window = b.history as { from?: string; to?: string } | undefined;
-    historyUpload = Array.isArray(b.history_selection)
+    const range = b.history_range as { from?: string; to?: string } | undefined;
+    historyUpload = range?.from && range.to
+      ? demoRangeHistory({ from: range.from, to: range.to }, String(b.ref || "main"))
+      : Array.isArray(b.history_selection)
       ? demoSelectedHistory(b.history_selection.map(String), String(b.repo_url || "https://github.com/demo/repo"), String(b.ref ?? ""))
       : window?.from && window.to ? demoSourceHistory({ from: window.from, to: window.to }, String(b.ref || "main")) : undefined;
     return {
@@ -1204,7 +1279,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       origin: "github",
       state: "ready",
       source_url: "https://github.com/demo/repo",
-      resolved_commit: historyUpload?.head ?? "abc1234def5678abc1234def5678abc1234def56",
+      resolved_commit: historyUpload?.tip ?? historyUpload?.head ?? "abc1234def5678abc1234def5678abc1234def56",
       source_history: historyUpload,
       file_count: 128,
       total_bytes: 2_400_000,
@@ -1343,7 +1418,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       source_path: importedHistory ? `tasks/${id}/source` : undefined,
       source_origin: importedHistory ? "github" : undefined,
       source_url: importedHistory?.repo_url,
-      source_commit: importedHistory?.head,
+      source_commit: importedHistory?.tip ?? importedHistory?.head,
       name: String(b.name ?? ""),
       category_id: category?.id,
       category_name: category?.name,
@@ -1382,6 +1457,15 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       });
     }
     for (const item of mockTasks) item.active = false;
+    if (importedHistory?.mode === "change_range" && importedHistory.tip === demoRangeImpact.at_end?.sha &&
+      importedHistory.commits.some((commit) => commit.sha === demoRangeImpact.introduced?.sha)) {
+      mockFindings.unshift({
+        id: `f-range-${id}`, task_id: id, assets: [], vulnclass: "访问控制", severity: "high", status: "pending", ts: now.toISOString(),
+        name: "工作区策略解析影响导出入口", history_impact: demoRangeImpact,
+        summary: "权限解析改动影响了未修改的导出入口；后续提交恢复工作区校验，期末已核对。",
+        evidence: "引入：src/access/policy.ts:96\n影响：src/export/WorkspaceExports.ts:42\n修复：src/access/policy.ts:108",
+      });
+    }
     mockTasks.unshift(created);
     mockActiveTask = id;
     return created;
@@ -2093,6 +2177,26 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
         })),
     };
   }
+  if (seg[0] === "tasks" && seg[2] === "retests" && m === "GET") {
+    const taskFindings = mockFindings.filter((item) => item.task_id === seg[1]);
+    const byID = new Map(
+      taskFindings.map((item) => [D.findings.findIndex((row) => row.id === item.id) + 1, item] as const),
+    );
+    return {
+      retests: structuredClone(
+        mockRetests
+          .filter((item) => byID.has(item.finding_id))
+          .map((item) => {
+            const finding = byID.get(item.finding_id)!;
+            return {
+              ...item,
+              finding_name: finding.name || finding.vulnclass || "未分类",
+              severity: finding.severity,
+            };
+          }),
+      ),
+    };
+  }
   if (seg[0] === "exploration" && seg[1] === "findings" && seg[3] === "retests") {
     const finding = mockFindings.find((item) => item.id === seg[2]);
     if (!finding) throw new Error("漏洞不存在");
@@ -2325,7 +2429,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     return {
       ...f,
       finding_id: f.id,
-      history_impact: f.id === mockFindings[0]?.id ? demoVersionImpact : undefined,
+      history_impact: f.history_impact ?? (f.id === mockFindings[0]?.id ? demoVersionImpact : undefined),
       traffic_count: mockTrafficCount(f.id),
       ...(inherited ? { inherited: true, source_task_id: f.task_id } : {}),
     };
@@ -2385,7 +2489,14 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       const before = Number(q.get("before") ?? 0);
       const limit = Math.max(1, Number(q.get("limit") ?? 300));
       let list = mockIntents;
-      if (before > 0) list = list.filter((intent) => Number(intent.id.replace(/\D/g, "") || intent.id) < before);
+      if (before > 0) {
+        // 后端 intent id 是数字，用 id 当游标。demo 里的少量非数字 id（i2/i9…）
+        // 视作最老，翻页时一并带上，否则它们会永远不出现在列表里。
+        list = list.filter((intent) => {
+          const numeric = Number(intent.id.replace(/\D/g, "") || intent.id);
+          return Number.isFinite(numeric) ? numeric < before : true;
+        });
+      }
       return { items: list.slice(0, limit), has_more: list.length > limit };
     }
     return mockIntents;

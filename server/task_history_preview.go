@@ -30,6 +30,7 @@ type historyPreviewProof struct {
 	Expires int64                 `json:"expires"`
 	Page    int                   `json:"page,omitempty"`
 	Commit  *sourcehistory.Commit `json:"commit,omitempty"`
+	Range   *sourcehistory.Window `json:"range,omitempty"`
 }
 
 type historyPreviewItem struct {
@@ -58,9 +59,10 @@ func (s *Server) previewTaskHistory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		RepoURL string `json:"repo_url"`
-		Ref     string `json:"ref"`
-		Cursor  string `json:"cursor"`
+		RepoURL string                `json:"repo_url"`
+		Ref     string                `json:"ref"`
+		Cursor  string                `json:"cursor"`
+		Range   *sourcehistory.Window `json:"history_range"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
 		writeErr(w, 400, "请求格式不正确")
@@ -86,6 +88,30 @@ func (s *Server) previewTaskHistory(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	client := s.githubClient()
 	proof := historyPreviewProof{Repo: spec.WebURL(), Ref: spec.Ref, Page: 1, Expires: time.Now().Add(historyPreviewTTL).Unix()}
+	if req.Range != nil {
+		if _, _, err := req.Range.Bounds(); err != nil || req.Cursor != "" {
+			writeErr(w, 400, "请选择最多 90 天的有效 UTC 日期区间")
+			return
+		}
+		head, err := client.ResolveHistoryBranch(ctx, spec)
+		if err != nil {
+			writeErr(w, statusForImportError(err), importGithubMessage(err))
+			return
+		}
+		selection, err := client.ListHistoryRange(ctx, spec, head, *req.Range)
+		if err != nil {
+			writeErr(w, historyRangeErrorStatus(err), importGithubMessage(err))
+			return
+		}
+		proof.Head, proof.Range, proof.Page = head, req.Range, 0
+		items := make([]historyPreviewItem, 0, len(selection.Commits))
+		for _, row := range selection.Commits {
+			items = append(items, historyPreviewItem{SHA: row.Commit.SHA, Date: row.Commit.Date, Title: row.Title})
+		}
+		writeJSON(w, 200, map[string]any{"items": items, "baseline": selection.Baseline, "tip": items[len(items)-1].SHA,
+			"head": head, "proof": s.signHistoryProof(proof), "selection_limit": githubsrc.HistoryRangeLimit})
+		return
+	}
 	if req.Cursor == "" {
 		proof.Head, err = client.ResolveHistoryBranch(ctx, spec)
 		if err != nil {
@@ -94,7 +120,7 @@ func (s *Server) previewTaskHistory(w http.ResponseWriter, r *http.Request) {
 		}
 	} else {
 		proof, err = s.readHistoryProof(spec, req.Cursor)
-		if err != nil || proof.Page < 2 || proof.Commit != nil {
+		if err != nil || proof.Page < 2 || proof.Commit != nil || proof.Range != nil {
 			writeErr(w, 400, errHistoryPreview.Error())
 			return
 		}
@@ -119,6 +145,24 @@ func (s *Server) previewTaskHistory(w http.ResponseWriter, r *http.Request) {
 		cursor = s.signHistoryProof(proof)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items, "next_cursor": cursor, "selection_limit": githubsrc.HistoryCommitLimit})
+}
+
+func historyRangeErrorStatus(err error) int {
+	switch {
+	case errors.Is(err, githubsrc.ErrHistoryRangeEmpty), errors.Is(err, githubsrc.ErrHistoryRangeLimit),
+		errors.Is(err, githubsrc.ErrHistoryRangeDepth), errors.Is(err, githubsrc.ErrHistoryRangeOrder):
+		return 400
+	default:
+		return statusForImportError(err)
+	}
+}
+
+func (s *Server) verifyRangeProof(spec githubsrc.Spec, window sourcehistory.Window, token string) (string, error) {
+	proof, err := s.readHistoryProof(spec, token)
+	if err != nil || proof.Page != 0 || proof.Commit != nil || proof.Range == nil || *proof.Range != window {
+		return "", errHistoryPreview
+	}
+	return proof.Head, nil
 }
 
 func (s *Server) historyProofMAC(payload string) []byte {
@@ -161,7 +205,7 @@ func (s *Server) verifyHistorySelection(spec githubsrc.Spec, tokens []string) (s
 	seen := make(map[string]bool, len(tokens))
 	for _, token := range tokens {
 		proof, err := s.readHistoryProof(spec, token)
-		if err != nil || proof.Page != 0 || proof.Commit == nil || (head != "" && proof.Head != head) {
+		if err != nil || proof.Page != 0 || proof.Commit == nil || proof.Range != nil || (head != "" && proof.Head != head) {
 			return "", nil, errHistoryPreview
 		}
 		if seen[proof.Commit.SHA] {

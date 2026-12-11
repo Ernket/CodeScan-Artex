@@ -18,6 +18,7 @@ import (
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/internal/sourcehistory"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -68,6 +69,30 @@ func (s *Server) listFindingRetests(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"retests": items})
 }
 
+// listTaskFindingRetests 列出任务下所有漏洞的复核会话，供任务「会话」页直接展示，
+// 不再要求用户先跳到对话页才能看到复核过程。
+func (s *Server) listTaskFindingRetests(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	if _, ok := s.m.Task(r.PathValue("id")); !ok {
+		writeErr(w, 404, "task not found")
+		return
+	}
+	id, err := parseTaskID(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, 400, "bad task id")
+		return
+	}
+	items, err := pg.ListTaskFindingRetests(id, 100)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"retests": items})
+}
+
 func (s *Server) startFindingRetest(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
@@ -100,6 +125,10 @@ func (s *Server) startFindingRetest(w http.ResponseWriter, r *http.Request) {
 	}
 	if f == nil {
 		writeErr(w, 404, "finding not found")
+		return
+	}
+	if f.HistoryImpact != nil && f.HistoryImpact.Mode == sourcehistory.RangeMode {
+		writeErr(w, 409, "区间发现只按固定提交的静态证据复核，不启动通用复测")
 		return
 	}
 	a, err := pg.GetAgentByKey(db.FindingRetestAgentKey)
@@ -206,24 +235,53 @@ func (s *Server) findingRetestTools() []actool.CoreTool {
 				}
 				return jsonResult(out)
 			}),
-		wrTool("record_finding_retest_result", "为当前复核会话保存唯一结论；原漏洞证据与报告保持不变。会话成功结束且结论为 confirmed 时，系统自动把漏洞状态改为「已确认」；refuted 改为「误报」；inconclusive 保留原状态。必须提供基于源码的复核依据，无法确认时写明阻塞原因。",
+		wrTool("record_finding_retest_result",
+			"为当前复核会话保存唯一结论；原漏洞证据与报告正文保持不变。"+
+				"**自动复核**（漏洞落库后平台自动起的会话）必须额外给出 severity：verdict=confirmed 时它是复核后的等级，可以低于原报告——黑盒攻击链闭不上就该降级；"+
+				"系统随即把漏洞状态改为「已确认」并写入该等级，refuted 改为「误报」，inconclusive 保留原状态。"+
+				"人工发起的复核不接受 severity，等级只能由自动复核或人在详情页调整。"+
+				"必须提供基于源码的复核依据，无法确认时写明阻塞原因。",
 			objSchema(map[string]any{
 				"verdict":  map[string]any{"type": "string", "enum": []string{"confirmed", "refuted", "inconclusive"}},
 				"summary":  strParam("本次复核结论摘要"),
-				"evidence": strParam("Markdown：复核过的文件:行号、原证据的逐条核对结果、结论依据；无法确认则列出已检查内容和阻塞原因"),
+				"evidence": strParam("Markdown：黑盒攻击链逐段判定（入口可达/输入可控/危害可达成）、复核过的文件:行号、原证据逐条核对结果、等级理由；无法确认则列出已检查内容和阻塞原因"),
+				"severity": map[string]any{"type": "string", "enum": []string{"critical", "high", "medium", "low"},
+					"description": "复核后的等级。自动复核且 verdict=confirmed 时必填（可与原等级不同，降级常见）；verdict=refuted/inconclusive 或人工复核时省略。"},
 			}, "verdict", "summary", "evidence"), func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 				var a struct {
 					Verdict  string `json:"verdict"`
 					Summary  string `json:"summary"`
 					Evidence string `json:"evidence"`
+					Severity string `json:"severity"`
 				}
 				if err := json.Unmarshal(in, &a); err != nil {
 					return actool.Errorf(err.Error()), nil
 				}
-				if err := s.m.pg.RecordFindingRetestResult(ctx, intercept.ConvIDFromContext(ctx), a.Verdict, a.Summary, a.Evidence); err != nil {
+				convID := intercept.ConvIDFromContext(ctx)
+				// 归属与「能不能改等级」都由会话自己决定：模型传什么都改不了它是人工复核
+				// 还是自动复核。人工复核拿到 severity 就直接拒绝，避免"顺手改级"绕过
+				// 自动复核那套黑盒分级口径。
+				r, err := s.m.pg.FindingRetestForConversation(ctx, convID)
+				if err != nil {
 					return actool.Errorf(err.Error()), nil
 				}
-				return jsonResult(map[string]any{"saved": true, "verdict": a.Verdict})
+				if r == nil {
+					return actool.Errorf("当前会话未关联复核记录，请从漏洞详情发起复核"), nil
+				}
+				severity := strings.ToLower(strings.TrimSpace(a.Severity))
+				if r.Automatic {
+					if err := s.m.pg.RecordFindingReviewResult(ctx, convID, a.Verdict, a.Summary, a.Evidence, severity); err != nil {
+						return actool.Errorf(err.Error()), nil
+					}
+					return jsonResult(map[string]any{"saved": true, "verdict": a.Verdict, "severity": severity, "mode": "automatic"})
+				}
+				if severity != "" {
+					return actool.Errorf("人工复核不修改漏洞等级，请省略 severity；等级由自动复核或人在漏洞详情页调整"), nil
+				}
+				if err := s.m.pg.RecordFindingRetestResult(ctx, convID, a.Verdict, a.Summary, a.Evidence); err != nil {
+					return actool.Errorf(err.Error()), nil
+				}
+				return jsonResult(map[string]any{"saved": true, "verdict": a.Verdict, "mode": "manual"})
 			}),
 		// 复核的纠错面：报文是唯一允许复核 Agent 修订的产物。它与结论刻意分成两个工具：
 		//  1. 结论工具是「一次定死」的（拒绝第二个结论），而修订必须能反复进行；

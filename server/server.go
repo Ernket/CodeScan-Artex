@@ -36,7 +36,7 @@ import (
 // startup (which in turn gets it from -ldflags "-X main.version=<tag>").
 // Defaults to the current release so a plain `go build` still reports a
 // comparable version. Exposed to the frontend via GET /api/health.
-var BuildVersion = "0.3.5"
+var BuildVersion = "0.3.6"
 
 // Server exposes the ARTEX backend over a JSON HTTP API for the shadcn/ui
 // frontend.
@@ -80,6 +80,13 @@ type Server struct {
 	// cleared alongside chatBusy under chatMu. Aborting a run does NOT touch the P3
 	// trigger queue — the drain goroutine simply proceeds to the next queued fire.
 	chatCancel map[string]context.CancelCauseFunc
+
+	// reviewQ 是「漏洞自动复核」的串行队列（见 finding_review.go）。reviewOnce 保证
+	// 队列与消费 goroutine 只建一次；两者都懒初始化，没有任何漏洞被发现时零开销。
+	// 之所以必须串行：每条漏洞都会起一个完整 Agent 会话，并发会把 LLM 额度/限流打穿，
+	// 而失败的那批自动复核无法自动重试。
+	reviewOnce sync.Once
+	reviewQ    chan int64
 
 	// triggerQ buffers P3 trigger fires PER AGENT. A per-agent "pump" launches runs up
 	// to a concurrency limit derived from the agent's策略: serial → limit 1 (+ optional
@@ -244,6 +251,11 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		}
 		if err := s.migrateRetesterPromptPackets(); err != nil {
 			log.Printf("[retester] 报文修订提示词迁移: %v", err)
+		}
+		// 自动黑盒复核 Agent（finding_reviewer）：agent 行 + 提示词 + 工具绑定 + pua skill。
+		// 必须在 seedOrchestrationTools 之后：它依赖 tools 行已存在才能追加绑定。
+		if err := s.seedFindingReviewer(); err != nil {
+			log.Printf("[review] 自动复核 Agent 种子化: %v", err)
 		}
 		go s.evidenceStore().RunGC(s.ctx)
 		s.seedPythonInterpreter()     // 自定义脚本工具:开机检测 python 解释器入库(仅空时)
@@ -823,6 +835,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/exploration/findings/{id}/deepen", s.deepenFinding)
 	mux.HandleFunc("GET /api/exploration/findings/{id}/retests", s.listFindingRetests)
 	mux.HandleFunc("GET /api/exploration/findings/retests/active", s.listActiveFindingRetests)
+	mux.HandleFunc("GET /api/tasks/{id}/retests", s.listTaskFindingRetests)
 	mux.HandleFunc("POST /api/exploration/findings/{id}/retests", s.startFindingRetest)
 	mux.HandleFunc("PATCH /api/exploration/findings/{id}", s.patchFinding)
 	mux.HandleFunc("DELETE /api/exploration/findings/{id}", s.deleteFinding)

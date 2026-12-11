@@ -8,9 +8,17 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/Autumn-27/artex/internal/sourcehistory"
 )
 
 const FindingRetestAgentKey = "retester"
+
+// FindingReviewAgentKey 是自动黑盒复核 agent 的 key。
+//
+// 必须是下划线而不是连字符：agents.key 有 CHECK (key ~ '^[a-z][a-z0-9_]*$')，
+// "finding-reviewer" 在种子化第一条就撞约束（这也是这套功能此前根本跑不起来的原因之一）。
+const FindingReviewAgentKey = "finding_reviewer"
 
 // 复核结论。这是「漏洞复核」（静态复核）的三态判定，取代渗透时代的
 // reproduced/fixed——本平台不发起任何请求，无法做运行时复现或修复验证。
@@ -25,22 +33,48 @@ var ErrRetestNotRunning = errors.New("本次复测已结束或尚未开始，请
 // FindingRetest is an immutable historical test once its conversation turn ends.
 // Snapshot is only loaded for the agent, never sent with the history list.
 type FindingRetest struct {
-	ID             int64           `json:"id"`
-	FindingID      int64           `json:"finding_id"`
-	ConversationID *int64          `json:"conversation_id"`
-	Status         string          `json:"status"`
-	Verdict        string          `json:"verdict"`
-	Notes          string          `json:"notes"`
-	Snapshot       json.RawMessage `json:"snapshot,omitempty"`
-	Summary        string          `json:"summary"`
-	Evidence       string          `json:"evidence"`
-	Error          string          `json:"error"`
-	CreatedAt      time.Time       `json:"created_at"`
-	StartedAt      *time.Time      `json:"started_at"`
-	FinishedAt     *time.Time      `json:"finished_at"`
+	ID               int64           `json:"id"`
+	FindingID        int64           `json:"finding_id"`
+	ConversationID   *int64          `json:"conversation_id"`
+	Status           string          `json:"status"`
+	Verdict          string          `json:"verdict"`
+	Notes            string          `json:"notes"`
+	Snapshot         json.RawMessage `json:"snapshot,omitempty"`
+	Summary          string          `json:"summary"`
+	Evidence         string          `json:"evidence"`
+	Automatic        bool            `json:"automatic"`
+	OriginalSeverity string          `json:"original_severity,omitempty"`
+	ReviewedSeverity string          `json:"reviewed_severity,omitempty"`
+	Error            string          `json:"error"`
+	CreatedAt        time.Time       `json:"created_at"`
+	StartedAt        *time.Time      `json:"started_at"`
+	FinishedAt       *time.Time      `json:"finished_at"`
 }
 
-const retestCols = `id, finding_id, conversation_id, status, verdict, notes, summary, evidence, error, created_at, started_at, finished_at`
+const retestCols = `id, finding_id, conversation_id, status, verdict, notes, summary, evidence, error, created_at, started_at, finished_at,
+ automatic, COALESCE(snapshot #>> '{finding,severity}', ''), reviewed_severity`
+
+// HasFreshAutomaticReview 判断这条漏洞是否已经有一条「结论对当前证据仍然成立」的
+// 自动复核。
+//
+// 判据是**快照里的 evidence_version**，不是时间戳：复核的结论是绑在它读到的那份证据
+// 上的。证据绑定被增删改（evidence_version +1）之后，旧结论就不再回答"现在这条漏洞
+// 还是不是这个级别"，必须允许重跑；反过来，证据没变就没必要再烧一轮会话。
+//
+// 只认 pending/running 与"已落结论的 completed"：
+//   - completed 但没有 verdict（模型没存结论就被判失败）→ 不算数，允许重试；
+//   - inconclusive 也算数，避免"源码没上传"这种确定性阻塞被无限重试打穿额度。
+func (d *DB) HasFreshAutomaticReview(findingID int64) (bool, error) {
+	var fresh bool
+	err := d.QueryRow(`SELECT EXISTS (
+		SELECT 1 FROM finding_retests r JOIN findings f ON f.id = r.finding_id
+		WHERE r.finding_id=$1 AND r.automatic AND (
+			r.status IN ('pending','running')
+			OR (r.status='completed' AND r.verdict<>''
+				AND COALESCE((r.snapshot #>> '{finding,evidence_version}')::bigint, 0) = f.evidence_version)
+		))`, findingID).Scan(&fresh)
+	return fresh, err
+}
 
 // ActiveFindingRetest is the small status payload polled by the findings list.
 // Finding IDs use the same string representation as the findings API.
@@ -84,7 +118,8 @@ func (d *DB) ListActiveFindingRetests(ctx context.Context, scope FindingScope) (
 func scanRetest(row interface{ Scan(...any) error }) (*FindingRetest, error) {
 	r := &FindingRetest{}
 	err := row.Scan(&r.ID, &r.FindingID, &r.ConversationID, &r.Status, &r.Verdict, &r.Notes,
-		&r.Summary, &r.Evidence, &r.Error, &r.CreatedAt, &r.StartedAt, &r.FinishedAt)
+		&r.Summary, &r.Evidence, &r.Error, &r.CreatedAt, &r.StartedAt, &r.FinishedAt,
+		&r.Automatic, &r.OriginalSeverity, &r.ReviewedSeverity)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -95,6 +130,14 @@ func scanRetest(row interface{ Scan(...any) error }) (*FindingRetest, error) {
 // and persists the first message. A finding row lock deduplicates simultaneous
 // clicks across clients; an existing active run is returned without dispatching.
 func (d *DB) CreateFindingRetest(ctx context.Context, findingID int64, notes string) (*FindingRetest, *Conversation, bool, error) {
+	return d.createFindingRetest(ctx, findingID, notes, nil, false)
+}
+
+func (d *DB) CreateFindingReview(ctx context.Context, findingID int64, profileID *int64) (*FindingRetest, *Conversation, bool, error) {
+	return d.createFindingRetest(ctx, findingID, "", profileID, true)
+}
+
+func (d *DB) createFindingRetest(ctx context.Context, findingID int64, notes string, profileID *int64, automatic bool) (*FindingRetest, *Conversation, bool, error) {
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, nil, false, err
@@ -113,7 +156,16 @@ func (d *DB) CreateFindingRetest(ctx context.Context, findingID int64, notes str
 	if err != nil {
 		return nil, nil, false, err
 	}
-	r, err := scanRetest(tx.QueryRowContext(ctx, `SELECT `+retestCols+` FROM finding_retests WHERE finding_id=$1 AND status IN ('pending','running')`, findingID))
+	// 去重只针对**在飞**的复核（pending/running）：一个漏洞同时只能有一轮复核在跑，
+	// 人工和自动共用同一条约束（idx_finding_retests_active 也是这么建的）。
+	//
+	// 这里刻意不再匹配「已结束的 automatic 记录」。此前的写法在 automatic=true 时会把
+	// 任何一条历史自动复核都当成"已存在"返回，于是复核一旦失败（额度耗尽、服务重启、
+	// 模型没存结论），这个漏洞的自动复核就被永久封死，连人工重新发起也会被顶掉。
+	// 历史结论是否还算数由 HasFreshAutomaticReview 按证据版本判断，不由去重决定。
+	r, err := scanRetest(tx.QueryRowContext(ctx, `SELECT `+retestCols+` FROM finding_retests
+		WHERE finding_id=$1 AND status IN ('pending','running')
+		ORDER BY id DESC LIMIT 1`, findingID))
 	if err != nil {
 		return nil, nil, false, err
 	}
@@ -124,19 +176,23 @@ func (d *DB) CreateFindingRetest(ctx context.Context, findingID int64, notes str
 	if runes := []rune(title); len(runes) > 100 {
 		title = string(runes[:100])
 	}
-	c, err := scanConv(tx.QueryRowContext(ctx, `INSERT INTO conversations(agent_key,title) VALUES ($1,$2) RETURNING `+convCols,
-		FindingRetestAgentKey, fmt.Sprintf("复测 #%d · %s", findingID, title)))
+	agentKey, label := FindingRetestAgentKey, "复测"
+	if automatic {
+		agentKey, label = FindingReviewAgentKey, "自动复核"
+	}
+	c, err := scanConv(tx.QueryRowContext(ctx, `INSERT INTO conversations(agent_key,title,llm_profile_id) VALUES ($1,$2,$3) RETURNING `+convCols,
+		agentKey, fmt.Sprintf("%s #%d · %s", label, findingID, title), profileID))
 	if err != nil {
 		return nil, nil, false, err
 	}
-	r, err = scanRetest(tx.QueryRowContext(ctx, `INSERT INTO finding_retests(finding_id,conversation_id,notes,snapshot) VALUES ($1,$2,$3,$4) RETURNING `+retestCols,
-		findingID, c.ID, strings.TrimSpace(notes), snapshot))
+	r, err = scanRetest(tx.QueryRowContext(ctx, `INSERT INTO finding_retests(finding_id,conversation_id,notes,snapshot,automatic) VALUES ($1,$2,$3,$4,$5) RETURNING `+retestCols,
+		findingID, c.ID, strings.TrimSpace(notes), snapshot, automatic))
 	if err != nil {
 		return nil, nil, false, err
 	}
 	msg := r.InitialMessage()
 	_, err = tx.ExecContext(ctx, `INSERT INTO conversation_activities(conversation_id,worker,kind,summary,detail) VALUES ($1,$2,'user',$3,$4)`,
-		c.ID, FindingRetestAgentKey, fmt.Sprintf("请复测漏洞 #%d", findingID), msg)
+		c.ID, agentKey, fmt.Sprintf("%s漏洞 #%d", label, findingID), msg)
 	if err != nil {
 		return nil, nil, false, err
 	}
@@ -147,6 +203,9 @@ func (d *DB) CreateFindingRetest(ctx context.Context, findingID int64, notes str
 }
 
 func (r *FindingRetest) InitialMessage() string {
+	if r.Automatic {
+		return fmt.Sprintf("请复核漏洞 #%d。应用已加载的 PUA 方法审查原报告的证据、外部暴露面和影响分级，然后提交复核结论。", r.FindingID)
+	}
 	msg := fmt.Sprintf("请复核漏洞 #%d。先调用 get_finding_retest_context 读取本会话关联的漏洞快照（原证据、报告、锚定资产、推演报文与任务约束），再回到源码逐项核对这个漏洞是否真实成立，最后调用 record_finding_retest_result 保存结论。", r.FindingID)
 	if r.Notes != "" {
 		msg += "\n\n本次复核补充说明：\n" + r.Notes
@@ -167,6 +226,45 @@ func (d *DB) ListFindingRetests(findingID int64) ([]*FindingRetest, error) {
 			return nil, err
 		}
 		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// TaskFindingRetest 是任务维度复核会话的一行：复核本身 + 漏洞展示字段。
+// 任务「会话」页用它在不打开对话页的情况下列出该任务的漏洞复核。
+type TaskFindingRetest struct {
+	*FindingRetest
+	FindingName string `json:"finding_name"`
+	Severity    string `json:"severity"`
+}
+
+// ListTaskFindingRetests 返回任务下所有漏洞的复核会话（含已结束的），新的在前。
+func (d *DB) ListTaskFindingRetests(taskID int64, limit int) ([]*TaskFindingRetest, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	rows, err := d.Query(`SELECT r.id, r.finding_id, r.conversation_id, r.status, r.verdict, r.notes,
+		r.summary, r.evidence, r.error, r.created_at, r.started_at, r.finished_at, r.automatic,
+		COALESCE(r.snapshot #>> '{finding,severity}', ''), r.reviewed_severity,
+		COALESCE(NULLIF(f.name,''), NULLIF(f.vulnclass,''), '未分类'), f.severity
+		FROM finding_retests r JOIN findings f ON f.id = r.finding_id
+		WHERE f.task_id = $1
+		ORDER BY r.id DESC LIMIT $2`, taskID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*TaskFindingRetest{}
+	for rows.Next() {
+		r := &FindingRetest{}
+		item := &TaskFindingRetest{FindingRetest: r}
+		if err := rows.Scan(&r.ID, &r.FindingID, &r.ConversationID, &r.Status, &r.Verdict, &r.Notes,
+			&r.Summary, &r.Evidence, &r.Error, &r.CreatedAt, &r.StartedAt, &r.FinishedAt,
+			&r.Automatic, &r.OriginalSeverity, &r.ReviewedSeverity,
+			&item.FindingName, &item.Severity); err != nil {
+			return nil, err
+		}
+		out = append(out, item)
 	}
 	return out, rows.Err()
 }
@@ -204,6 +302,17 @@ func (d *DB) StartFindingRetest(ctx context.Context, id int64) (bool, error) {
 // RecordFindingRetestResult never accepts a finding ID: ownership comes from the
 // runtime conversation. Identical retries are safe; a second verdict is refused.
 func (d *DB) RecordFindingRetestResult(ctx context.Context, conversationID int64, verdict, summary, evidence string) error {
+	return d.recordFindingRetestResult(ctx, conversationID, verdict, summary, evidence, "", false)
+}
+
+func (d *DB) RecordFindingReviewResult(ctx context.Context, conversationID int64, verdict, summary, evidence, severity string) error {
+	if (verdict == VerdictConfirmed && !ValidSeverity(severity)) || (verdict != VerdictConfirmed && severity != "") {
+		return errors.New("已确认的漏洞必须给出有效等级，其他结论须省略等级")
+	}
+	return d.recordFindingRetestResult(ctx, conversationID, verdict, summary, evidence, severity, true)
+}
+
+func (d *DB) recordFindingRetestResult(ctx context.Context, conversationID int64, verdict, summary, evidence, severity string, automatic bool) error {
 	if verdict != VerdictConfirmed && verdict != VerdictRefuted && verdict != VerdictInconclusive {
 		return errors.New("verdict 必须为 confirmed / refuted / inconclusive")
 	}
@@ -214,8 +323,10 @@ func (d *DB) RecordFindingRetestResult(ctx context.Context, conversationID int64
 	if len(summary) > 16000 || len(evidence) > 128000 {
 		return errors.New("复测结论过长（summary ≤ 16KB，evidence ≤ 128KB）")
 	}
-	res, err := d.ExecContext(ctx, `UPDATE finding_retests SET verdict=$2,summary=$3,evidence=$4
-	WHERE conversation_id=$1 AND status='running' AND (verdict='' OR (verdict=$2 AND summary=$3 AND evidence=$4))`, conversationID, verdict, summary, evidence)
+	res, err := d.ExecContext(ctx, `UPDATE finding_retests SET verdict=$2,summary=$3,evidence=$4,reviewed_severity=$5
+	WHERE conversation_id=$1 AND status='running' AND automatic=$6
+	AND (verdict='' OR (verdict=$2 AND summary=$3 AND evidence=$4 AND reviewed_severity=$5))`,
+		conversationID, verdict, summary, evidence, severity, automatic)
 	if err != nil {
 		return err
 	}
@@ -249,11 +360,13 @@ func (d *DB) FinishFindingRetest(id int64, status, reason string) error {
 	if err != nil {
 		return err
 	}
-	var finalStatus, verdict string
+	var finalStatus, verdict, severity string
+	var automatic bool
 	err = tx.QueryRow(`UPDATE finding_retests SET
 	status=CASE WHEN $2='completed' AND verdict='' THEN 'failed' ELSE $2 END,
 	error=CASE WHEN $2='completed' AND verdict='' THEN 'Agent 未保存复测结论，请查看会话后重新复测' ELSE $3 END,
-	finished_at=now() WHERE id=$1 AND status IN ('pending','running') RETURNING status,verdict`, id, status, reason).Scan(&finalStatus, &verdict)
+	finished_at=now() WHERE id=$1 AND status IN ('pending','running') RETURNING status,verdict,automatic,reviewed_severity`,
+		id, status, reason).Scan(&finalStatus, &verdict, &automatic, &severity)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil // A replay must not overwrite a later manual triage decision.
 	}
@@ -271,6 +384,30 @@ func (d *DB) FinishFindingRetest(id int64, status, reason string) error {
 			triage = FindingFalsePositive
 		}
 		if triage != "" {
+			if automatic {
+				var current bool
+				if err := tx.QueryRow(`SELECT
+					f.status = (r.snapshot #>> '{finding,status}') AND
+					f.severity = (r.snapshot #>> '{finding,severity}') AND
+					to_jsonb(f) -> 'task_id' = r.snapshot #> '{finding,task_id}' AND
+					to_jsonb(f) -> 'evidence_version' = r.snapshot #> '{finding,evidence_version}'
+					FROM findings f JOIN finding_retests r ON r.finding_id=f.id WHERE r.id=$1`, id).Scan(&current); err != nil {
+					return err
+				}
+				if !current {
+					if _, err := tx.Exec(`UPDATE finding_retests SET error='复核期间漏洞证据或处置已更新，结论已留存，未更新漏洞' WHERE id=$1`, id); err != nil {
+						return err
+					}
+					return tx.Commit()
+				}
+				if severity != "" {
+					if _, err := tx.Exec(`WITH updated AS (UPDATE findings SET severity=$2 WHERE id=$1 RETURNING node_id)
+						UPDATE exploration_nodes n SET payload=jsonb_set(n.payload,'{severity}',to_jsonb($2::text))
+						FROM updated WHERE n.id=updated.node_id`, findingID, severity); err != nil {
+						return err
+					}
+				}
+			}
 			// 走带通知的版本，与人工在详情页改状态共用同一套语义。
 			//
 			// 此前这里是裸的 UPDATE：复测判「已修复」时状态确实变了，但配了
@@ -292,4 +429,45 @@ func (d *DB) FinishFindingRetest(id int64, status, reason string) error {
 func (d *DB) RecoverFindingRetests() error {
 	_, err := d.Exec(`UPDATE finding_retests SET status='stopped', error='服务重启，复测已中断，请重新发起', finished_at=now() WHERE status IN ('pending','running')`)
 	return err
+}
+
+// ListFindingsNeedingAutomaticReview 返回需要补跑自动复核的漏洞 id，供启动时使用。
+//
+// 只收两类，避免把历史积压全量复核一遍（大库启动风暴）：
+//   - 上一轮服务期内落库（created_at > since）却还没有当前证据版本结论的——它们可能是
+//     重启时还排在内存队列里、从未建的；
+//   - 上一轮被重启打断的复核（status='stopped'）——行已建但结论没了。
+//
+// 判据与 HasFreshAutomaticReview 一致：在飞，或 completed 且快照 evidence_version 仍等于
+// 当前值，都算"已有结论"；区间发现直接排除——复核 Agent 只看期末 tip，对区间证据会得出
+// 错误结论（见 server.runFindingReview 的同名判断）。
+func (d *DB) ListFindingsNeedingAutomaticReview(since time.Time, limit int) ([]int64, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 50
+	}
+	rows, err := d.Query(`SELECT f.id FROM findings f
+		WHERE COALESCE(f.history_impact->>'mode','') <> $2
+		  AND (f.created_at > $3 OR EXISTS (
+			SELECT 1 FROM finding_retests i WHERE i.finding_id=f.id AND i.automatic AND i.status='stopped'))
+		  AND NOT EXISTS (
+			SELECT 1 FROM finding_retests r
+			WHERE r.finding_id=f.id AND r.automatic AND (
+				r.status IN ('pending','running')
+				OR (r.status='completed' AND r.verdict<>''
+					AND COALESCE((r.snapshot #>> '{finding,evidence_version}')::bigint, 0) = f.evidence_version)
+			))
+		ORDER BY f.id DESC LIMIT $1`, limit, sourcehistory.RangeMode, since)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
 }

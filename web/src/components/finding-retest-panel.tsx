@@ -16,6 +16,7 @@ import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/u
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { api } from "@/lib/api";
+import { statusMeta } from "@/lib/status";
 import type { FindingRetest } from "@/lib/types";
 
 const statusLabels = {
@@ -37,6 +38,16 @@ const verdictLabels: Record<string, string> = {
 
 function active(r: FindingRetest) {
   return r.status === "pending" || r.status === "running";
+}
+
+// 复核改了等级的说明：原等级取自复核开始时的漏洞快照，复核等级是 Agent 判定后写回的。
+// 降级在这里是正常结果（黑盒攻击链串不起来），不该用警告色渲染成"出错了"。
+function severityShift(r: FindingRetest) {
+  const from = r.original_severity ? statusMeta("severity", r.original_severity).label : "";
+  const to = r.reviewed_severity ? statusMeta("severity", r.reviewed_severity).label : "";
+  if (!to) return "";
+  if (!from || from === to) return `复核后等级：${to}`;
+  return `等级：${from} → ${to}`;
 }
 
 export function FindingRetestPanel({
@@ -93,7 +104,9 @@ export function FindingRetestPanel({
       <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3">
         <div className="flex flex-col gap-1.5">
           <CardTitle>漏洞复核</CardTitle>
-          <CardDescription>在独立会话中回到源码复核漏洞是否真实成立，保留每次复核的结论与依据。</CardDescription>
+          <CardDescription>
+            自动复核在漏洞落库后由平台自行发起：加载 PUA 方法对原报告做蓝军自攻击，按黑盒攻击链是否闭合判定真实性与危害等级，可改等级、确认漏洞或标记误报。人工复核只给结论，不改等级。
+          </CardDescription>
         </div>
         {running?.conversation_id != null ? (
           <Button asChild variant="outline" size="sm">
@@ -145,6 +158,12 @@ export function FindingRetestPanel({
                       ? verdictLabels[item.verdict]
                       : statusLabels[item.status]}
                   </Badge>
+                  {/* 自动复核是平台在漏洞落库后自己起的会话，有权改等级和处置状态；
+                      人工复核只给结论。两类记录的权重完全不同，必须一眼分开。 */}
+                  <Badge variant="outline">{item.automatic ? "自动复核" : "人工复核"}</Badge>
+                  {item.status === "completed" && !item.error && severityShift(item) ? (
+                    <span className="text-muted-foreground text-xs">{severityShift(item)}</span>
+                  ) : null}
                   <span className="text-muted-foreground text-xs">
                     #{item.id} · {new Date(item.created_at).toLocaleString("zh-CN")}
                   </span>

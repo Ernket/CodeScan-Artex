@@ -103,6 +103,14 @@ type chatVars struct{ DataDir, Now string }
 // tool_use / tool_result / text / result), tagged with the agent key as the
 // worker lane.
 func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message string, maxTurns int, maxDuration time.Duration, webSearch bool, emit func(db.Activity)) (string, error) {
+	return c.chat(ctx, agentKey, sessionID, message, maxTurns, maxDuration, webSearch, "", nil, emit)
+}
+
+func (c *ChatAgent) ChatWithTools(ctx context.Context, agentKey, sessionID, message, system string, tools []actool.CoreTool, maxTurns int, maxDuration time.Duration, emit func(db.Activity)) (string, error) {
+	return c.chat(ctx, agentKey, sessionID, message, maxTurns, maxDuration, false, system, tools, emit)
+}
+
+func (c *ChatAgent) chat(ctx context.Context, agentKey, sessionID, message string, maxTurns int, maxDuration time.Duration, webSearch bool, system string, allowedTools []actool.CoreTool, emit func(db.Activity)) (string, error) {
 	// gate the global web-search opts by this agent's own flag.
 	ws := c.webSearch
 	if !webSearch {
@@ -117,23 +125,32 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 
 	// 纯本地助手：代码审计通用工具集（无 Bash/WebFetch/WebSearch），AugmentTools 再叠加
 	// 该 agent 可见的 skills，并让 DB tools 表按 agent 过滤/覆盖描述。
-	base := CodeAuditTools()
 	ctx = WithRunInfo(ctx, RunInfo{SessionID: sessionID})
-	tools, def, cleanup := AugmentTools(ctx, agentKey, base)
-	defer cleanup()
-
-	system, boundary := deferredSystem(chatSystem(agentKey, c.workDir, sessionWorkDir), def)
+	var def DeferredInfo
+	var tools []actool.CoreTool
+	if allowedTools == nil {
+		var cleanup func()
+		tools, def, cleanup = AugmentTools(ctx, agentKey, CodeAuditTools())
+		defer cleanup()
+		system = chatSystem(agentKey, c.workDir, sessionWorkDir)
+	} else {
+		tools = guardTools(ctx, agentKey, allowedTools)
+	}
+	sysSegments, boundary := deferredSystem(system, def)
 	opts := agentcore.Options{
 		Provider:        c.prov,
-		SystemPrompt:    system,
+		SystemPrompt:    sysSegments,
 		DynamicBoundary: boundary,
 		Tools:           tools,
 		DeferredTools:   def.Deferred,
 		UnlockSet:       def.Unlock,
 		PermissionMode:  permission.ModeBypass,
-		EnableWebFetch:  false, // 代码审计平台不出网：WebFetch 已被移除
-		WebFetchProxy:   c.proxyAddr,
-		WebFetchCACert:  c.proxyCACert,
+		// 与 worker 同一理由：SDK 注入的 Monitor/TaskOutput 等后台任务工具晚于
+		// AugmentTools 的黑名单过滤，通用 chat agent 也必须显式关闭。
+		DisableBackgroundTasks: true,
+		EnableWebFetch:         false, // 代码审计平台不出网：WebFetch 已被移除
+		WebFetchProxy:          c.proxyAddr,
+		WebFetchCACert:         c.proxyCACert,
 		// 联网搜索(可选)。ddgs 无需 key；brave-free 需 BraveKey；tavily 需 TavilyKey。
 		// WebSearchProxy 是独立出口代理(http/https/socks5)，与记录流量的 MITM 代理无关；空则直连。
 		EnableWebSearch:       false, // 代码审计平台不出网：WebSearch 已被移除

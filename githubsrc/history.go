@@ -15,8 +15,9 @@ import (
 )
 
 const (
-	HistoryCommitLimit = 12
-	HistoryTagLimit    = 8
+	HistoryCommitLimit    = 12
+	HistoryTagLimit       = 8
+	historyChangePageSize = 100
 )
 
 func (c *Client) historyURL(sp Spec, endpoint string) string {
@@ -193,13 +194,27 @@ func (c *Client) ListHistoryTags(ctx context.Context, sp Spec) ([]sourcehistory.
 }
 
 type HistoryChange struct {
-	Path     string `json:"filename"`
-	Previous string `json:"previous_filename,omitempty"`
-	Status   string `json:"status"`
-	Patch    string `json:"patch,omitempty"`
+	SHA       string `json:"sha,omitempty"`
+	Path      string `json:"filename"`
+	Previous  string `json:"previous_filename,omitempty"`
+	Status    string `json:"status"`
+	Patch     string `json:"patch,omitempty"`
+	Additions int    `json:"additions,omitempty"`
+	Deletions int    `json:"deletions,omitempty"`
+}
+
+func (change HistoryChange) IsEmptyFileChange() bool {
+	const emptyGitBlobSHA = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+	return (change.Status == "added" || change.Status == "removed") &&
+		change.Patch == "" && change.Additions == 0 && change.Deletions == 0 &&
+		strings.EqualFold(change.SHA, emptyGitBlobSHA)
 }
 
 func (c *Client) HistoryChanges(ctx context.Context, sp Spec, sha string) ([]HistoryChange, bool, error) {
+	return c.historyChangePage(ctx, sp, sha, 1)
+}
+
+func (c *Client) historyChangePage(ctx context.Context, sp Spec, sha string, page int) ([]HistoryChange, bool, error) {
 	if !IsCommitSHA(sha) {
 		return nil, false, ErrRefNotFound
 	}
@@ -207,7 +222,11 @@ func (c *Client) HistoryChanges(ctx context.Context, sp Spec, sha string) ([]His
 		SHA   string
 		Files []HistoryChange
 	}
-	more, err := c.historyJSON(ctx, sp, "commits/"+sha, url.Values{"per_page": {"100"}}, &row)
+	query := url.Values{"per_page": {strconv.Itoa(historyChangePageSize)}}
+	if page > 1 {
+		query.Set("page", strconv.Itoa(page))
+	}
+	more, err := c.historyJSON(ctx, sp, "commits/"+sha, query, &row)
 	if err != nil {
 		return nil, false, err
 	}

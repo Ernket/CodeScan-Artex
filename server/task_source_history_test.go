@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -24,6 +25,204 @@ type historyTestTransport func(*http.Request) (*http.Response, error)
 
 func (transport historyTestTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	return transport(r)
+}
+
+func TestRangeProofAndPreparationKeepOnlyScopedMaterial(t *testing.T) {
+	baseline, tip, anchor := strings.Repeat("a", 40), strings.Repeat("b", 40), strings.Repeat("c", 40)
+	spec := githubsrc.Spec{Provider: githubsrc.ProviderGitHub, Path: "o/repo", Ref: "main"}
+	window := sourcehistory.Window{From: "2026-12-01", To: "2026-12-02"}
+	var archive bytes.Buffer
+	writer := zip.NewWriter(&archive)
+	for path, body := range map[string]string{"policy.go": "package policy\nfunc resolveScope() {}\n", "unrelated.txt": "DO NOT RETAIN"} {
+		file, err := writer.Create("repo-archive/" + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(file, body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	client := githubsrc.NewClient("", nil, false)
+	client.HC = &http.Client{Transport: historyTestTransport(func(r *http.Request) (*http.Response, error) {
+		var body io.Reader
+		switch r.URL.Path {
+		case "/repos/o/repo/compare/" + baseline + "..." + tip:
+			body = strings.NewReader(fmt.Sprintf(`{"merge_base_commit":{"sha":%q},"files":[{"filename":"policy.go","status":"modified","additions":1,"deletions":1,"patch":"@@ -2 +2 @@\n-func oldScope() {}\n+func resolveScope() {}"},{"filename":"image.png","status":"modified"}]}`, baseline))
+		case "/o/repo/zip/" + tip:
+			body = bytes.NewReader(archive.Bytes())
+		default:
+			t.Errorf("out-of-scope download: %s", r.URL)
+			return nil, fmt.Errorf("unexpected URL")
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(body), Header: make(http.Header)}, nil
+	})}
+	s := &Server{jwtKey: []byte("range-test"), githubSrc: client}
+	proof := s.signHistoryProof(historyPreviewProof{Repo: spec.WebURL(), Ref: spec.Ref, Head: anchor, Range: &window, Expires: time.Now().Add(time.Hour).Unix()})
+	if got, err := s.verifyRangeProof(spec, window, proof); err != nil || got != anchor {
+		t.Fatalf("range proof: %s %v", got, err)
+	}
+	if _, err := s.verifyRangeProof(spec, sourcehistory.Window{From: "2026-12-02", To: window.To}, proof); err == nil {
+		t.Fatal("range proof accepted different bounds")
+	}
+	if _, _, err := s.verifyHistorySelection(spec, []string{proof}); err == nil {
+		t.Fatal("range proof accepted as old commit selection")
+	}
+	stage := t.TempDir()
+	_, _, err := s.prepareRangeHistory(t.Context(), stage, spec, "repo-", sourcehistory.Manifest{Mode: sourcehistory.RangeMode, Head: anchor, Tip: tip,
+		Commits: []sourcehistory.Commit{{SHA: tip, Parent: baseline, Merge: true}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := sourcehistory.Load(stage)
+	if err != nil || manifest.RangeCoverage.Missing != 1 || manifest.RangeCoverage.MissingReasons.NoPatch != 1 ||
+		!manifest.RangeCoverage.ContextReady || len(manifest.Warnings) != 1 {
+		t.Fatalf("range coverage: %+v %v", manifest, err)
+	}
+	for _, path := range []string{stage, filepath.Join(stage, "source")} {
+		entries, err := os.ReadDir(path)
+		if err != nil || (path == stage && len(entries) != 2) || (path != stage && len(entries) != 0) {
+			t.Fatalf("unexpected retained files at %s: %v %v", path, entries, err)
+		}
+	}
+	bundle, err := sourcehistory.LoadRange(stage)
+	if err != nil || len(bundle.References["resolveScope"]) != 1 || len(bundle.Groups) != 2 {
+		t.Fatalf("range bundle: %+v %v", bundle, err)
+	}
+}
+
+func TestPrepareRangeHistoryClassifiesCoverageGaps(t *testing.T) {
+	parent, tip := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	patch := "@@ -0,0 +1 @@\n+package policy"
+	rows := []githubsrc.HistoryChange{
+		{Path: "no-patch.png", Status: "modified"},
+		{Path: "truncated.go", Status: "added", Patch: patch, Additions: 2},
+		{Path: "large.go", Status: "added", Patch: strings.Repeat("x", sourcehistory.MaxRangePatchBytes+1), Additions: 1},
+		{Path: "../outside.go", Status: "added"},
+		{Path: "moved.go", Status: "renamed"},
+		{Path: "unknown.go", Status: "unknown"},
+		{Path: "policy.go", Status: "added", Patch: patch, Additions: 1},
+	}
+	for index := range sourcehistory.MaxRangeFiles - 3 {
+		rows = append(rows, githubsrc.HistoryChange{Path: fmt.Sprintf("new-%d.go", index), Previous: fmt.Sprintf("old-%d.go", index), Status: "renamed"})
+	}
+	client := githubsrc.NewClient("", nil, false)
+	client.HC = &http.Client{Transport: historyTestTransport(func(r *http.Request) (*http.Response, error) {
+		var body bytes.Buffer
+		status := http.StatusOK
+		switch r.URL.Path {
+		case "/repos/o/repo/compare/" + parent + "..." + tip:
+			if err := json.NewEncoder(&body).Encode(map[string]any{"merge_base_commit": map[string]string{"sha": parent}, "files": rows}); err != nil {
+				return nil, err
+			}
+		case "/o/repo/zip/" + tip:
+			status = http.StatusNotFound
+		default:
+			t.Errorf("unexpected request: %s", r.URL)
+			return nil, fmt.Errorf("unexpected URL")
+		}
+		return &http.Response{StatusCode: status, Body: io.NopCloser(&body), Header: make(http.Header)}, nil
+	})}
+	s := &Server{githubSrc: client}
+	stage := t.TempDir()
+	spec := githubsrc.Spec{Provider: githubsrc.ProviderGitHub, Path: "o/repo"}
+	files, used, err := s.prepareRangeHistory(t.Context(), stage, spec, "repo-", sourcehistory.Manifest{
+		Mode: sourcehistory.RangeMode, Tip: tip, Commits: []sourcehistory.Commit{{SHA: tip, Parent: parent, Merge: true}},
+	})
+	if err != nil || files != sourcehistory.MaxRangeFiles || used != int64(len(patch)) {
+		t.Fatalf("prepared files=%d bytes=%d err=%v", files, used, err)
+	}
+	manifest, err := sourcehistory.Load(stage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := sourcehistory.RangeMissingReasons{NoPatch: 1, InvalidPatch: 1, PatchBudget: 1, InvalidMetadata: 3, FileLimit: 1}
+	if got := manifest.RangeCoverage; got.MissingReasons != want || got.Missing != want.Total() || got.Incomplete != 0 || !manifest.Commits[0].Changes {
+		t.Fatalf("unexpected coverage: %+v", got)
+	}
+}
+
+func TestPrepareRangeHistoryDeadlineDoesNotPublish(t *testing.T) {
+	stage := t.TempDir()
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	s := &Server{}
+	spec := githubsrc.Spec{Provider: githubsrc.ProviderGitHub, Path: "o/repo", Ref: "main"}
+	_, _, err := s.prepareRangeHistory(ctx, stage, spec, "repo-", sourcehistory.Manifest{
+		Mode:    sourcehistory.RangeMode,
+		Commits: []sourcehistory.Commit{{SHA: strings.Repeat("a", 40)}},
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("prepareRangeHistory error = %v, want context.DeadlineExceeded", err)
+	}
+	entries, err := os.ReadDir(stage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("deadline must not publish range materials, found %v", entries)
+	}
+}
+
+func TestPrepareRangeHistoryTracksChangesAfterPatchBudgetIsSpent(t *testing.T) {
+	first, tip := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	emptyBlob := "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+	header := "@@ -0,0 +1,256 @@"
+	patch := header + strings.Repeat("\n+"+strings.Repeat("a", 766), 255)
+	patch += "\n+" + strings.Repeat("a", sourcehistory.MaxRangePatchBytes-len(patch)-2)
+	client := githubsrc.NewClient("", nil, false)
+	client.HC = &http.Client{Transport: historyTestTransport(func(request *http.Request) (*http.Response, error) {
+		status := http.StatusOK
+		var payload any
+		switch request.URL.Path {
+		case "/repos/o/repo/commits/" + first:
+			payload = map[string]any{"sha": first, "files": []githubsrc.HistoryChange{
+				{Path: "large.txt", Status: "added", Patch: patch, Additions: 256},
+			}}
+		case "/repos/o/repo/commits/" + tip:
+			payload = map[string]any{"sha": tip, "files": []githubsrc.HistoryChange{
+				{Path: "empty.txt", Status: "added", SHA: emptyBlob},
+				{Path: "image.png", Status: "added"},
+				{Path: "later.txt", Status: "added", Patch: "@@ -0,0 +1 @@\n+later", Additions: 1},
+			}}
+		case "/o/repo/zip/" + tip:
+			status = http.StatusNotFound
+		default:
+			t.Errorf("unexpected request: %s", request.URL)
+			status = http.StatusBadRequest
+		}
+		var body bytes.Buffer
+		if err := json.NewEncoder(&body).Encode(payload); err != nil {
+			return nil, err
+		}
+		return &http.Response{StatusCode: status, Body: io.NopCloser(&body), Header: make(http.Header)}, nil
+	})}
+	server := &Server{githubSrc: client}
+	stage := t.TempDir()
+	files, used, err := server.prepareRangeHistory(t.Context(), stage, githubsrc.Spec{Provider: githubsrc.ProviderGitHub, Path: "o/repo"}, "repo-", sourcehistory.Manifest{
+		Mode: sourcehistory.RangeMode, Tip: tip, Commits: []sourcehistory.Commit{{SHA: first}, {SHA: tip, Parent: first}},
+	})
+	if err != nil || files != 4 || used != sourcehistory.MaxRangePatchBytes {
+		t.Fatalf("prepared files=%d bytes=%d err=%v", files, used, err)
+	}
+	manifest, err := sourcehistory.Load(stage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coverage := manifest.RangeCoverage
+	wantReasons := sourcehistory.RangeMissingReasons{NoPatch: 1, PatchBudget: 1}
+	if coverage.EmptyFiles != 1 || coverage.Missing != 2 || coverage.Incomplete != 0 || coverage.MissingReasons != wantReasons {
+		t.Fatalf("unexpected coverage: %+v", coverage)
+	}
+	bundle, err := sourcehistory.LoadRange(stage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bundle.Groups) != 4 || bundle.Groups[0].Path != "empty.txt" || !bundle.Groups[0].Changes[0].EmptyFile {
+		t.Fatalf("empty file was not preserved as path-only evidence")
+	}
 }
 
 func TestPrepareAndAttachSourceHistory(t *testing.T) {

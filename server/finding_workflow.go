@@ -172,6 +172,8 @@ func (s *Server) toolBindFindingTraffic() actool.CoreTool {
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
+			// 补绑改的是证据版本：让自动复核按新证据重跑一次（版本没变会自动跳过）。
+			s.enqueueFindingReview(id)
 			return jsonResult(trafficSummary(list))
 		})
 }

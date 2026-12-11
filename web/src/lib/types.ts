@@ -821,9 +821,22 @@ export interface FindingRetest {
   summary: string;
   evidence: string;
   error: string;
+  // automatic = 由平台在漏洞落库后自动发起的「黑盒复核」（agent finding_reviewer）。
+  // 只有它会改漏洞等级，并可能把漏洞改成已确认/误报；人工复核只给结论。
+  automatic?: boolean;
+  // 原等级来自复核开始时的漏洞快照，复核等级是 Agent 判定后写回的值。
+  // 两者不同 = 这次复核改了等级（降级很常见：黑盒攻击链串不起来）。
+  original_severity?: string;
+  reviewed_severity?: string;
   created_at: string;
   started_at: string | null;
   finished_at: string | null;
+}
+
+export interface TaskFindingRetest extends FindingRetest {
+  // 任务「会话」页展示用：复核所属漏洞的名称与等级。
+  finding_name: string;
+  severity: Severity;
 }
 
 export interface Conversation {
@@ -1786,11 +1799,37 @@ export interface GithubHistoryCommitPage {
   selection_limit: number;
 }
 
+export interface GithubHistoryRangePreview {
+  items: { sha: string; date: string; title: string }[];
+  head: string;
+  baseline?: string;
+  tip: string;
+  proof: string;
+  selection_limit: number;
+}
+
 export interface SourceHistory extends Partial<HistoryWindow> {
+  mode?: "change_range";
+  baseline?: string;
+  tip?: string;
+  range_coverage?: {
+    files: number;
+    empty_files?: number;
+    missing: number;
+    incomplete_commits: number;
+    context_ready: boolean;
+    missing_reasons?: {
+      no_patch?: number;
+      invalid_patch?: number;
+      patch_budget?: number;
+      invalid_metadata?: number;
+      file_limit?: number;
+    };
+  };
   repo_url: string;
   branch: string;
   head: string;
-  commits: { sha: string; parent?: string; date: string; changes_available: boolean }[];
+  commits: { sha: string; parent?: string; date: string; changes_available: boolean; merge?: boolean }[];
   tags: { name: string; sha: string }[] | null;
   snapshots: Record<string, boolean>;
   commits_complete: boolean;
@@ -1802,9 +1841,16 @@ export interface HistoryLocation {
   sha: string;
   path: string;
   line: number;
+  side?: "before" | "after";
+  revision?: string;
 }
 
 export interface FindingHistoryImpact {
+  mode?: "change_range";
+  period_status?: "fixed" | "open" | "unknown";
+  affected?: HistoryLocation;
+  at_end?: HistoryLocation;
+  symbol?: string;
   repo_url: string;
   observed: HistoryLocation;
   introduced?: HistoryLocation;

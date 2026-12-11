@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/internal/sourcehistory"
 )
 
 // =====================================================================
@@ -301,6 +302,10 @@ func (s *Server) attachUploadToTask(caller *db.User, t *Task, uploadID string) e
 	}
 	if up.ConsumedBy != nil {
 		return fmt.Errorf("该上传已被任务 #%d 使用", *up.ConsumedBy)
+	}
+	if history := sourceHistoryForUpload(up); history != nil && history.Mode == sourcehistory.RangeMode &&
+		(len(t.SourceTaskIDs) > 0 || len(t.CompanyIDs) > 0) {
+		return fmt.Errorf("区间审计不能继承其他任务或企业资产范围")
 	}
 	fi, err := os.Stat(up.SourcePath)
 	if err != nil || !fi.IsDir() {

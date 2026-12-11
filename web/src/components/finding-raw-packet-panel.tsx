@@ -198,31 +198,49 @@ export function FindingRawPacketPanel({ finding, contextTask }: { finding: Findi
     else if (template) source = "接口模板";
   }
 
-  // 没有绑定流量时的兜底：有锚定接口就给出复测模板，否则说明无法生成。
+  // 没有绑定流量时的兜底：有锚定接口就给出复测模板，否则说明现状；
+  // 两条路径都保留「未指定接口」的人工补写入口——历史/区间审计不采集运行时流量，
+  // 没有这一步，这类漏洞的原始数据包就彻底变成只读空面板。
   function renderWithoutTraffic() {
-    if (!template) {
-      return (
-        <Empty className="border bg-muted/15">
-          <EmptyHeader>
-            <EmptyMedia variant="icon">
-              <PackageOpenIcon />
-            </EmptyMedia>
-            <EmptyTitle>暂无原始数据包</EmptyTitle>
-            <EmptyDescription>该漏洞未绑定流量证据，也未锚定接口。</EmptyDescription>
-          </EmptyHeader>
-        </Empty>
-      );
-    }
     return (
-      <>
-        <Alert>
-          <InfoIcon />
-          <AlertDescription className="text-xs">
-            按锚定接口生成的模板，非抓包证据。{finding.permission ? `所需权限：${finding.permission}。` : ""}
-          </AlertDescription>
-        </Alert>
-        <HttpCodeBlock raw={template} toolbar={{ label: "请求模板" }} />
-      </>
+      <div className="grid gap-3">
+        {template ? (
+          <>
+            <Alert>
+              <InfoIcon />
+              <AlertDescription className="text-xs">
+                按锚定接口生成的模板，非抓包证据。{finding.permission ? `所需权限：${finding.permission}。` : ""}
+              </AlertDescription>
+            </Alert>
+            <HttpCodeBlock raw={template} toolbar={{ label: "请求模板" }} />
+          </>
+        ) : (
+          <Empty className="border bg-muted/15">
+            <EmptyHeader>
+              <EmptyMedia variant="icon">
+                <PackageOpenIcon />
+              </EmptyMedia>
+              <EmptyTitle>暂无原始数据包</EmptyTitle>
+              <EmptyDescription>该漏洞未绑定流量证据，也未锚定接口。</EmptyDescription>
+            </EmptyHeader>
+          </Empty>
+        )}
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-dashed px-3 py-2.5">
+          <div className="grid min-w-0 gap-0.5">
+            <p className="text-xs font-medium">人工补写复测报文</p>
+            <p className="text-muted-foreground text-xs">
+              静态审计没有抓包流量时，可直接粘贴一份完整请求报文；保存后会按同一套规则重新校验。
+            </p>
+          </div>
+          <FindingPacketComposer
+            findingId={findingId}
+            assetId="0"
+            assetLabel="未指定接口"
+            contextTask={contextTask}
+            onChanged={applyPackets}
+          />
+        </div>
+      </div>
     );
   }
 
@@ -424,6 +442,9 @@ export function FindingRawPacketPanel({ finding, contextTask }: { finding: Findi
     const covered = interfaces.filter((it) => byAsset.has(it.asset_id)).length;
     const missing = interfaces.length - covered;
     const single = interfaces.length === 1;
+    // 历史/区间审计没有可锚定的接口资产，报文天然只能按「未指定接口」保存；
+    // 这是预期状态，不能沿用普通任务的红色「未指定接口」错误提示。
+    const historyAudit = Boolean(finding.history_impact);
 
     return (
       <>
@@ -447,10 +468,18 @@ export function FindingRawPacketPanel({ finding, contextTask }: { finding: Findi
         {unassigned ? (
           <div className="flex flex-col gap-2.5 rounded-md border border-dashed px-3 py-2.5">
             <div className="flex flex-wrap items-center gap-1.5">
-              <span className="font-medium text-xs">未指定接口的报文</span>
-              <Badge variant="destructive">未指定接口</Badge>
+              <span className="text-xs font-medium">
+                {historyAudit ? "历史审计报文" : "未指定接口的报文"}
+              </span>
+              <Badge variant={historyAudit ? "outline" : "destructive"}>
+                {historyAudit ? "未锚定接口" : "未指定接口"}
+              </Badge>
             </div>
-            <p className="text-muted-foreground text-xs">未关联已登记接口，不计入接口覆盖。</p>
+            <p className="text-muted-foreground text-xs">
+              {historyAudit
+                ? "历史/区间审计不采集资产锚点，报文按「未指定接口」保存，不计入接口覆盖。"
+                : "未关联已登记接口，不计入接口覆盖。"}
+            </p>
             <LlmRetestPacketView
               findingId={findingId}
               packet={unassigned}

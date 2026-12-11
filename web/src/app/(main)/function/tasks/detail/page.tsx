@@ -86,6 +86,11 @@ const TABS = [
   { value: "report", label: "报告" },
 ];
 
+const RANGE_TABS = [
+  { value: "findings", label: "区间结果" },
+  ...TABS.filter(({ value }) => ["sessions", "overview", "graph", "report"].includes(value)),
+];
+
 function taskProfileIDs(task: Task): string[] {
   if (task.llm_profile_ids && task.llm_profile_ids.length > 0) {
     return task.llm_profile_ids.map(String);
@@ -255,7 +260,7 @@ function TaskDetailInner() {
   const [task, setTask] = React.useState<Task | null>(null);
   const [paused, setPaused] = React.useState(false);
   const [loaded, setLoaded] = React.useState(false);
-  const [tab, setTab] = React.useState("sessions");
+  const [requestedTab, setTab] = React.useState("");
   const [interceptPendingCount, setInterceptPendingCount] = React.useState(0);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [archiving, setArchiving] = React.useState(false);
@@ -465,6 +470,9 @@ function TaskDetailInner() {
     </Button>
   );
   const departmentValue = task.department_id != null ? String(task.department_id) : NO_DEPARTMENT;
+  const isRange = task.source_history?.mode === "change_range";
+  const visibleTabs = isRange ? RANGE_TABS : TABS;
+  const tab = visibleTabs.some(({ value }) => value === requestedTab) ? requestedTab : visibleTabs[0].value;
 
   return (
     <Tabs value={tab} onValueChange={setTab} className="flex flex-1 flex-col gap-0">
@@ -602,7 +610,7 @@ function TaskDetailInner() {
         {/* Tabs */}
         <div className="no-scrollbar min-w-0 overflow-x-auto">
           <TabsList variant="default" className="min-w-max">
-            {TABS.map((t) => (
+            {visibleTabs.map((t) => (
               <TabsTrigger key={t.value} value={t.value}>
                 {t.label}
                 {t.value === "intercept" && interceptPendingCount > 0 && (
@@ -620,7 +628,7 @@ function TaskDetailInner() {
       <div className="flex-1 p-4 lg:p-6">
         {/* 未开启任务的引导：只在默认 Tab（会话）出现，用既有 Card 样式，避免新造视觉。
             有源码目录就报路径；没有则提示需要源码包，因为探索目标要靠它落地。 */}
-        {notStarted && tab === "sessions" && (
+        {notStarted && !isRange && tab === "sessions" && (
           <Card className="mb-4 gap-2 border-dashed py-3">
             <CardContent className="flex items-start gap-3">
               <div className="bg-primary/10 flex size-8 shrink-0 items-center justify-center rounded-full">
@@ -667,7 +675,7 @@ function TaskDetailInner() {
           <BroadcastTab taskId={id} />
         </TabsContent>
         <TabsContent value="findings" className="mt-0">
-          <FindingsTab taskId={id} canWrite={canWrite} />
+          <FindingsTab taskId={id} canWrite={canWrite} range={isRange} notStarted={notStarted} />
         </TabsContent>
         <TabsContent value="retests" className="mt-0">
           <RetestsTab key={id} taskId={id} />
