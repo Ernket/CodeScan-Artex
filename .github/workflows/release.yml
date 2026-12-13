@@ -105,7 +105,7 @@ jobs:
           root=$(find /tmp/pkg -mindepth 1 -maxdepth 1 -type d | head -n1)
           test -n "$root" || { echo "zip 里没有顶层目录"; exit 1; }
           test -x "$root/semgrep/python/bin/python3" || { echo "内置解释器不可执行: $root"; exit 1; }
-          test -f "$root/LICENSE.semgrep" || { echo "缺 semgrep 许可证原文（LICENSE.semgrep）"; exit 1; }
+          test -f "$root/semgrep/LICENSE.semgrep" || { echo "缺 semgrep 许可证原文（semgrep/LICENSE.semgrep）"; exit 1; }
           "$root/semgrep/python/bin/python3" -c '
           import sys
           sys.argv = ["semgrep", "--version"]
