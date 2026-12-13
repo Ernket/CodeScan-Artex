@@ -120,6 +120,7 @@ import type {
   TaskDependencyList,
   TaskDepsImportResult,
   DepMaterializeResult,
+  TaskLeads,
   WorkspaceFile,
   WorkspaceListing,
 } from "@/lib/types";
@@ -529,6 +530,14 @@ export const api = {
     }>(`/tasks/${id}/coverage`),
   // 资产覆盖图：范围内全部资产 + 连接用的根域名/公司节点，含 tested/in_scope。
   taskCoverageGraph: (id: string) => get<CoverageGraphData>(`/tasks/${id}/coverage-graph`),
+
+  // ---- 静态扫描线索（Semgrep）----
+  // 状态来自 DB，线索来自磁盘上的 sourceref/index/leads.txt：一处来源，rescan 不会
+  // 让「DB 说有 40 条、Agent 却只看到 20 条」这种事发生。
+  taskLeads: (id: string) => get<TaskLeads>(`/tasks/${encodeURIComponent(id)}/leads`),
+  // 触发重扫：后端异步执行，立刻返回 202；调用方轮询 taskLeads 看状态变化。
+  rescanTaskLeads: (id: string) =>
+    post<{ status: string }>(`/tasks/${encodeURIComponent(id)}/leads/rescan`),
 
   // ---- 第三方依赖（Java jar / .m2）----
   // 清单：坐标/类数/大小/源码状态 + 当前反编译能力。后端只读库，不触发反编译。

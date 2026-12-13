@@ -26,7 +26,9 @@ func TestMain(m *testing.M) {
 }
 
 func runSuite(m *testing.M) int {
-	dsn, err := testdb.Isolate("llmrec")
+	// Setup also empties the database: without it a previous run's ledger rows (and the
+	// tasks they point at) are still there when this run starts.
+	dsn, err := testdb.Setup("llmrec")
 	if err != nil {
 		println(err.Error())
 		return 1

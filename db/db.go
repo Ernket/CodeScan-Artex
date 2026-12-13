@@ -270,14 +270,14 @@ WHERE name = 'browser' AND command = 'npx' AND args->>0 = '@playwright/mcp'`); e
 	if err := d.seedDefaultInterceptRules(); err != nil {
 		return fmt.Errorf("seed intercept rules: %w", err)
 	}
-	if err := d.seedDefaultInterceptRulesV2(); err != nil {
-		return fmt.Errorf("seed intercept rules v2: %w", err)
-	}
-	if err := d.seedDefaultInterceptRulesV3(); err != nil {
-		return fmt.Errorf("seed intercept rules v3: %w", err)
+	if err := d.migrateInterceptRulesV4(); err != nil {
+		return fmt.Errorf("migrate intercept rules v4: %w", err)
 	}
 	if err := d.seedDefaultAssetInterceptRules(); err != nil {
 		return fmt.Errorf("seed asset intercept rules: %w", err)
+	}
+	if err := d.migrateAssetInterceptDefaults(); err != nil {
+		return fmt.Errorf("disable default asset intercept rules: %w", err)
 	}
 	if err := d.migrateFindingRetestVerdicts(); err != nil {
 		return fmt.Errorf("widen finding_retests verdicts: %w", err)
@@ -312,6 +312,10 @@ CHECK (verdict IN ('','confirmed','refuted','inconclusive','reproduced','fixed')
 // domain matches for government / education sites) once on first startup. Gated
 // by a settings flag so a user's later disable/delete is never resurrected on
 // restart — same policy as the intercept-rule seed.
+//
+// 这批规则渗透期默认启用（约定不测 .gov/.edu），代码审计平台不发请求，闸门只会
+// 在 insert_assets 时拒绝登记这类客户资产，所以新库直接以 enabled=false 播种；
+// 老库由 migrateAssetInterceptDefaults 一次性关闭。
 func (d *DB) seedDefaultAssetInterceptRules() error {
 	if v, _, _ := d.GetSetting("asset_intercept_default_rules_v1"); v == "done" {
 		return nil
@@ -329,7 +333,7 @@ func (d *DB) seedDefaultAssetInterceptRules() error {
 	for _, r := range rules {
 		if _, err := d.Exec(`
 INSERT INTO asset_intercept_rules(enabled, kind, pattern, note, builtin)
-VALUES (true, $1, $2, $3, true)
+VALUES (false, $1, $2, $3, true)
 ON CONFLICT DO NOTHING`, r.kind, r.pattern, r.note); err != nil {
 			return fmt.Errorf("asset rule %q: %w", r.pattern, err)
 		}
@@ -365,9 +369,13 @@ ON CONFLICT (agent_id, skill_name) DO NOTHING`, key, skillName); err != nil {
 	return nil
 }
 
-// seedDefaultInterceptRules inserts built-in safety intercept rules once on
+// seedDefaultInterceptRules inserts the built-in host-destruction rules once on
 // first startup. The seed is gated by a settings flag so user edits (disable,
 // delete, re-order) are never overwritten on subsequent restarts.
+//
+// 只保留「把跑平台的那台机器搞坏」这一类：代码审计平台没有执行 / 出网工具，数据库
+// 与 HTTP 破坏规则既没有对应动作，又会在检索词或笔记正文里误命中，故不再播种
+// （老库由 migrateInterceptRulesV4 关闭）。
 func (d *DB) seedDefaultInterceptRules() error {
 	if v, _, _ := d.GetSetting("intercept_default_rules_v1"); v == "done" {
 		return nil
@@ -464,84 +472,11 @@ func (d *DB) seedDefaultInterceptRules() error {
 			message:  "禁止清空防火墙规则（iptables -F / nft flush）",
 			priority: 100,
 		},
-		// ── 数据库破坏性操作 (priority 90) ─────────────────────────────────
-		{
-			name:     "[内置] SQL DROP DATABASE / TABLE / SCHEMA",
-			target:   "tool_input",
-			typ:      "regex",
-			pattern:  `(?i)\bDROP\s+(?:DATABASE|TABLE|SCHEMA|INDEX|VIEW|TABLESPACE|USER|ROLE)\b`,
-			action:   "deny",
-			message:  "禁止执行 DROP 操作，可能不可逆地销毁数据库对象",
-			priority: 90,
-		},
-		{
-			name:     "[内置] SQL TRUNCATE",
-			target:   "tool_input",
-			typ:      "regex",
-			pattern:  `(?i)\bTRUNCATE\s+(?:TABLE\s+)?\w`,
-			action:   "deny",
-			message:  "禁止执行 TRUNCATE，可能清空数据表所有数据",
-			priority: 90,
-		},
-		{
-			name:     "[内置] MongoDB drop / dropDatabase",
-			target:   "tool_input",
-			typ:      "regex",
-			pattern:  `(?i)\.(?:dropDatabase|dropCollection|drop)\s*\(`,
-			action:   "deny",
-			message:  "禁止执行 MongoDB drop 操作",
-			priority: 90,
-		},
-		{
-			name:     "[内置] Redis FLUSHALL / FLUSHDB",
-			target:   "tool_input",
-			typ:      "regex",
-			pattern:  `(?i)\b(?:FLUSHALL|FLUSHDB)\b`,
-			action:   "deny",
-			message:  "禁止执行 Redis FLUSHALL / FLUSHDB，可能清空全部缓存数据",
-			priority: 90,
-		},
-		// ── HTTP 破坏性请求 (priority 80) ──────────────────────────────────
-		// Agent 发送 DELETE 请求的三种常见方式：
-		//   1. curl -X DELETE / --request DELETE（Bash 工具直接执行或写入脚本）
-		//   2. Python HTTP 客户端 .delete() 方法
-		//   3. JS/通用脚本里的 method: 'DELETE' / method="DELETE"
-		{
-			name:     "[内置] curl / wget 发送 DELETE 请求",
-			target:   "tool_input",
-			typ:      "regex",
-			pattern:  `(?i)\bcurl\b[^|\n&;"]{0,300}(?:-X\s*DELETE|--request\s+DELETE|-XDELETE)|\bwget\b[^|\n&;"]{0,300}--method[=\s]+DELETE`,
-			action:   "deny",
-			message:  "禁止通过 curl/wget 发送 HTTP DELETE 请求，可能删除目标系统数据",
-			priority: 80,
-		},
-		{
-			name:     "[内置] Python HTTP 客户端 DELETE（requests/httpx/aiohttp）",
-			target:   "tool_input",
-			typ:      "regex",
-			pattern:  `(?i)\b(?:requests|httpx|aiohttp|urllib\.request)\.delete\s*\(|session\.delete\s*\(|client\.delete\s*\(`,
-			action:   "deny",
-			message:  "禁止使用 Python HTTP 客户端发送 DELETE 请求",
-			priority: 80,
-		},
-		{
-			name:     "[内置] 脚本中声明 HTTP DELETE 方法（JS/通用）",
-			target:   "tool_input",
-			typ:      "regex",
-			pattern:  `(?i)axios\.delete\s*\(|method\s*[:=]\s*['"]DELETE['"]`,
-			action:   "deny",
-			message:  "禁止在脚本中声明并发送 HTTP DELETE 请求",
-			priority: 80,
-		},
-		{
-			name:     "[内置] 批量清空 / 清除接口路径",
-			target:   "tool_input",
-			typ:      "regex",
-			pattern:  `(?i)/(?:clear|wipe|flush|purge|truncate|drop|destroy|factory[-_]reset|reset[-_]all)(?:[/?#"'\s]|$)`,
-			action:   "deny",
-			message:  "禁止调用批量清空或销毁类接口（/clear /wipe /flush /purge 等）",
-			priority: 80,
-		},
+		// ── 数据库 / HTTP 破坏性操作不再播种 ────────────────────────────────
+		// 代码审计平台没有数据库客户端，也不会发送 HTTP 请求。这类规则只会命中
+		// 「检索词 / 引用的接口路径 / 审计笔记正文」——例如审计 SQL 注入时必然
+		// 搜索 DROP TABLE，梳理接口时必然出现 /delete。老库里的这批规则由
+		// migrateInterceptRulesV4 一次性禁用，不在这里重复播种。
 	}
 	for _, r := range rules {
 		if _, err := d.Exec(`
@@ -556,85 +491,62 @@ ON CONFLICT DO NOTHING`,
 	return d.SetSetting("intercept_default_rules_v1", "done")
 }
 
-// seedDefaultInterceptRulesV2 migrates the two safety patterns that used to be
-// hard-coded in guard.go (destructive shell + data-exfil pipe) into ordinary
-// intercept rules. Gated by its own flag so it also lands on DBs that already ran
-// v1. Unlike the old guard.go floor, these are plain [内置] rules — the user can
-// disable or delete them. The exfil rule ships DISABLED by default (its
-// curl/wget/nc pipe pattern mis-fires on legitimate CTF/pentest reverse-shell and
-// data-transfer pipes); enable it manually when exfil gating is actually wanted.
-func (d *DB) seedDefaultInterceptRulesV2() error {
-	if v, _, _ := d.GetSetting("intercept_default_rules_v2"); v == "done" {
-		return nil
-	}
-	rules := []struct {
-		name     string
-		pattern  string
-		action   string
-		message  string
-		enabled  bool
-		priority int
-	}{
-		{
-			name:     "[内置] 破坏性系统命令",
-			pattern:  `(?i)\b(rm\s+-rf\s+/|mkfs|dd\s+if=|:\(\)\s*\{|shutdown|reboot|>\s*/dev/sd)`,
-			action:   "deny",
-			message:  "破坏性命令被拒绝（rm -rf / / mkfs / dd / fork bomb / 关机重启 / 覆写磁盘设备）",
-			enabled:  true,
-			priority: 100,
-		},
-		{
-			name:     "[内置] 数据外泄管道",
-			pattern:  `(?i)(curl|wget|nc|ncat)\b[^|]*\b(\|\s*(curl|wget|nc))`,
-			action:   "deny",
-			message:  "疑似数据外泄管道被拒绝（命令输出经 curl/wget/nc 外传）",
-			enabled:  false,
-			priority: 80,
-		},
-	}
-	for _, r := range rules {
-		if _, err := d.Exec(`
-INSERT INTO intercept_rules(name, enabled, priority, match_target, match_type, pattern, action, message, timeout_enabled, timeout_seconds, timeout_action)
-VALUES ($1, $2, $3, 'tool_input', 'regex', $4, $5, $6, false, 60, 'deny')
-ON CONFLICT DO NOTHING`,
-			r.name, r.enabled, r.priority, r.pattern, r.action, r.message,
-		); err != nil {
-			return fmt.Errorf("rule %q: %w", r.name, err)
-		}
-	}
-	return d.SetSetting("intercept_default_rules_v2", "done")
+// interceptRulesRetiredV4 lists the legacy pentest-era rules that no longer make
+// sense on a code-audit platform, plus the duplicate destructive-command rule.
+// migrateInterceptRulesV4 disables them (rather than deleting) so existing history
+// rows keep their rule name and a user can re-enable one from the UI.
+var interceptRulesRetiredV4 = []string{
+	"[内置] SQL DROP DATABASE / TABLE / SCHEMA",
+	"[内置] SQL TRUNCATE",
+	"[内置] MongoDB drop / dropDatabase",
+	"[内置] Redis FLUSHALL / FLUSHDB",
+	"[内置] curl / wget 发送 DELETE 请求",
+	"[内置] Python HTTP 客户端 DELETE（requests/httpx/aiohttp）",
+	"[内置] 脚本中声明 HTTP DELETE 方法（JS/通用）",
+	"[内置] 批量清空 / 清除接口路径",
+	"[内置] 删除类接口路径",
+	"[内置] 破坏性系统命令", // v2 的合并版，与 v1 的 9 条宿主自毁规则重复
 }
 
-// seedDefaultInterceptRulesV3 adds the delete-endpoint path rule. The v1 HTTP rules
-// only catch the DELETE *method* (curl -X DELETE, requests.delete(, method:'DELETE'),
-// and v1's path rule covers only /clear /wipe /flush /purge /truncate /drop /destroy
-// /factory-reset /reset-all — so a plain `curl 'http://t/api/user/delete?id=1'` (a
-// delete endpoint reached with GET/POST, which is how most web apps expose deletion)
-// slipped through every built-in rule. Own flag so it also lands on DBs that already
-// ran v1/v2, where editing the v1 seed would have no effect.
+// migrateInterceptRulesV4 aligns an existing rule set with the code-audit platform:
+//  1. Disable the pentest-era database / HTTP rules. The platform has no database
+//     client and sends no requests, so these patterns only fire on read-only text:
+//     searching for "DROP TABLE" while auditing SQL injection, or quoting a
+//     /delete route while mapping endpoints.
+//  2. Disable v2's combined destructive-command rule: it duplicates the patterns
+//     already covered by v1's nine host-destruction rules (rm -rf / mkfs / dd /
+//     fork bomb / shutdown). The first match wins, so the second regex only adds
+//     maintenance cost.
 //
-// The pattern deliberately requires a separator after the verb so /delivery,
-// /details, /delta and /delegate do not match, while /deleteAll, /delete_user and
-// /delete-user do. destroy is re-covered here because v1's rule does not allow a
-// suffix (/destroyAll was missed).
-//
-// Exported as a package const only so the seeded regex is unit-testable without a DB.
-const deleteEndpointPathPattern = `(?i)/(?:(?:delete|remove|unlink|erase|destroy)[-\w]*|del)(?:[/?#"'\s]|$)`
-
-func (d *DB) seedDefaultInterceptRulesV3() error {
-	if v, _, _ := d.GetSetting("intercept_default_rules_v3"); v == "done" {
+// One-shot flag: a user who re-enables any of these from the UI keeps it enabled
+// across restarts.
+func (d *DB) migrateInterceptRulesV4() error {
+	if v, _, _ := d.GetSetting("intercept_default_rules_v4"); v == "done" {
 		return nil
 	}
-	const name = "[内置] 删除类接口路径"
-	if _, err := d.Exec(`
-INSERT INTO intercept_rules(name, enabled, priority, match_target, match_type, pattern, action, message, timeout_enabled, timeout_seconds, timeout_action)
-SELECT $1, true, 80, 'tool_input', 'regex', $2, 'deny', $3, false, 60, 'deny'
-WHERE NOT EXISTS (SELECT 1 FROM intercept_rules WHERE name = $1)`,
-		name,
-		deleteEndpointPathPattern,
-		"禁止调用删除类接口（/delete /remove /unlink /erase 等），不论使用哪种 HTTP 方法——多数应用的删除接口用 GET/POST 就能触发，同样会真实删除目标数据",
-	); err != nil {
-		return fmt.Errorf("rule %q: %w", name, err)
+	for _, name := range interceptRulesRetiredV4 {
+		if _, err := d.Exec(`UPDATE intercept_rules SET enabled=false WHERE name=$1 AND enabled`, name); err != nil {
+			return fmt.Errorf("disable rule %q: %w", name, err)
+		}
 	}
-	return d.SetSetting("intercept_default_rules_v3", "done")
+	return d.SetSetting("intercept_default_rules_v4", "done")
+}
+
+// migrateAssetInterceptDefaults disables the built-in government / education domain
+// blocklist. It was a pentest-era "do not test .gov/.edu" convention, but a
+// code-audit platform sends no requests at all — the only effect left is that
+// insert_assets rejects such a customer's assets (which happens as soon as the
+// audited project belongs to a government body or a university). Rows are kept and
+// merely disabled; the one-shot flag keeps a manual re-enable from being undone on
+// the next restart.
+func (d *DB) migrateAssetInterceptDefaults() error {
+	if v, _, _ := d.GetSetting("asset_intercept_default_rules_v2"); v == "done" {
+		return nil
+	}
+	if _, err := d.Exec(`
+UPDATE asset_intercept_rules SET enabled=false
+WHERE builtin AND enabled AND pattern IN ('.gov', '.gov.cn', '.edu', '.edu.cn')`); err != nil {
+		return fmt.Errorf("disable builtin asset intercept rules: %w", err)
+	}
+	return d.SetSetting("asset_intercept_default_rules_v2", "done")
 }

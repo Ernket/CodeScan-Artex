@@ -27,6 +27,25 @@ func TestCoreTaskLifecyclePG(t *testing.T) {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
 	defer m.Close()
+	// 这个用例要真的把任务开起来，所以必须有一个"已激活"的 LLM 配置。但绝不能用真实端点：
+	// 指向本机关闭端口，每次模型调用都立刻失败（任务照常启动、按回退路径继续），既不发
+	// 出站请求，也不依赖宿主机上到底配置过什么。清理由 defer 完成——它比下面的
+	// `defer m.Close()` 后注册，因此先执行；写成 t.Cleanup 会在连接池关闭后才跑，删除
+	// 语句会被静默丢掉，留下一个激活中的 profile 污染后面所有用例。
+	stubID, err := m.pg.SaveProfile(&db.LLMProfile{
+		Name: "core-test-stub", Format: "anthropic", Model: "stub",
+		BaseURL: "http://127.0.0.1:1", APIKey: "sk-stub",
+	})
+	if err != nil {
+		t.Fatalf("create stub LLM profile: %v", err)
+	}
+	defer func() {
+		_, _ = m.pg.Exec(`UPDATE llm_profiles SET is_default=false WHERE id=$1`, stubID)
+		_ = m.pg.DeleteProfile(stubID)
+	}()
+	if err := m.pg.SetActiveProfile(stubID); err != nil {
+		t.Fatalf("activate stub LLM profile: %v", err)
+	}
 	td := t.TempDir()
 	s := New(context.Background(), m, td, td, td)
 	h := s.Handler()
@@ -165,7 +184,7 @@ func TestCoreTaskLifecyclePG(t *testing.T) {
 		"delete_llm_records": true,
 	})
 	if code != 200 {
-		t.Fatalf("delete task: %d", code)
+		t.Fatalf("delete task: %d (%v)", code, out)
 	}
 	if deleted, _ := out["files_deleted"].(bool); !deleted {
 		t.Fatalf("expected files_deleted response, got %v", out)

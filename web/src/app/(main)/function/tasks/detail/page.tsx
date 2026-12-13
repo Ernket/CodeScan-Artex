@@ -62,6 +62,7 @@ import { DepsTab } from "./_tabs/deps-tab";
 import { FindingsTab } from "./_tabs/findings-tab";
 import { GraphTab } from "./_tabs/graph-tab";
 import { InterceptTab } from "./_tabs/intercept-tab";
+import { LeadsTab } from "./_tabs/leads-tab";
 import { OverviewTab } from "./_tabs/overview-tab";
 import { READ_ONLY_TITLE, writeTitle } from "./_tabs/read-only";
 import { ReportTab } from "./_tabs/report-tab";
@@ -81,6 +82,7 @@ const TABS = [
   { value: "retests", label: "复核" },
   { value: "assets", label: "测试资产" },
   { value: "deps", label: "依赖" },
+  { value: "leads", label: "扫描线索" },
   { value: "coverage", label: "资产覆盖图" },
   { value: "intercept", label: "拦截审批" },
   { value: "report", label: "报告" },
@@ -685,6 +687,9 @@ function TaskDetailInner() {
         </TabsContent>
         <TabsContent value="deps" className="mt-0">
           <DepsTab taskId={id} canWrite={canWrite} />
+        </TabsContent>
+        <TabsContent value="leads" className="mt-0">
+          <LeadsTab taskId={id} canWrite={canWrite} />
         </TabsContent>
         <TabsContent value="coverage" className="mt-0">
           <CoverageGraphTab taskId={id} coverageEnabled={task?.coverage_enabled !== false} />

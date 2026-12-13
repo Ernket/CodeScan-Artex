@@ -114,6 +114,11 @@ const mockRetestMessages: Record<number, Activity[]> = {};
             : "压测复核：无法确认。",
       evidence: "",
       error: "",
+      // 漏洞落库后由平台自动发起的复核；confirmed 那批顺带演示「黑盒视角降级」。
+      automatic: true,
+      original_severity: finding.severity,
+      reviewed_severity:
+        verdict === "confirmed" && finding.severity === "high" ? "medium" : finding.severity,
       created_at: ts,
       started_at: ts,
       finished_at: ts,
@@ -2573,7 +2578,11 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (path === "/traffic") return D.traffic;
   if (path === "/traffic/exchange") return D.trafficDetail;
   if (path === "/settings" && m === "GET") return D.settings;
-  if (path === "/settings" && m === "PUT") return { ...D.settings, ...b };
+  if (path === "/settings" && m === "PUT") {
+    const next = { ...D.settings, ...b };
+    next.noir_effective_bin = next.noir_bin || next.noir_config_bin || "";
+    return next;
+  }
   if (path === "/settings/web-search/test") return { ok: true, count: 5, backend: D.settings.web_search_backend };
   if (path === "/settings/python/detect") return { python_interpreter: "/usr/bin/python3" };
   if (path === "/chat")
@@ -2835,6 +2844,14 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     if (m === "POST") throw new Error("演示模式不支持旁路提问");
   }
 
+  // ── 静态扫描线索（Semgrep）──
+  // 必须显式实现：落到下面的读兜底会返回 {}，页面就卡在"既不是加载中也不是失败"。
+  // demo 用固定样本，正好覆盖三种严重度与"截断"提示。
+  if (seg[0] === "tasks" && seg[2] === "leads") {
+    if (seg[3] === "rescan" && m === "POST") return { status: "running" };
+    if (seg.length === 3 && m === "GET") return demoTaskLeads(seg[1] ?? "");
+  }
+
   // ── 写操作兜底：成功但不落库 ──
   if (["POST", "PUT", "PATCH", "DELETE"].includes(m)) return { ok: true };
 
@@ -2844,4 +2861,145 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   )
     ? []
     : {};
+}
+
+/**
+ * demo 用的静态扫描结果。样本刻意包含：
+ * - 三种严重度，验证状态徽标与筛选；
+ * - 一条 total > leads 的截断提示；
+ * - hint 为空的一条，验证"没有判定提示"时的兜底文案。
+ */
+function demoTaskLeads(taskId: string) {
+  const leads = [
+    {
+      rule: "audit.java.sql-concat-taint",
+      severity: "ERROR",
+      path: "src/main/java/com/acme/order/OrderController.java",
+      line: 88,
+      sink: "sqli",
+      confidence: "MEDIUM",
+      message: "请求参数经字符串拼接进入 SQL 执行",
+      hint: "确认 $SQL 的拼接来源是否为 @RequestParam；若走 PreparedStatement 的 ? 占位绑定、或 MyBatis 的 #{}，则判为误报。",
+    },
+    {
+      rule: "audit.php.request-to-sink",
+      severity: "ERROR",
+      path: "app/Http/Controllers/ExportController.php",
+      line: 41,
+      sink: "injection",
+      confidence: "MEDIUM",
+      message: "请求参数经赋值流入危险函数",
+      hint: "按 sink 类型分别判：system/exec 系看是否 shell 元字符可控；include 系看能否路径穿越。已过 intval 的判误报。",
+    },
+    {
+      rule: "audit.python.command-taint",
+      severity: "ERROR",
+      path: "tools/report/runner.py",
+      line: 117,
+      sink: "rce",
+      confidence: "MEDIUM",
+      message: "请求输入流入命令执行或动态求值",
+      hint: "先看是否 shell=True：为 True 时几乎必中；若参数已过 shlex.quote / int() / 白名单校验则误报。",
+    },
+    {
+      rule: "audit.generic.hardcoded-secret",
+      severity: "WARNING",
+      path: "src/main/resources/application-prod.yml",
+      line: 23,
+      sink: "secret",
+      confidence: "HIGH",
+      message: "源码中出现疑似硬编码凭证",
+      hint: "先判真假：xxx / changeme / example / ${VAR} 一律误报。确认为有效凭证时按「凭证泄露」登记并写明轮换建议。",
+    },
+    {
+      rule: "audit.java.sql-concat-taint",
+      severity: "WARNING",
+      path: "src/main/java/com/acme/report/ReportDao.java",
+      line: 156,
+      sink: "sqli",
+      confidence: "MEDIUM",
+      message: "请求参数经字符串拼接进入 SQL 执行",
+      hint: "确认拼接变量是否来自请求；该文件同时用了 JdbcTemplate 与原生 Statement，注意分辨。",
+    },
+    {
+      rule: "audit.php.upload-unrestricted",
+      severity: "WARNING",
+      path: "app/Http/Controllers/AvatarController.php",
+      line: 62,
+      sink: "upload",
+      confidence: "MEDIUM",
+      message: "文件上传未校验扩展名或 MIME",
+      hint: "重点看 move_uploaded_file 的目标目录是否在 Web 可访问路径下，以及校验的是扩展名、MIME 还是内容。",
+    },
+    {
+      rule: "audit.python.command-taint",
+      severity: "WARNING",
+      path: "tools/report/runner.py",
+      line: 203,
+      sink: "rce",
+      confidence: "MEDIUM",
+      message: "请求输入流入命令执行或动态求值",
+      hint: "与 117 行是同一函数的另一个分支，确认是否共用同一个未校验变量。",
+    },
+    {
+      rule: "audit.java.spring-permit-all",
+      severity: "INFO",
+      path: "src/main/java/com/acme/security/SecurityConfig.java",
+      line: 34,
+      sink: "authz",
+      confidence: "HIGH",
+      message: "接口或路径被显式放行，未要求认证",
+      hint: "这是权限面的缺口候选，不是漏洞。对照 routes.txt 中同前缀的其它接口：同类接口都要求登录则大概率缺失鉴权；登录/回调/健康检查等本就公开的路径判误报。",
+    },
+    {
+      rule: "audit.java.cors-wildcard",
+      severity: "INFO",
+      path: "src/main/java/com/acme/config/WebConfig.java",
+      line: 51,
+      sink: "cors",
+      confidence: "MEDIUM",
+      message: "跨域策略允许任意来源",
+      hint: "单看 allowOrigin=* 不构成漏洞。只有同时 allowCredentials(true) 且鉴权走 Cookie 时才有实际影响。",
+    },
+    {
+      rule: "audit.python.debug-enabled",
+      severity: "INFO",
+      path: "app/__init__.py",
+      line: 18,
+      sink: "misconfig",
+      confidence: "HIGH",
+      message: "调试模式在生产入口被打开",
+      hint: "只看 app.run(debug=True) 与同文件是否真的作为生产入口被调用。gunicorn 不会走这里。",
+    },
+    {
+      rule: "audit.generic.hardcoded-secret",
+      severity: "INFO",
+      path: "docker/docker-compose.yml",
+      line: 12,
+      sink: "secret",
+      confidence: "HIGH",
+      message: "源码中出现疑似硬编码凭证",
+    },
+  ];
+  return {
+    run: {
+      task_id: Number(taskId) || 1,
+      engine: "semgrep",
+      status: "ok",
+      leads: leads.length,
+      total: 37,
+      files: 486,
+      errors: 1,
+      engine_version: "1.189.0",
+      rules_hash: "cf30c500a040b5e3",
+      detail: "线索超过上限，leads.txt 只保留按严重度排序的前 11 条",
+      updated_at: new Date().toISOString(),
+    },
+    leads,
+    truncated: true,
+    leads_path: "sourceref/index/leads.txt",
+    engine: "semgrep",
+    available: true,
+    bin: "/usr/local/bin/semgrep",
+  };
 }

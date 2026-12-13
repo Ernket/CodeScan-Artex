@@ -51,13 +51,19 @@ func TestApplySchemaRetriesOnlyDeadlocks(t *testing.T) {
 	}
 }
 
-// testDSN returns the configured DSN, skipping the test when neither the env var
-// nor a config file supplies one (DSN no longer has a built-in default).
+// testDSN returns the configured DSN.
+//
+// No database config is a FAILURE, not a skip: a skipping DB package prints the same `ok`
+// line as a package that ran, so "the tests are green" was readable while not a single
+// query had executed. `-short` is the explicit way to say "I want the non-DB subset".
 func testDSN(t *testing.T) string {
 	t.Helper()
 	dsn, _, err := DSN()
 	if err != nil {
-		t.Skipf("no database config (%v) — skipping", err)
+		if testing.Short() {
+			t.Skipf("no database config (%v) — skipped by -short", err)
+		}
+		t.Fatalf("需要数据库：设置 ARTEX_PG_DSN 指向测试库（如 postgres://…/artex_test），或用 -short 跳过数据库测试（%v）", err)
 	}
 	return dsn
 }

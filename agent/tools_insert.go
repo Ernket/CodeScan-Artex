@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/srcindex"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -331,6 +332,12 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 					}
 
 				case "endpoint":
+					// routes.txt 里的占位行不是接口：登记它只会造出一个假资产并抬高
+					// 分子。必须先回源码解析出真实路径。
+					if srcindex.IsPlaceholderPath(item.URL) {
+						errs = append(errs, errEntry{Index: i, Error: "接口路径是源码索引的占位符（路径未解析），请先回源码确认真实路径再登记"})
+						continue
+					}
 					id, err = t.as.UpsertEndpoint(db.UpsertEndpointReq{
 						URL:        item.URL,
 						Method:     item.Method,

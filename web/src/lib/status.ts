@@ -63,6 +63,25 @@ const severity: Record<string, StatusMeta> = {
   low: { label: "低危", tone: "slate" },
 };
 
+// 静态扫描线索的严重度（Semgrep 的 ERROR / WARNING / INFO）。
+// 刻意不复用 severity：扫描器的 ERROR 说的是「数据流成立的可能」，不是漏洞的「严重」。
+// 两套语义混在一张表里，会让人以为扫描结果已经定性。
+const lead: Record<string, StatusMeta> = {
+  ERROR: { label: "错误", tone: "red" },
+  WARNING: { label: "警告", tone: "amber" },
+  INFO: { label: "提示", tone: "slate" },
+};
+
+// 扫描运行状态。unavailable 单独一种：宿主机没装 semgrep 是配置状态，不是失败，
+// 界面上要引导去装，而不是显示一个红叉让人以为扫了但挂了。
+const scan: Record<string, StatusMeta> = {
+  running: { label: "扫描中", tone: "blue" },
+  ok: { label: "已完成", tone: "green" },
+  failed: { label: "失败", tone: "red" },
+  unavailable: { label: "未启用", tone: "slate" },
+  skipped: { label: "已跳过", tone: "slate" },
+};
+
 const finding: Record<string, StatusMeta> = {
   pending: { label: "待处理", tone: "amber" },
   in_progress: { label: "处理中", tone: "blue" },
@@ -113,6 +132,8 @@ const maps = {
   intent,
   task,
   severity,
+  lead,
+  scan,
   finding,
   engine,
   goal,

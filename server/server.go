@@ -36,7 +36,7 @@ import (
 // startup (which in turn gets it from -ldflags "-X main.version=<tag>").
 // Defaults to the current release so a plain `go build` still reports a
 // comparable version. Exposed to the frontend via GET /api/health.
-var BuildVersion = "0.3.6"
+var BuildVersion = "0.4.0"
 
 // Server exposes the ARTEX backend over a JSON HTTP API for the shadcn/ui
 // frontend.
@@ -759,6 +759,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/task-archives/delete/batch", s.deleteTaskArchivesBatch)
 	mux.HandleFunc("GET /api/tasks/{id}/coverage", s.taskCoverage)
 	mux.HandleFunc("GET /api/tasks/{id}/coverage-graph", s.taskCoverageGraph)
+	// 静态扫描线索（Semgrep）。GET 读状态+线索（磁盘为准），POST 触发重扫（202 异步）。
+	mux.HandleFunc("GET /api/tasks/{id}/leads", s.taskLeads)
+	mux.HandleFunc("POST /api/tasks/{id}/leads/rescan", s.rescanTaskLeads)
 	mux.HandleFunc("GET /api/tasks/{id}/asset-refs", s.taskAssetRefs)
 	mux.HandleFunc("POST /api/tasks/{id}/assets", s.attachTaskAssets)
 	mux.HandleFunc("DELETE /api/tasks/{id}/assets/{assetID}", s.detachTaskAsset)
@@ -3529,6 +3532,7 @@ func (s *Server) settingsPayload() map[string]any {
 	if concLimit == 0 {
 		concLimit = defaultConcurrencyLimit // 关闭时也回显一个合理默认值给 UI
 	}
+	noirView := s.noirSettingsView()
 	return map[string]any{
 		"traffic_capture":          s.m.TrafficEnabled(),
 		"agent_traffic_binding":    s.m.pg.GetBool(settingAgentTrafficBinding, false),
@@ -3558,6 +3562,13 @@ func (s *Server) settingsPayload() map[string]any {
 		"notify_enabled":             s.m.pg.GetBool(settingNotifyEnabled, true),
 		"notify_public_base_url":     notifyPublicBaseURL(s.m.pg),
 		"notify_digest_interval_min": notifyDigestIntervalMin(s.m.pg),
+		// 可选外部路由识别器（OWASP Noir）。不随包分发：只有用户显式配置才启用。
+		// noir_bin 是系统设置里的覆盖值（空=未覆盖）；noir_config_bin 是 config.json/env
+		// 的值；noir_effective_bin 是当前真正会执行的路径（供 UI 提示）。
+		"noir_bin":             noirView.Stored,
+		"noir_config_bin":      noirView.Config,
+		"noir_effective_bin":   noirView.Effective,
+		"noir_timeout_seconds": noirView.Timeout,
 	}
 }
 
@@ -3612,7 +3623,11 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		WebSearchProxy   *string `json:"web_search_proxy"`   // 独立出口代理(http/https/socks5)；null=不改，""=清空
 		GlobalProxy      *string `json:"global_proxy"`       // 全局出口代理(http/https/socks5)；null=不改，""=清空(直连)
 		PythonInterp     *string `json:"python_interpreter"` // 自定义脚本工具的 python 解释器路径
-		Workers          *int    `json:"workers"`            // 并发工作 agent 数(>0)；对之后启动的任务生效
+		// NoirBin 是可选外部路由识别器的可执行文件（或所在目录）。"" 表示清除系统设置覆盖，
+		// 回落到 config.json / 环境变量；null 表示本次不改。改了之后下一次建索引会因外部
+		// 指纹变化而重建。
+		NoirBin *string `json:"noir_bin"`
+		Workers *int    `json:"workers"` // 并发工作 agent 数(>0)；对之后启动的任务生效
 		// 任务并发上限:同时「运行中」的任务数上限。关闭=不限;开启后新建任务超限则排队,有空位自动启动。
 		ConcurrencyEnabled *bool `json:"task_concurrency_enabled"`
 		ConcurrencyLimit   *int  `json:"task_concurrency_limit"`
@@ -3713,6 +3728,35 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.PythonInterp != nil {
 		if err := s.m.pg.SetSetting(settingPythonInterp, strings.TrimSpace(*req.PythonInterp)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.NoirBin != nil {
+		// Validate on the SERVER: the path is handed to exec, and a typo should surface here
+		// instead of silently degrading every later index build.
+		v := strings.TrimSpace(*req.NoirBin)
+		if v != "" {
+			fi, err := os.Stat(v)
+			if err != nil {
+				writeErr(w, 400, "Noir 可执行文件不存在："+v)
+				return
+			}
+			if fi.IsDir() {
+				found := false
+				for _, name := range []string{"noir.exe", "noir"} {
+					if b, err := os.Stat(filepath.Join(v, name)); err == nil && !b.IsDir() {
+						found = true
+						break
+					}
+				}
+				if !found {
+					writeErr(w, 400, "目录中没有 noir.exe / noir："+v)
+					return
+				}
+			}
+		}
+		if err := s.m.pg.SetSetting(settingNoirBin, v); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}

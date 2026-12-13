@@ -1031,6 +1031,12 @@ export interface Settings {
   // MITM 上游；关闭捕获时直接注入 agent 的 bash/WebFetch。空=直连。
   global_proxy?: string;
   python_interpreter?: string; // 自定义脚本工具的 python 解释器路径(空=运行时检测)
+  // 可选外部路由识别器(OWASP Noir)。不随包分发：noir_bin 是系统设置里的覆盖值(空=未覆盖/关闭)，
+  // noir_config_bin 是 config.json 里的值，noir_effective_bin 是当前实际会执行的路径。
+  noir_bin?: string;
+  noir_config_bin?: string;
+  noir_effective_bin?: string;
+  noir_timeout_seconds?: number;
   workers?: number; // 并发工作 agent 数(默认3)；对之后启动的任务生效
   // 任务并发上限:同时「运行中」的任务数上限。关闭=不限;开启后新建任务超限则排队,有空位自动启动。
   task_concurrency_enabled?: boolean; // 默认 false
@@ -2011,4 +2017,63 @@ export interface TaskDepsImportResult {
   scanned_poms: number;
   results: TaskDepsImportEntry[];
   notes?: string[];
+}
+
+/**
+ * 静态扫描（Semgrep）的一次运行状态。
+ *
+ * 只存"状态与规模"，线索本身在 `sourceref/index/leads.txt`——Agent 读的就是那一份。
+ * 因此 `total > leads` 时说明清单被截断，界面必须显式说出来，否则「400 条」会被
+ * 误读成「代码里就这些」。
+ */
+export type ScanStatus = "running" | "ok" | "failed" | "unavailable" | "skipped";
+
+export interface SemgrepRun {
+  task_id: number;
+  engine: string;
+  status: ScanStatus;
+  /** 实际写入 leads.txt 的条数 */
+  leads: number;
+  /** 截断前的命中总数 */
+  total: number;
+  files: number;
+  errors: number;
+  engine_version: string;
+  rules_hash: string;
+  /** 非 ok 状态下的原因（未安装 / 失败 / 跳过的理由） */
+  detail?: string;
+  started_at?: string;
+  finished_at?: string;
+  updated_at?: string;
+}
+
+/** 一条静态扫描线索。`hint` 是"怎么否掉它"，不是漏洞描述。 */
+export interface ScanLead {
+  rule: string;
+  severity: "ERROR" | "WARNING" | "INFO" | string;
+  path: string;
+  line: number;
+  sink?: string;
+  confidence?: string;
+  message?: string;
+  hint?: string;
+}
+
+/** GET /api/tasks/{id}/leads */
+export interface TaskLeads {
+  run?: SemgrepRun | null;
+  leads: ScanLead[];
+  /** total > leads：清单不全，只保留了按严重度排序的前 N 条 */
+  truncated: boolean;
+  /** 相对任务目录的线索文件路径，如 sourceref/index/leads.txt */
+  leads_path?: string;
+  engine: string;
+  /** 宿主当前是否存在 semgrep 可执行文件；false 时界面给"去安装"的提示而不是红叉 */
+  available: boolean;
+  /** running 记录已不可能还有扫描进程在跑（平台重启/远超预算），重扫入口此时应可用 */
+  stale?: boolean;
+  /** 配置里关闭了静态扫描，不会再自动扫，重扫也会被拒绝 */
+  disabled?: boolean;
+  /** 读扫描状态失败（DB 层）。此时 run 为空，界面必须说"读取失败"而不是"尚未扫描" */
+  run_error?: string;
 }

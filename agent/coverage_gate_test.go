@@ -35,7 +35,7 @@ func TestProveGoalBlocksUnmetInterfaceCoverage(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = d.DeleteTask(task.ID) })
-	if err := d.SetTaskRoutesExpected(task.ID, 10); err != nil {
+	if err := d.SetTaskRouteIndex(task.ID, 10, true); err != nil {
 		t.Fatal(err)
 	}
 	// 只登记 1 个接口：对账率 10%，远低于目标 100%。
@@ -153,7 +153,7 @@ func TestCoverageClaimIgnoresNonCoverageGoals(t *testing.T) {
 	}
 
 	// 反向：真正该拦的形态必须被拦（否则上面的"不拦"等于闸门没接上）。
-	if err := d.SetTaskRoutesExpected(task.ID, 4); err != nil {
+	if err := d.SetTaskRouteIndex(task.ID, 4, true); err != nil {
 		t.Fatal(err)
 	}
 	payload, _ := json.Marshal(map[string]any{"text": "接口覆盖度达 100%"})
@@ -202,7 +202,7 @@ func TestGoalMetObeysCoverageGate(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = d.DeleteTask(task.ID) })
-	if err := d.SetTaskRoutesExpected(task.ID, 5); err != nil {
+	if err := d.SetTaskRouteIndex(task.ID, 5, true); err != nil {
 		t.Fatal(err)
 	}
 	store := d.Exploration(task.ExplorationID)
@@ -251,7 +251,7 @@ func TestCoverageClaimHandlesDecimalsAndEnglish(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = d.DeleteTask(task.ID) })
-	if err := d.SetTaskRoutesExpected(task.ID, 100); err != nil {
+	if err := d.SetTaskRouteIndex(task.ID, 100, true); err != nil {
 		t.Fatal(err)
 	}
 	// 登记 99 条：99/100 = 99%。
@@ -275,4 +275,50 @@ func TestCoverageClaimHandlesDecimalsAndEnglish(t *testing.T) {
 	check("接口覆盖度达 99.9%", true)            // 小数必须参与比较（99 < 99.9）
 	check("reach 100% API coverage", true) // 英文目标同样要拦
 	check("资产覆盖率 100%", false)             // 资产分母为 0（无可测数据）→ 放行
+}
+
+// TestCoverageGateTreatsTruncatedIndexAsLowerBound pins the P0 contract: a truncated source
+// index makes routes_expected a LOWER bound, not the truth. Falling below it is still a
+// definite gap and must be refused; the refusal must say so, otherwise the agent reads
+// "100%" on a 5000-row-capped index as proof that every controller was audited. Reaching
+// the bound must still allow completion — blocking there would strand any repo too large to
+// index in one pass, which is the failure mode the bound exists to disclose, not to create.
+func TestCoverageGateTreatsTruncatedIndexAsLowerBound(t *testing.T) {
+	d := testDB(t)
+	defer d.Close()
+	task, err := d.CreateTask("coverage lower bound", "接口覆盖度达 100%", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.DeleteTask(task.ID) })
+	if err := d.SetTaskRouteIndex(task.ID, 3, false); err != nil {
+		t.Fatal(err)
+	}
+	cov, err := d.Assets().TaskCoverageWithSources(task.ID)
+	if err != nil {
+		t.Fatalf("TaskCoverageWithSources: %v", err)
+	}
+	if cov.RoutesExpected != 3 || cov.RoutesComplete {
+		t.Fatalf("coverage = (expected=%d, complete=%v), want (3, false)", cov.RoutesExpected, cov.RoutesComplete)
+	}
+
+	ts := NewToolSet(d.Exploration(task.ExplorationID), "planner")
+	ts.SetTaskID(task.ID)
+	ts.SetAssetStore(d.Assets(), d.Companies())
+	payload, _ := json.Marshal(map[string]any{"text": "接口覆盖度达 100%"})
+
+	msg, blocked := ts.coverageClaimViolation(&db.Node{Payload: payload})
+	if !blocked {
+		t.Fatal("below the lower bound the gate must still refuse")
+	}
+	if !strings.Contains(msg, "下界") {
+		t.Fatalf("refusal must state that the denominator is only a lower bound, got: %s", msg)
+	}
+
+	for i := 0; i < 3; i++ {
+		seedEndpoint(t, d, task.ID, "/api/b"+strconv.Itoa(i), "GET")
+	}
+	if msg, blocked := ts.coverageClaimViolation(&db.Node{Payload: payload}); blocked {
+		t.Fatalf("reaching the lower bound must not block completion forever, got: %s", msg)
+	}
 }

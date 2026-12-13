@@ -1,0 +1,392 @@
+# 审计线索规则 —— JavaScript / TypeScript
+#
+# 与 Java / Python 同一套契约：消费方是 LLM Agent，不是 CI 门禁；允许误报，不允许漏报。
+# 每条规则的 metadata.audit-hint 会被拼进 leads.txt 的最后一列，直接给 agent 读。
+#
+# 源只取请求对象上的属性（req.query.x / req.body.x / req.params.x），不取 xxx.query(...)
+# 这类"半截调用形状"——后者会同时命中 DB sink（db.query(...)），把整条语句当成污染源，
+# 于是用占位符的安全写法也报。
+rules:
+  - id: audit.js.command-taint
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: 请求输入流入命令执行或动态求值
+    metadata:
+      category: security
+      subcategory: rce
+      confidence: MEDIUM
+      impact: 远程命令执行
+      audit-hint: >-
+        exec/execSync 是把整串交给 shell，只要请求输入进了这段字符串就成立（用反引号
+        或 + 拼接）。spawn/spawnSync 在 shell:false 且命令固定时安全，但参数里再拼
+        sh -c 就又等同 exec。eval / new Function 只要参数可控即成立。
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: $REQ.query
+          - pattern: $REQ.query.$P
+          - pattern: $REQ.query[$P]
+          - pattern: $REQ.body
+          - pattern: $REQ.body.$P
+          - pattern: $REQ.body[$P]
+          - pattern: $REQ.params.$P
+          - pattern: $REQ.params[$P]
+          - pattern: $REQ.headers.$P
+          - pattern: $REQ.headers[$P]
+          - pattern: $REQ.cookies.$P
+          - pattern: $REQ.files.$P
+    pattern-sinks:
+      - pattern-either:
+          - pattern: exec(...)
+          - pattern: execSync(...)
+          - pattern: child_process.exec(...)
+          - pattern: child_process.execSync(...)
+          - pattern: "child_process.spawn($CMD, $ARGS, { ..., shell: true, ... })"
+          - pattern: "spawn($CMD, $ARGS, { ..., shell: true, ... })"
+          - pattern: eval(...)
+          - pattern: new Function(...)
+          - pattern: vm.runInNewContext(...)
+          - pattern: vm.runInThisContext(...)
+    pattern-sanitizers:
+      - pattern-either:
+          - pattern: parseInt(...)
+          - pattern: Number(...)
+          - pattern: parseFloat(...)
+    options:
+      taint_assume_safe_numbers: true
+
+  - id: audit.js.sql-taint
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: 请求输入进入 SQL 语句文本
+    metadata:
+      category: security
+      subcategory: sqli
+      confidence: MEDIUM
+      impact: 数据库数据泄露或篡改
+      audit-hint: >-
+        只看语句文本（第一个参数）。占位符写法（? / $1 且值放第二个数组参数）是安全的；
+        ${} 模板拼接、字符串 + 拼接才是注入。ORM 的 whereRaw / orderBy / select 拼接
+        同样按"字符串部分是否含输入"判断。
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: $REQ.query.$P
+          - pattern: $REQ.query[$P]
+          - pattern: $REQ.body.$P
+          - pattern: $REQ.body[$P]
+          - pattern: $REQ.params.$P
+          - pattern: $REQ.params[$P]
+          - pattern: $REQ.headers[$P]
+          - pattern: $REQ.cookies[$P]
+          - pattern: $REQ.files.$P
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: $DB.query($SINK)
+              - pattern: $DB.query($SINK, ...)
+              - pattern: $DB.execute($SINK)
+              - pattern: $DB.execute($SINK, ...)
+              - pattern: $DB.raw($SINK)
+              - pattern: $KNEX.raw($SINK)
+              - pattern: $SEQ.query($SINK, ...)
+              - pattern: $DB.whereRaw($SINK)
+              - pattern: $DB.orderByRaw($SINK)
+          - focus-metavariable: $SINK
+    pattern-sanitizers:
+      - pattern-either:
+          - pattern: parseInt(...)
+          - pattern: Number(...)
+    options:
+      taint_assume_safe_numbers: true
+
+  # 路径穿越与 SSRF 分开：判据不同（前缀校验 vs host 可控），合成一条时
+  # subcategory 只能取 path-traversal，SSRF 线索会被归错组。
+  - id: audit.js.path-traversal-taint
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: 请求输入流入文件路径
+    metadata:
+      category: security
+      subcategory: path-traversal
+      confidence: MEDIUM
+      impact: 任意文件读写、覆盖配置或落 webshell
+      audit-hint: >-
+        path.join(固定根, 输入) 不阻止 ..，必须 path.resolve 后校验前缀，或
+        path.basename 只取文件名。express 的 res.sendFile 默认不校验前缀，配合 ../
+        即可任意读取；res.download 同理。写入/删除类（writeFile / unlink / rm）
+        影响大于读取类。
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: $REQ.query.$P
+          - pattern: $REQ.query[$P]
+          - pattern: $REQ.body.$P
+          - pattern: $REQ.body[$P]
+          - pattern: $REQ.params.$P
+          - pattern: $REQ.params[$P]
+          - pattern: $REQ.headers[$P]
+          - pattern: $REQ.cookies[$P]
+          - pattern: $REQ.files.$P
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: $FS.readFile($SINK, ...)
+              - pattern: $FS.readFileSync($SINK, ...)
+              - pattern: $FS.createReadStream($SINK, ...)
+              - pattern: $FS.writeFile($SINK, ...)
+              - pattern: $FS.writeFileSync($SINK, ...)
+              - pattern: $FS.appendFile($SINK, ...)
+              - pattern: $FS.unlink($SINK, ...)
+              - pattern: $FS.unlinkSync($SINK)
+              - pattern: $FS.rm($SINK, ...)
+              - pattern: $FS.rmSync($SINK, ...)
+              - pattern: $FS.readdir($SINK, ...)
+              - pattern: $FS.statSync($SINK)
+              - pattern: $FS.existsSync($SINK)
+              - pattern: $RES.sendFile($SINK)
+              - pattern: $RES.sendFile($SINK, ...)
+              - pattern: $RES.download($SINK, ...)
+          - focus-metavariable: $SINK
+    pattern-sanitizers:
+      - pattern-either:
+          - pattern: path.basename(...)
+          - pattern: parseInt(...)
+    options:
+      taint_assume_safe_numbers: true
+
+  - id: audit.js.ssrf-taint
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: 请求输入作为出站请求地址
+    metadata:
+      category: security
+      subcategory: ssrf
+      confidence: MEDIUM
+      impact: 探测内网、访问云元数据接口
+      audit-hint: >-
+        看 URL 的 host 能否被输入整体改写（axios.get(req.query.url) 是典型 SSRF）；
+        只有 path/query 可控时危害降级。内网黑名单可绕（302、DNS rebinding），
+        看到黑名单仍判成立；白名单域名固定且输入只拼 path 的判误报。
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: $REQ.query.$P
+          - pattern: $REQ.query[$P]
+          - pattern: $REQ.body.$P
+          - pattern: $REQ.body[$P]
+          - pattern: $REQ.params.$P
+          - pattern: $REQ.params[$P]
+          - pattern: $REQ.headers[$P]
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: axios.get($SINK, ...)
+              - pattern: axios.post($SINK, ...)
+              - pattern: axios.put($SINK, ...)
+              - pattern: axios.delete($SINK, ...)
+              - pattern: "axios.request({ ..., url: $SINK, ... })"
+              - pattern: fetch($SINK, ...)
+              - pattern: http.get($SINK, ...)
+              - pattern: https.get($SINK, ...)
+              - pattern: request($SINK, ...)
+              - pattern: got($SINK, ...)
+          - focus-metavariable: $SINK
+    pattern-sanitizers:
+      - pattern-either:
+          - pattern: parseInt(...)
+    options:
+      taint_assume_safe_numbers: true
+
+  - id: audit.js.xss-taint
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: 请求输入直接写入响应或 DOM
+    metadata:
+      category: security
+      subcategory: xss
+      confidence: MEDIUM
+      impact: 反射型 XSS
+      audit-hint: >-
+        写进响应体（send / write / end / innerHTML / document.write / $().html）时看
+        有没有 HTML 转义：直接拼接请求参数即反射型 XSS。send / json 传对象时多数框架
+        会 JSON 序列化并带 Content-Type，判误报；innerHTML / document.write 一律成立
+        （除非先过 DOMPurify 或 textContent）。
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: $REQ.query.$P
+          - pattern: $REQ.query[$P]
+          - pattern: $REQ.body.$P
+          - pattern: $REQ.body[$P]
+          - pattern: $REQ.params.$P
+          - pattern: $REQ.params[$P]
+          - pattern: $REQ.headers[$P]
+    pattern-sinks:
+      - pattern-either:
+          - pattern: $RES.send(...)
+          - pattern: $RES.write(...)
+          - pattern: $RES.end(...)
+          - pattern: document.write(...)
+          - pattern: $JQ.html(...)
+      - patterns:
+          - pattern: $EL.innerHTML = $SINK
+          - focus-metavariable: $SINK
+      - patterns:
+          - pattern: $EL.outerHTML = $SINK
+          - focus-metavariable: $SINK
+    pattern-sanitizers:
+      - pattern-either:
+          - pattern: parseInt(...)
+          - pattern: Number(...)
+          - pattern: DOMPurify.sanitize(...)
+          - pattern: escapeHtml(...)
+    options:
+      taint_assume_safe_numbers: true
+
+  - id: audit.js.open-redirect-taint
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: 请求输入直接作为跳转目标
+    metadata:
+      category: security
+      subcategory: open-redirect
+      confidence: MEDIUM
+      impact: 钓鱼跳转；OAuth 回调可窃取授权码
+      audit-hint: >-
+        看目标是否被限制为同站相对路径：以 / 开头且拒绝 //evil.com、或过域名白名单
+        时判误报。只用输入拼 query（?next=固定）不算；res.location 与 res.redirect
+        等价。
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: $REQ.query.$P
+          - pattern: $REQ.query[$P]
+          - pattern: $REQ.body.$P
+          - pattern: $REQ.body[$P]
+          - pattern: $REQ.params.$P
+          - pattern: $REQ.params[$P]
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: $RES.redirect($SINK)
+              - pattern: $RES.redirect($CODE, $SINK)
+              - pattern: $RES.location($SINK)
+              - pattern: $RESP.redirect($SINK)
+          - focus-metavariable: $SINK
+    options:
+      taint_assume_safe_numbers: true
+
+  # NoSQL 注入：Mongo 的查询对象本身就带操作符语义，把请求对象整体交给 find /
+  # where 时，攻击者能用 $gt / $ne / $where 改写查询逻辑（绕过登录、拖库）。
+  - id: audit.js.nosql-injection-taint
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: 请求输入作为 NoSQL 查询条件
+    metadata:
+      category: security
+      subcategory: nosql
+      confidence: MEDIUM
+      impact: 绕过登录校验、拖库、$where 可执行 JS
+      audit-hint: >-
+        先确认 $COL 是 Mongo 的 Collection / Model，而不是数组（Array.find 的入参是
+        回调，判误报）。成立条件是"查询条件整体来自输入"：find(req.query) 或
+        find({ user: req.body.user }) 中值被传成对象时可注入 $ne/$gt；用
+        typeof 校验、或逐字段取值（req.body.name 字符串）的判误报。
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: $REQ.query
+          - pattern: $REQ.body
+          - pattern: $REQ.params.$P
+          - pattern: $REQ.query[$P]
+          - pattern: $REQ.body[$P]
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: $COL.find($SINK)
+              - pattern: $COL.find($SINK, ...)
+              - pattern: $COL.findOne($SINK)
+              - pattern: $COL.findOne($SINK, ...)
+              - pattern: $COL.findAndModify($SINK, ...)
+              - pattern: $COL.updateOne($SINK, ...)
+              - pattern: $COL.updateMany($SINK, ...)
+              - pattern: $COL.deleteOne($SINK, ...)
+              - pattern: $COL.deleteMany($SINK, ...)
+              - pattern: $COL.count($SINK, ...)
+              - pattern: $COL.countDocuments($SINK, ...)
+              - pattern: $COL.where($SINK)
+          - focus-metavariable: $SINK
+    options:
+      taint_assume_safe_numbers: true
+
+  # 原型链污染：merge / extend / assign 这类深拷贝把 __proto__ 当成普通 key 写进
+  # 目标对象，之后任何 "obj.isAdmin" 都被污染成 true。
+  - id: audit.js.prototype-pollution-taint
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: 请求输入被深度合并进对象（原型链污染）
+    metadata:
+      category: security
+      subcategory: prototype-pollution
+      confidence: MEDIUM
+      impact: 污染 Object.prototype，绕过权限判断或触发 RCE（gadget）
+      audit-hint: >-
+        只看第二个参数（被合并的源对象）。lodash < 4.17.12 的 merge / defaultsDeep、
+        jQuery.extend(true, ...)、Object.assign 都可被 __proto__ / constructor.prototype
+        穿透。输入先过 JSON Schema / 白名单键、或 lodash 升到修复版本的判误报。
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: $REQ.body
+          - pattern: $REQ.body.$P
+          - pattern: $REQ.query
+          - pattern: $REQ.query.$P
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: _.merge($T, $SINK, ...)
+              - pattern: _.mergeWith($T, $SINK, ...)
+              - pattern: _.defaultsDeep($T, $SINK, ...)
+              - pattern: $L.merge($T, $SINK, ...)
+              - pattern: $L.defaultsDeep($T, $SINK, ...)
+              - pattern: Object.assign($T, $SINK, ...)
+              - pattern: $.extend(true, $T, $SINK, ...)
+          - focus-metavariable: $SINK
+    options:
+      taint_assume_safe_numbers: true
+
+  - id: audit.js.template-injection-taint
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: 请求输入被当作模板源码编译
+    metadata:
+      category: security
+      subcategory: ssti
+      confidence: MEDIUM
+      impact: 模板注入可直接 RCE（EJS/Handlebars 的 JS 执行能力）
+      audit-hint: >-
+        只有"输入变成模板源码"才成立：ejs.render(输入) / handlebars.compile(输入) /
+        pug.render(输入)。res.render('固定视图', {v: 输入}) 是正常用法，判误报。
+        EJS 验证用 <%= 7*7 %>，Handlebars 用 {{#with "s" as |x|}}。
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: $REQ.query.$P
+          - pattern: $REQ.query[$P]
+          - pattern: $REQ.body.$P
+          - pattern: $REQ.body[$P]
+          - pattern: $REQ.params.$P
+          - pattern: $REQ.params[$P]
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: ejs.render($SINK, ...)
+              - pattern: $EJS.render($SINK, ...)
+              - pattern: handlebars.compile($SINK)
+              - pattern: $HB.compile($SINK)
+              - pattern: pug.render($SINK, ...)
+              - pattern: nunjucks.renderString($SINK, ...)
+          - focus-metavariable: $SINK
+    options:
+      taint_assume_safe_numbers: true

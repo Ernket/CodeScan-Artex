@@ -1,0 +1,494 @@
+# 审计线索规则 —— Java / Kotlin
+#
+# 这类规则的消费方是 LLM Agent，不是 CI 门禁。因此允许误报，不允许漏报：
+# 一条 lead 的代价是 agent 一次 Read，漏掉一个 sink 的代价是整条数据流没看过。
+# 每条规则的 metadata.audit-hint 会被拼进 leads.txt 的最后一列，直接给 agent 读。
+#
+# 源覆盖：@RequestParam / @PathVariable / @RequestHeader / @CookieValue / @RequestBody、
+# HttpServletRequest 的 parameter/header/queryString/body、MultipartFile 文件名。
+# 少一个入口，整条数据流就是盲区——Spring 项目里 header 和 cookie 常被忘掉。
+rules:
+  - id: audit.java.sql-concat-taint
+    languages: [java, kotlin]
+    severity: WARNING
+    message: 请求参数经字符串拼接进入 SQL 执行
+    metadata:
+      category: security
+      subcategory: sqli
+      confidence: MEDIUM
+      impact: 数据库数据泄露或篡改
+      audit-hint: >-
+        确认 $SQL 的拼接来源是否为 @RequestParam / @PathVariable / @RequestBody /
+        getParameter。若走 PreparedStatement 的 ? 占位绑定、或 MyBatis 的 #{}，
+        则判为误报；若走 ${} 则确认为注入。
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: (HttpServletRequest $R).getParameter(...)
+          - pattern: (HttpServletRequest $R).getParameterMap()
+          - pattern: (HttpServletRequest $R).getHeader(...)
+          - pattern: (HttpServletRequest $R).getQueryString()
+          - pattern: (HttpServletRequest $R).getRequestURI()
+          - pattern: "@RequestParam $T $V"
+          - pattern: "@PathVariable $T $V"
+          - pattern: "@RequestHeader $T $V"
+          - pattern: "@CookieValue $T $V"
+          - pattern: "@RequestBody $T $V"
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: $ST.executeQuery($SQL)
+              - pattern: $ST.execute($SQL)
+              - pattern: $ST.executeUpdate($SQL)
+              - pattern: $ST.addBatch($SQL)
+              - pattern: $JDBC.query($SQL, ...)
+              - pattern: $JDBC.queryForObject($SQL, ...)
+          - focus-metavariable: $SQL
+    pattern-sanitizers:
+      - pattern-either:
+          - pattern: Integer.parseInt(...)
+          - pattern: Long.parseLong(...)
+          - pattern: Integer.valueOf(...)
+          - pattern: UUID.fromString(...)
+    options:
+      taint_assume_safe_numbers: true
+
+  - id: audit.java.spring-permit-all
+    languages: [java, kotlin]
+    severity: INFO
+    message: 接口或路径被显式放行，未要求认证
+    metadata:
+      category: security
+      subcategory: authz
+      confidence: HIGH
+      impact: 权限面缺口候选（本身不是漏洞）
+      audit-hint: >-
+        这是权限面的缺口候选，不要直接登记为漏洞。对照 index/routes.txt 中同前缀的
+        其它接口：若同类接口都要求登录，则此处大概率缺失鉴权；若是登录/回调/健康检查
+        等本就公开的路径，判为误报。
+    patterns:
+      - pattern-either:
+          - pattern: $H.requestMatchers($P).permitAll()
+          - pattern: $H.antMatchers($P).permitAll()
+          - pattern: $H.mvcMatchers($P).permitAll()
+          - pattern: "@PreAuthorize(\"permitAll()\")"
+
+  - id: audit.java.cors-wildcard
+    languages: [java, kotlin]
+    severity: INFO
+    message: 跨域策略允许任意来源
+    metadata:
+      category: security
+      subcategory: cors
+      confidence: MEDIUM
+      impact: 配合 Cookie 鉴权时可被跨站读取响应
+      audit-hint: >-
+        单看 allowOrigin=* 不构成漏洞。只有同时 allowCredentials(true) 且鉴权走
+        Cookie 时才有实际影响；走 Authorization 头的接口判为误报。
+    patterns:
+      - pattern-either:
+          - pattern: "@CrossOrigin(origins = \"*\")"
+          - pattern: "@CrossOrigin(\"*\")"
+          - pattern: $R.addAllowedOrigin("*")
+          - pattern: $R.setAllowedOrigins("*")
+          - pattern: $R.allowedOrigins("*")
+
+  # ── 以下 6 条补的是 Java 侧此前完全没有覆盖的面：命令执行、反序列化、XXE、
+  #    表达式注入、SSRF/路径穿越、JNDI。企业 Java 项目的最高价值漏洞几乎都在这里，
+  #    缺了它们，一个典型的 Spring 应用扫完只会剩下 SQL 拼接一条线索。
+
+  - id: audit.java.command-taint
+    languages: [java, kotlin]
+    severity: ERROR
+    message: 请求参数流入命令执行
+    metadata:
+      category: security
+      subcategory: rce
+      confidence: MEDIUM
+      impact: 远程命令执行
+      audit-hint: >-
+        只看 shell 语义：Runtime.exec / $PB.command 收到的是整串（"sh -c " + 拼接、
+        "cmd /c " + 拼接）时几乎必中；ProcessBuilder 用列表传参且程序名固定时，只有
+        参数被拆成多个 token 才有影响。@RequestParam 已经过 Integer.parseInt /
+        枚举白名单的判误报。
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: (HttpServletRequest $R).getParameter(...)
+          - pattern: (HttpServletRequest $R).getHeader(...)
+          - pattern: (HttpServletRequest $R).getQueryString()
+          - pattern: "@RequestParam $T $V"
+          - pattern: "@PathVariable $T $V"
+          - pattern: "@RequestHeader $T $V"
+          - pattern: "@CookieValue $T $V"
+          - pattern: "@RequestBody $T $V"
+    pattern-sinks:
+      - pattern-either:
+          - pattern: Runtime.getRuntime().exec(...)
+          - pattern: new ProcessBuilder(...)
+          - pattern: $PB.command(...)
+    pattern-sanitizers:
+      - pattern-either:
+          - pattern: Integer.parseInt(...)
+          - pattern: Long.parseLong(...)
+          - pattern: UUID.fromString(...)
+    options:
+      taint_assume_safe_numbers: true
+
+  - id: audit.java.deserialization-taint
+    languages: [java, kotlin]
+    severity: WARNING
+    message: 不可信输入进入反序列化
+    metadata:
+      category: security
+      subcategory: deserialization
+      confidence: MEDIUM
+      impact: 反序列化 gadget chain 可直接 RCE
+      audit-hint: >-
+        先看类型：ObjectInputStream.readObject / XStream.fromXML 只要输入可控就成立，
+        再查类路径里有没有 commons-collections / c3p0 这类 gadget。fastjson 的
+        JSON.parse/parseObject 只有开启 autoType（ParserConfig.setAutoTypeSupport(true)
+        或 @type 未被关闭）时才成立，默认配置判误报。确认成立后按 RCE 登记。
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: (HttpServletRequest $R).getInputStream()
+          - pattern: (HttpServletRequest $R).getReader()
+          - pattern: (HttpServletRequest $R).getParameter(...)
+          - pattern: "@RequestBody $T $V"
+          - pattern: "@RequestParam $T $V"
+    pattern-sinks:
+      - pattern-either:
+          - pattern: $OIS.readObject()
+          - pattern: $XS.fromXML(...)
+          - pattern: JSON.parseObject(...)
+          - pattern: JSON.parse(...)
+    options:
+      taint_assume_safe_numbers: true
+
+  - id: audit.java.xxe-taint
+    languages: [java, kotlin]
+    severity: WARNING
+    message: 不可信 XML 进入未加固的解析器
+    metadata:
+      category: security
+      subcategory: xxe
+      confidence: MEDIUM
+      impact: 任意文件读取、SSRF、拒绝服务
+      audit-hint: >-
+        只有解析器没关外部实体时才成立：查同文件或工具类里是否对
+        DocumentBuilderFactory / SAXParserFactory / XMLInputFactory 设置了
+        disallow-doctype-decl=true 或 FEATURE_SECURE_PROCESSING。JAXB unmarshal、
+        SAXReader.read 同理。解析固定字符串的判误报。
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: (HttpServletRequest $R).getInputStream()
+          - pattern: (HttpServletRequest $R).getReader()
+          - pattern: (HttpServletRequest $R).getParameter(...)
+          - pattern: "@RequestBody $T $V"
+          - pattern: "@RequestParam $T $V"
+    pattern-sinks:
+      - pattern-either:
+          - pattern: $DB.parse(...)
+          - pattern: $SAX.parse(...)
+          - pattern: $SAXR.read(...)
+          - pattern: $U.unmarshal(...)
+    options:
+      taint_assume_safe_numbers: true
+
+  - id: audit.java.expression-injection-taint
+    languages: [java, kotlin]
+    severity: ERROR
+    message: 请求参数进入表达式引擎
+    metadata:
+      category: security
+      subcategory: rce
+      confidence: MEDIUM
+      impact: SpEL / OGNL / 脚本引擎求值导致 RCE
+      audit-hint: >-
+        SpEL 的 parseExpression、OGNL 的 getValue、ScriptEngine 的 eval 只要表达式串
+        可控即成立——"标准表达式"不等于"不可执行"。如果只有上下文变量可控、表达式是
+        常量模板，则退化为 SSTI：看模板里能否注入 ${...} 或 #{...}。
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: (HttpServletRequest $R).getParameter(...)
+          - pattern: (HttpServletRequest $R).getHeader(...)
+          - pattern: "@RequestParam $T $V"
+          - pattern: "@PathVariable $T $V"
+          - pattern: "@RequestBody $T $V"
+    pattern-sinks:
+      - pattern-either:
+          - pattern: $P.parseExpression(...)
+          - pattern: Ognl.getValue(...)
+          - pattern: $E.eval(...)
+          - pattern: $E.createExpression(...)
+    options:
+      taint_assume_safe_numbers: true
+
+  # SSRF 与路径穿越分开：危害、验证方法、误报判据都不同，合在一起 subcategory
+  # 只能二选一，leads 分组必然把一半线索归错类。
+  - id: audit.java.ssrf-taint
+    languages: [java, kotlin]
+    severity: WARNING
+    message: 请求参数流入出站 URL
+    metadata:
+      category: security
+      subcategory: ssrf
+      confidence: MEDIUM
+      impact: 探测内网、访问云元数据接口
+      audit-hint: >-
+        看 URL 的 host 能否被输入整体改写：只有 path/query 可控时危害降级。
+        内网黑名单可绕（302、DNS rebinding、IPv6 映射、十进制 IP），看到黑名单
+        仍判成立；白名单域名固定且输入只拼 path 的判误报。
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: (HttpServletRequest $R).getParameter(...)
+          - pattern: (HttpServletRequest $R).getHeader(...)
+          - pattern: "@RequestParam $T $V"
+          - pattern: "@PathVariable $T $V"
+          - pattern: "@RequestBody $T $V"
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: new URL($SINK)
+              - pattern: URI.create($SINK)
+              - pattern: $RT.getForObject($SINK, ...)
+              - pattern: $RT.postForObject($SINK, ...)
+              - pattern: $RT.exchange($SINK, ...)
+              - pattern: $WC.getForObject($SINK, ...)
+              - pattern: $WC.postForObject($SINK, ...)
+              - pattern: $WC.exchange($SINK, ...)
+          - focus-metavariable: $SINK
+    pattern-sanitizers:
+      - pattern-either:
+          - pattern: Integer.parseInt(...)
+          - pattern: Long.parseLong(...)
+    options:
+      taint_assume_safe_numbers: true
+
+  - id: audit.java.path-traversal-taint
+    languages: [java, kotlin]
+    severity: WARNING
+    message: 请求参数流入文件路径
+    metadata:
+      category: security
+      subcategory: path-traversal
+      confidence: MEDIUM
+      impact: 任意文件读写、覆盖配置或落 webshell
+      audit-hint: >-
+        看输入是否参与目录部分：new File(固定根, 输入) 仍可 ../ 穿越，必须
+        FilenameUtils.getName 截断，或 normalize 后校验前缀。MultipartFile 的
+        getOriginalFilename 直接拼路径是典型上传穿越。写入类（new FileOutputStream
+        / Files.write）影响大于读取类。
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: (HttpServletRequest $R).getParameter(...)
+          - pattern: (HttpServletRequest $R).getHeader(...)
+          - pattern: (HttpServletRequest $R).getRequestURI()
+          - pattern: $MF.getOriginalFilename()
+          - pattern: "@RequestParam $T $V"
+          - pattern: "@PathVariable $T $V"
+          - pattern: "@RequestHeader $T $V"
+          - pattern: "@CookieValue $T $V"
+          - pattern: "@RequestBody $T $V"
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: new File($SINK)
+              - pattern: new File($DIR, $SINK)
+              - pattern: Paths.get($SINK, ...)
+              - pattern: Paths.get($DIR, $SINK, ...)
+              - pattern: new FileInputStream($SINK)
+              - pattern: new FileOutputStream($SINK)
+              - pattern: new FileReader($SINK)
+              - pattern: new FileWriter($SINK)
+              - pattern: Files.readAllBytes($SINK)
+              - pattern: Files.newInputStream($SINK)
+              - pattern: Files.write($SINK, ...)
+              - pattern: Files.copy($SINK, ...)
+          - focus-metavariable: $SINK
+    pattern-sanitizers:
+      - pattern-either:
+          - pattern: Integer.parseInt(...)
+          - pattern: Long.parseLong(...)
+          - pattern: FilenameUtils.getName(...)
+    options:
+      taint_assume_safe_numbers: true
+
+  - id: audit.java.jndi-lookup
+    languages: [java, kotlin]
+    severity: WARNING
+    message: 运行时拼接的 JNDI 名称（Log4Shell 同型）
+    metadata:
+      category: security
+      subcategory: rce
+      confidence: MEDIUM
+      impact: 名称若来自日志/请求，可触发远程类加载
+      audit-hint: >-
+        常量名（java:comp/env/jdbc/...）是正常用法，判误报。要顺着名称的构造看来源：
+        日志内容、请求头、可热更新的配置——log4j2 的 ${jndi:ldap://...} 走的就是
+        这条路径。名称完全来自用户输入时确认为 JNDI 注入。
+    patterns:
+      - pattern-either:
+          - pattern: $CTX.lookup($NAME)
+          - pattern: $CTX.lookupLink($NAME)
+      - pattern-not: $CTX.lookup("...")
+      - pattern-not: $CTX.lookupLink("...")
+
+  # Jackson 多态反序列化：CVE 高发区。enableDefaultTyping / activateDefaultTyping
+  # 打开后，JSON 里的 @class 能指定任意类，配合 gadget 即 RCE。
+  - id: audit.java.jackson-default-typing
+    languages: [java, kotlin]
+    severity: ERROR
+    message: Jackson 开启了多态反序列化（autoType）
+    metadata:
+      category: security
+      subcategory: deserialization
+      confidence: HIGH
+      impact: gadget chain 可导致远程代码执行
+      audit-hint: >-
+        activateDefaultTyping / enableDefaultTyping 一旦作用在"接收外部 JSON"的
+        ObjectMapper 上即成立；@JsonTypeInfo(use = Id.CLASS) 同型。改用
+        activateDefaultTyping(..., PolymorphicTypeValidator) 且 validator 为白名单
+        子类时可判误报。只在内部 DTO 上使用、且 mapper 不解析外部输入时降级。
+    patterns:
+      - pattern-either:
+          - pattern: $M.enableDefaultTyping(...)
+          - pattern: $M.activateDefaultTyping(...)
+          - pattern: $M.enableDefaultTypingAsProperty(...)
+          - pattern: JsonTypeInfo.Id.CLASS
+
+  # XMLDecoder 天生不安全：它能实例化任意类并调用 setter，等价于"反射式反序列化"。
+  # 这里不做污点，因为只要出现就值得看一眼输入来源。
+  - id: audit.java.xmldecoder
+    languages: [java, kotlin]
+    severity: WARNING
+    message: 使用 XMLDecoder 解析外部 XML（反射式反序列化）
+    metadata:
+      category: security
+      subcategory: deserialization
+      confidence: MEDIUM
+      impact: 构造的 XML 可实例化任意类并执行代码
+      audit-hint: >-
+        确认 XML 的来源：来自请求体/上传文件/消息队列即成立（JDK 已标记 deprecated
+        且无安全配置项）。解析自家固定配置、且文件不可写时判误报。XStream 的
+        fromXML 与 XMLDecoder 同型，已在 deserialization-taint 里覆盖。
+    patterns:
+      - pattern: new XMLDecoder(...)
+
+  # SnakeYAML 默认构造器允许 !!java.net.URL 这类 tag 实例化任意类；
+  # SafeConstructor 之后才安全。
+  - id: audit.java.unsafe-yaml
+    languages: [java, kotlin]
+    severity: WARNING
+    message: SnakeYAML 使用默认构造器（可实例化任意类）
+    metadata:
+      category: security
+      subcategory: deserialization
+      confidence: MEDIUM
+      impact: 构造的 YAML 可触发任意类加载，导致 RCE
+      audit-hint: >-
+        看输入来源：解析外部 YAML 即成立。已传 SafeConstructor（或
+        Constructor 子类做了类白名单）的判误报。new Yaml() 只读自家 application.yml
+        这类不可写配置时降级为提示。
+    patterns:
+      - pattern: new Yaml(...)
+      - pattern-not: new Yaml(new SafeConstructor(...))
+      - pattern-not: new Yaml(new Constructor(...))
+
+  - id: audit.java.template-injection-taint
+    languages: [java, kotlin]
+    severity: ERROR
+    message: 请求参数被当作模板源码
+    metadata:
+      category: security
+      subcategory: ssti
+      confidence: MEDIUM
+      impact: 模板注入可直接 RCE（Thymeleaf/Freemarker 表达式）
+      audit-hint: >-
+        process($SINK, ctx) 的模板名由输入决定时：先看能否 ../ 读模板文件，再看能否
+        让模板内容包含表达式（Thymeleaf 的 __${...}__ 预处理）。模板是常量、只有
+        上下文变量来自输入时判误报——那是正常用法。
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: (HttpServletRequest $R).getParameter(...)
+          - pattern: (HttpServletRequest $R).getHeader(...)
+          - pattern: "@RequestParam $T $V"
+          - pattern: "@PathVariable $T $V"
+          - pattern: "@RequestBody $T $V"
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: $TE.process($SINK, ...)
+              - pattern: new Template($SINK, ...)
+              - pattern: $CFG.getTemplate($SINK, ...)
+          - focus-metavariable: $SINK
+    options:
+      taint_assume_safe_numbers: true
+
+  - id: audit.java.ldap-injection-taint
+    languages: [java, kotlin]
+    severity: WARNING
+    message: 请求参数拼进 LDAP 过滤器
+    metadata:
+      category: security
+      subcategory: injection
+      confidence: MEDIUM
+      impact: 绕过登录校验、枚举目录数据
+      audit-hint: >-
+        只看过滤器参数（search 的第二个参数）：LDAP 转义应使用
+        LdapEncoder.filterEncode / Spring 的 LdapUtils；输入直接拼 (uid= + 输入 + )
+        时成立，能构造 *)(uid=* 绕过。DN 可控（search 的第一个参数）是另一类问题，
+        同样值得登记。
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: (HttpServletRequest $R).getParameter(...)
+          - pattern: "@RequestParam $T $V"
+          - pattern: "@PathVariable $T $V"
+          - pattern: "@RequestBody $T $V"
+    pattern-sinks:
+      - patterns:
+          - pattern: $CTX.search($BASE, $SINK, ...)
+          - focus-metavariable: $SINK
+    pattern-sanitizers:
+      - pattern-either:
+          - pattern: LdapEncoder.filterEncode(...)
+          - pattern: LdapUtils.convertLdapException(...)
+    options:
+      taint_assume_safe_numbers: true
+
+  - id: audit.java.open-redirect-taint
+    languages: [java, kotlin]
+    severity: WARNING
+    message: 请求参数直接作为跳转目标
+    metadata:
+      category: security
+      subcategory: open-redirect
+      confidence: MEDIUM
+      impact: 钓鱼跳转；OAuth/SSO 场景可窃取授权码
+      audit-hint: >-
+        看目标是否被限制为同站相对路径：Spring 的 RedirectView 默认会展开相对路径，
+        sendRedirect 不会；校验了以 / 开头且拒绝 //evil.com、或过域名白名单时判误报。
+        只拼 query（/login?next=固定）不算。
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: (HttpServletRequest $R).getParameter(...)
+          - pattern: (HttpServletRequest $R).getHeader(...)
+          - pattern: "@RequestParam $T $V"
+          - pattern: "@RequestHeader $T $V"
+          - pattern: "@RequestBody $T $V"
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: $RESP.sendRedirect($SINK, ...)
+              - pattern: $RESP.setHeader("Location", $SINK)
+          - focus-metavariable: $SINK
+    options:
+      taint_assume_safe_numbers: true

@@ -6,6 +6,27 @@
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-13
+
+### 静态扫描线索（Semgrep）
+
+#### 修复的问题
+
+- **内置运行时不再被当成普通 semgrep 二进制启动（P0）**：服务端先用 `Resolve()` 取到可执行文件路径，再作为 `Options.Bin` 传回 `Run`，`Run` 内部又走一次 `ResolveRunner`——内置运行时的 `-P -c <引导脚本>` 与 `ARTEX_SEMGREP_SITE` 因此全部丢失，内置 CPython 被以 `python.exe scan ...` 启动，退出码 2。发布包默认带内置运行时、目标机没有 PATH semgrep，于是**每个任务都是 0 条线索**；集成测试不传 `Bin`、落在 PATH 安装上，所以一直全绿。现在删除 `Resolve()`，改为只返回 error 的 `Available()`（没有路径可回填，这个错误在类型上写不出来），服务端透传配置值。
+- **相对数据目录下扫描不再必然失败（P0）**：`Run` 把 `srcRoot` 同时用作扫描目标和 `cmd.Dir`，相对路径叠加成 `srcRoot/srcRoot`，semgrep 报 `Invalid scanning root` 并退出 2。`config.BaseDir()` 在 `go run` 下返回 `"."`，所以开发模式（`dev.sh`）的扫描从来没成功过；生产包因可执行文件在绝对路径下而掩盖了它。现在 `Run` 开头统一 `filepath.Abs`。
+- **`// nosemgrep` 不再能压掉命中（P1）**：semgrep 默认启用 nosem 注释，被审计的仓库用一行注释就能删除自己的线索，从他人 CI 继承的注释也会造成无声漏报。现在 runner 固定加 `--disable-nosem`；这与 `.semgrepignore` 属同一类完整性问题，区别是那个只能告警（不动证据树），这个能直接关掉。
+- **内置运行时不再能被被审计代码劫持（P0）**：扫描以 `python -c` 启动，而 CPython 对 `-c` 会把**当前工作目录**放进 `sys.path[0]`；工作目录正是被审计源码根，于是上传包里的 `json.py` / `subprocess.py` 会顶替标准库并在扫描进程里执行（该进程继承平台环境，含 DB DSN 与 LLM Key）。现在启动参数加 `-P`，同时 `childEnv` 强制 `PYTHONSAFEPATH=1`，两条独立生效。
+- **仓库自带 `.semgrepignore` / `.gitignore` 的静默扫空如实上报**：这两种文件会让扫描得到 `files=0 / findings=0` 且退出码 0（`--include` 无法覆盖，JSON 里也没有 skipped 字段）。现在扫描后检查源码根，命中则写进 `detail`、`INDEX.md` 的标记块和界面上的黄色告警行，明确「没有命中 ≠ 没有问题」；**不改动证据树**。
+- **超时不再留下 `semgrep-core` 孤儿进程**：`exec.CommandContext` 只 kill 直接子进程，pysemgrep 另起的 `semgrep-core` 会继续烧 CPU，并在 Windows 上一直持有源码目录句柄（任务删除/归档的 `RemoveAll` 报 "being used by another process"）。现在用 `cmd.Cancel` 杀进程组（Windows 走 `taskkill /T`）并设 `cmd.WaitDelay`。
+- **读取失败不再伪装成「尚未扫描」**：前端新增独立的错误态与重试按钮；后端读扫描状态失败时通过 `run_error` 明说，而不是让 `run` 为空被渲染成「任务有源码后会自动扫一次」。
+- **轮询遇到瞬时失败不再永久停更**：连续失败按 1s/2s/3s 退避重试，此前一次抖动就会停在「扫描中」直到切走再切回。
+- **`hint` 改按 rune 截断**：400 字节的预算把 `audit.php.request-to-sink` 的 250 字（470 字节）提示尾部「已过 intval / 白名单的判误报」切掉了，而那正是这一列存在的理由；`Message` / `ErrorDetail` 共用同一处预算，一并修正。
+- **默认流程不再对同一份源码扫两遍**：启动任务时若已有 `ok` 记录、规则 hash 未变且 `leads.txt` 还在，直接复用；重扫按钮与重新上传源码不受影响。
+- **扫描失败会改写 `INDEX.md` 的线索块**：此前失败只记日志，Agent 依据「有没有这一节」判断线索是否新鲜，会把上一次的计数当成这次的结果。现在写明「本次扫描未成功 + 原因 + 时间」，并给成功块补上扫描时间。
+- **写 `leads.txt` 失败时 DB 不再记新计数**：改为照抄上一次的计数，保证 DB 描述的就是用户与 Agent 实际看到的那份文件。
+- 轮询不再每 3 秒读一次配置文件 + 查一次 PATH（10s 缓存），且接口不再返回宿主机绝对路径；打包 wheel 缓存键补上 Python 版本与 ABI（升 Python 时会复用错误 wheel）；配置注释补上 `ARTEX_SEMGREP_CONCURRENCY`；删除从未落盘的 `EndLine` 死字段。
+- **CI 补上规则与运行时的验证**：新增 `checks` job 跑 `go build ./...`、`semgrep --validate`、`semgrep --test`；发布包解开后真的 `import semgrep` 并校验许可证文件，Windows 包补上解释器与 site-packages 的存在性检查。
+
 ## [0.3.6] - 2026-12-12
 
 ### 漏洞自动复核

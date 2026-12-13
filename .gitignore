@@ -37,9 +37,14 @@ Thumbs.db
 # claude code local state
 .claude/
 
+# 可选外部路由识别器（OWASP Noir）：本机安装，不入库
+/tools/noir/
+
 # 内嵌前端的单二进制产物
 /artex
 /artex.exe
+/artex-*.exe
+artex-dev.exe
 # 一键更新在可执行文件旁留下的中间产物（暂存件 / 备份 / 失败版本 / 升级标记）
 /artex.new
 /artex.new.sha256
@@ -63,3 +68,7 @@ Thumbs.db
 
 # WorkBuddy 本地记忆/会话数据（含本机信息，不提交）
 .workbuddy/
+
+# 打包时下载/解包的内置 semgrep 运行时（见 build.sh 与 semgrep/bundle/）
+/.semgrep-bundle-cache/
+/build/

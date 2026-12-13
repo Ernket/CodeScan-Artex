@@ -1,0 +1,207 @@
+# 审计线索规则 —— 与语言无关的凭证扫描
+#
+# 这条规则替代了 srcindex 里没有的能力。它单条就能产出一批 lead，
+# 但也是噪音最容易失控的一条：占位符、示例值、测试夹具必须靠 pattern-not-regex 排掉，
+# 否则 agent 会把预算全花在确认 changeme 不是真密码上。
+rules:
+  - id: audit.generic.hardcoded-secret
+    languages: [generic]
+    severity: WARNING
+    message: 源码中出现疑似硬编码凭证
+    metadata:
+      category: security
+      subcategory: secret
+      confidence: HIGH
+      impact: 凭证泄露，可直接接管外部服务
+      audit-hint: >-
+        先判真假：xxx / changeme / example / your_ / ${VAR} / {{ }} / **** 一律误报。
+        确认为有效凭证时按"凭证泄露"登记，并写明轮换建议与影响面（该 key 能访问什么）。
+        注意配置文件里的密文（base64、AES）不算泄漏，除非密钥同仓。
+    paths:
+      include:
+        - "*.java"
+        - "*.kt"
+        - "*.py"
+        - "*.js"
+        - "*.ts"
+        - "*.php"
+        - "*.go"
+        - "*.rb"
+        - "*.yml"
+        - "*.yaml"
+        - "*.properties"
+        - "*.json"
+        - "*.xml"
+        - "*.env"
+        - "*.conf"
+        - "*.ini"
+      exclude:
+        - "*/node_modules/*"
+        - "*/vendor/*"
+        - "*/test/*"
+        - "*/tests/*"
+        - "*/__tests__/*"
+        - "*.min.js"
+        - "*.lock"
+    patterns:
+      - pattern-regex: (?i)(password|passwd|pwd|secret|access[_-]?key|private[_-]?key|api[_-]?key|app[_-]?secret|token)\s*[:=]\s*["'][^"'\s]{8,}["']
+      - pattern-not-regex: (?i)(password|passwd|pwd|secret|access[_-]?key|private[_-]?key|api[_-]?key|app[_-]?secret|token)\s*[:=]\s*["'](\$\{|\{\{|<|%|\*{3,}|x{3,}|changeme|placeholder|example|sample|dummy|fake|mock|test|your[_-]?|todo|none|null|true|false)
+
+  # 私钥与 AWS 访问密钥：命中即几乎无争议，且当前 generic 规则抓不到（PEM 里没有
+  # password= 这样的键值，AKIA... 也不带 token 字样）。两条都排除测试夹具目录。
+  - id: audit.generic.private-key
+    languages: [generic]
+    severity: ERROR
+    message: 源码中出现私钥块
+    metadata:
+      category: security
+      subcategory: secret
+      confidence: HIGH
+      impact: 私钥泄露可冒充服务、解密流量或签发 token
+      audit-hint: >-
+        先确认不是测试夹具（路径含 test/example 或注释写明示例）。真私钥按凭证泄露
+        登记，写明用途（SSH / TLS / JWT 签名）与影响面，并给出轮换建议。
+        -----BEGIN CERTIFICATE----- 是公钥证书，不属于本条。
+    paths:
+      exclude:
+        - "*/node_modules/*"
+        - "*/vendor/*"
+        - "*/test/*"
+        - "*/tests/*"
+        - "*/__tests__/*"
+        - "*_test.go"
+        - "*_test.py"
+    patterns:
+      - pattern-regex: '-----BEGIN (?:[A-Z0-9]+ )?PRIVATE KEY-----'
+
+  - id: audit.generic.aws-access-key
+    languages: [generic]
+    severity: ERROR
+    message: 源码中出现 AWS Access Key ID
+    metadata:
+      category: security
+      subcategory: secret
+      confidence: HIGH
+      impact: 若配套 Secret Key 同仓，可直接接管云账号
+      audit-hint: >-
+        Access Key ID 本身不是秘密，但它唯一标识账号且常与 Secret Key 写在同一处：
+        先搜同一文件/env 里的 40 位 Secret，再确认这对密钥的权限（S3 / EC2 / IAM）。
+        文档里的 AKIA...EXAMPLE 是示例，判误报。
+    paths:
+      exclude:
+        - "*/node_modules/*"
+        - "*/vendor/*"
+    patterns:
+      - pattern-regex: '\b(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA|ABIA|ACCA)[0-9A-Z]{16}\b'
+      - pattern-not-regex: (?i)EXAMPLE
+
+  # 已知厂商前缀的访问令牌：前缀 + 固定长度几乎不会出现在正常文本里，
+  # 是 secrets 扫描里 precision 最高的一类，一次命中就是一个可用的凭证。
+  # 占位符 / 文档示例靠 pattern-not-regex 排掉（xxxx / placeholder / example）。
+  - id: audit.generic.token-format
+    languages: [generic]
+    severity: ERROR
+    message: 源码中出现已知格式的访问令牌
+    metadata:
+      category: security
+      subcategory: secret
+      confidence: HIGH
+      impact: 令牌泄露可直接接管代码仓库、CI、支付或消息通道
+      audit-hint: >-
+        厂商前缀 + 固定长度，命中基本无争议。先确认不是文档示例（xxxxxxxx /
+        placeholder / example 已排除），再看同文件有没有配套 secret；按凭证泄露
+        登记，写明这个 token 能做什么（仓库写权限 / 发消息 / 扣款）与吊销入口。
+        JWT 形态的串不在本条（多为过期会话），需要时按 token 泄露单独确认。
+    paths:
+      include:
+        - "*.java"
+        - "*.kt"
+        - "*.py"
+        - "*.js"
+        - "*.ts"
+        - "*.go"
+        - "*.php"
+        - "*.rb"
+        - "*.yml"
+        - "*.yaml"
+        - "*.properties"
+        - "*.json"
+        - "*.xml"
+        - "*.env"
+        - "*.conf"
+        - "*.ini"
+        - "*.sh"
+        - "*.md"
+      exclude:
+        - "*/node_modules/*"
+        - "*/vendor/*"
+        - "*/test/*"
+        - "*/tests/*"
+        - "*/__tests__/*"
+        - "*.min.js"
+        - "*.lock"
+    patterns:
+      - pattern-either:
+          - pattern-regex: '\bghp_[0-9A-Za-z]{36}\b'
+          - pattern-regex: '\bgho_[0-9A-Za-z]{36}\b'
+          - pattern-regex: '\bghs_[0-9A-Za-z]{36}\b'
+          - pattern-regex: '\bghu_[0-9A-Za-z]{36}\b'
+          - pattern-regex: '\bgithub_pat_[0-9A-Za-z_]{22,}'
+          - pattern-regex: '\bglpat-[0-9A-Za-z_\-]{20,}'
+          - pattern-regex: '\bxox[baprs]-[0-9A-Za-z\-]{10,}'
+          - pattern-regex: 'https://hooks\.slack\.com/services/[A-Z0-9]+/[A-Z0-9]+/[A-Za-z0-9]+'
+          - pattern-regex: '\bsk_live_[0-9A-Za-z]{20,}'
+          - pattern-regex: '\bAIza[0-9A-Za-z_\-]{35}\b'
+          - pattern-regex: '\bnpm_[0-9A-Za-z]{36}\b'
+          - pattern-regex: '\bpypi-AgEIcHlwaS5vcmc[0-9A-Za-z_\-]{20,}'
+          - pattern-regex: '\bSG\.[0-9A-Za-z_\-]{22}\.[0-9A-Za-z_\-]{43}\b'
+          - pattern-regex: '\bya29\.[0-9A-Za-z_\-]{20,}'
+      - pattern-not-regex: (?i)(example|placeholder|xxxxxxxx|your[_-]|dummy|sample)
+
+  # 带凭据的连接串：这是"配置里能直接拿到库"的最短路径，而且格式固定、误报少。
+  # 占位符（user:password@）与模板变量（${...}）用 pattern-not-regex 排掉。
+  - id: audit.generic.db-uri-credentials
+    languages: [generic]
+    severity: ERROR
+    message: 连接串中内嵌了明文账号密码
+    metadata:
+      category: security
+      subcategory: secret
+      confidence: HIGH
+      impact: 拿到连接串即可直连数据库/缓存/消息队列
+      audit-hint: >-
+        先确认这段连接串指向的是生产实例还是本地开发（localhost / 127.0.0.1 /
+        dev 库降级）。生产库的明文口令按凭证泄露登记，说明该账号权限，并检查同一
+        文件里有没有公网地址。占位符（user:password@、${DB_PASS}）已排除。
+    paths:
+      include:
+        - "*.java"
+        - "*.kt"
+        - "*.py"
+        - "*.js"
+        - "*.ts"
+        - "*.go"
+        - "*.php"
+        - "*.rb"
+        - "*.yml"
+        - "*.yaml"
+        - "*.properties"
+        - "*.json"
+        - "*.xml"
+        - "*.env"
+        - "*.conf"
+        - "*.ini"
+        - "*.sh"
+        - "*.tf"
+      exclude:
+        - "*/node_modules/*"
+        - "*/vendor/*"
+        - "*/test/*"
+        - "*/tests/*"
+        - "*/__tests__/*"
+        - "*.min.js"
+        - "*.lock"
+        - "*.example"
+    patterns:
+      - pattern-regex: '\b(?:postgres|postgresql|mysql|mongodb|mongodb\+srv|redis|amqp|amqps|mssql|sqlserver)://[^\s:@/]+:[^\s@/]+@'
+      - pattern-not-regex: (?i):(pass|password|pwd|secret|changeme|example|placeholder|dummy|xxx+|\$\{|\{\{|<|%)[^@]*@

@@ -7,7 +7,35 @@ permissions:
   contents: write # 创建 Release 需要
 
 jobs:
-  # ① 前端静态导出（一次），产物给交叉编译各平台复用
+  # ① 规则包与 Go 代码的静态检查（不产出任何东西，失败就挡住发布）
+  #
+  # 这一层此前完全没有：规则从来没有在 CI 里被解析过，一个缩进错位的 YAML 会让
+  # semgrep 把整条规则静默跳过（不是报错），而 release 只检查 zip 里有没有解释器路径。
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          cache: true
+      - run: go build ./...
+      # 版本与 build.sh 的 ARTEX_SEMGREP_VERSION 保持一致：校验用的是发布包里跑的那一版。
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install "semgrep==1.157.0"
+      - name: Validate rule packs
+        env:
+          SEMGREP_SETTINGS_FILE: ${{ runner.temp }}/settings.yml
+        run: semgrep --validate --config semgrep/rules
+      - name: Run rule fixtures
+        env:
+          SEMGREP_SETTINGS_FILE: ${{ runner.temp }}/settings.yml
+        # audit-*.{py,ts,java,php,go} 带注释断言：命中行必须有对应 id，清洗过的那行不许命中。
+        run: semgrep --test --config semgrep/rules semgrep/rules
+
+  # ② 前端静态导出（一次），产物给交叉编译各平台复用
   frontend:
     runs-on: ubuntu-latest
     steps:
@@ -26,9 +54,9 @@ jobs:
           name: web-dist
           path: web/out
 
-  # ② 五平台交叉编译（内嵌前端）+ 打 zip
+  # ③ 五平台交叉编译（内嵌前端）+ 打 zip
   binaries:
-    needs: frontend
+    needs: [checks, frontend]
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -60,11 +88,47 @@ jobs:
           ARTEX_COMPRESS: "0"
           ARTEX_PACKAGE: "1"
           ARTEX_PACKAGE_DIR: dist
+          # 完整包：把 CPython + semgrep 运行时打进 zip，目标机器无需任何环境。
+          ARTEX_SEMGREP_BUNDLE: "1"
         run: |
           ./build.sh --target "${ARTEX_TARGET_OS}/${ARTEX_TARGET_ARCH}"
+      - name: Verify bundled semgrep runtime (linux amd64)
+        if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
+        run: |
+          unzip -l dist/*.zip | grep -q '/semgrep/python/bin/python3' \
+            || { echo "内置 semgrep 运行时没有进包"; exit 1; }
+          # 路径存在 ≠ 能跑：wheel 解错层、ABI 对不上、site-packages 缺包，都要等包解开
+          # 才暴露，用户拿到的是"static scan 永远 unavailable"。这里对着发布包里的解释器
+          # 真的 import 一次（顺带查许可证文件：LGPL-2.1 要求随二进制分发原文，
+          # 一旦失守包就不合规，而运行时没有任何症状提醒你）。
+          rm -rf /tmp/pkg && mkdir -p /tmp/pkg && unzip -q dist/*.zip -d /tmp/pkg
+          root=$(find /tmp/pkg -mindepth 1 -maxdepth 1 -type d | head -n1)
+          test -n "$root" || { echo "zip 里没有顶层目录"; exit 1; }
+          test -x "$root/semgrep/python/bin/python3" || { echo "内置解释器不可执行: $root"; exit 1; }
+          test -f "$root/LICENSE.semgrep" || { echo "缺 semgrep 许可证原文（LICENSE.semgrep）"; exit 1; }
+          "$root/semgrep/python/bin/python3" -c '
+          import sys
+          sys.argv = ["semgrep", "--version"]
+          from semgrep.console_scripts.pysemgrep import main
+          sys.exit(main())
+          '
+          # semgrep.__version__ 并不存在（1.157 的 __init__ 里没有），版本只能问元数据。
+          "$root/semgrep/python/bin/python3" -c 'from importlib.metadata import version; print("bundled semgrep", version("semgrep"))'
+      # Windows 包里解释器叫 python.exe、site-packages 在 Lib/ 下（不是 lib/python3.x/），
+      # 且这份 zip 无法在 ubuntu runner 上执行：只校验结构，能 import 的验证由上面的
+      # linux 包承担（两者是同一套 wheel）。
+      - name: Verify bundled semgrep runtime (windows zip)
+        if: matrix.goos == 'windows'
+        run: |
+          unzip -l dist/*.zip | grep -q 'semgrep/python/python.exe' \
+            || { echo "Windows 包里没有内置 CPython"; exit 1; }
+          unzip -l dist/*.zip | grep -q 'semgrep/python/Lib/site-packages/semgrep/__init__.py' \
+            || { echo "Windows 包里没有 semgrep 的 site-packages"; exit 1; }
+          unzip -l dist/*.zip | grep -q 'LICENSE.semgrep' \
+            || { echo "Windows 包缺 semgrep 许可证原文"; exit 1; }
       - name: Smoke test Linux amd64 binary
         if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
-        run: dist/artex-linux-amd64/artex -h
+        run: dist/codescan-artex-linux-amd64/codescan-artex -h
       - uses: actions/upload-artifact@v4
         with:
           name: pkg-${{ matrix.goos }}-${{ matrix.goarch }}

@@ -565,7 +565,12 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 					m["routes_registered"] = cov.RoutesRegistered
 					m["route_pct"] = cov.RoutePct
 					if cov.RoutesExpected > 0 {
-						m["routes_note"] = "接口对账：routes_expected 是源码索引里识别到的候选路由条数（独立于你登记了什么），routes_registered 是范围内已登记的 endpoint 数。两者差距大 = 还有整片接口没被登记/没审；目标要求接口覆盖度时，route_pct 未达标就不要 prove_goal。索引在任务目录的 sourceref/index/routes.txt，可直接 Read/Grep 复核。"
+						note := "接口对账：routes_expected 是源码索引里去重后的候选接口数（按 (方法,路径) 去重，已排除 MOUNT 挂载点与路径不可解析的占位行；独立于你登记了什么），routes_registered 是范围内已登记的 endpoint 数。两者差距大 = 还有整片接口没被登记/没审；目标要求接口覆盖度时，route_pct 未达标就不要 prove_goal。索引在任务目录的 sourceref/index/routes.txt，可直接 Read/Grep 复核。"
+						if !cov.RoutesComplete {
+							note += "⚠️ 该任务的源码索引在扫描时被截断（见 sourceref/INDEX.md 的截断说明），routes_expected 只是【下界】：达到 100% 只代表已识别的接口都登记了，不代表接口已齐。不要用它证明「接口全覆盖」；未进索引的目录/模块需要直接 Grep 源码补审。"
+						}
+						m["routes_complete"] = cov.RoutesComplete
+						m["routes_note"] = note
 					}
 				}
 			}
@@ -1292,6 +1297,12 @@ var reCoverageKeyword = regexp.MustCompile(`(?i)覆盖|coverage|covered`)
 //     asset denominator for the rest);
 //   - the measurement is strictly below the claim.
 //
+// An incomplete source index (routes_expected is only a LOWER bound because the scan was
+// truncated) still gates the same way: the bound is necessary, so falling below it is a
+// definite gap. Reaching it is NOT treated as proof — the refusal message and the coverage
+// note say so instead, because blocking on "you only hit a lower bound" would stall tasks
+// whose repo is too large to index in one pass.
+//
 // When the metric is unmeasurable it stays silent: turning "no data" into a hard block
 // would strand tasks whose source index could not be built.
 func (t *ToolSet) coverageClaimViolation(goal *db.Node) (string, bool) {
@@ -1327,9 +1338,13 @@ func (t *ToolSet) coverageClaimViolation(goal *db.Node) (string, bool) {
 	if cov.RoutesExpected > 0 && (mentionsRoutes || !mentionsAssets) {
 		got := float64(cov.RoutesRegistered) * 100 / float64(cov.RoutesExpected)
 		if got+1e-9 < wantF {
+			bound := ""
+			if !cov.RoutesComplete {
+				bound = "注意：该任务的源码索引被截断，routes_expected 只是【下界】（真实接口只会更多）；补齐到这个数也不等于接口已齐，还需要对未进索引的目录直接 Grep 源码。"
+			}
 			return fmt.Sprintf("拒绝标记 met：目标要求接口覆盖度 %s%%，而源码索引实测 routes_registered=%d / routes_expected=%d = %.1f%%。"+
-				"未达标就 prove_goal 属于提前盖章。请先派意图补齐缺口（索引清单在 sourceref/index/routes.txt，可 Grep 出还没登记的路由），达标后再标记。",
-				m[1], cov.RoutesRegistered, cov.RoutesExpected, got), true
+				"未达标就 prove_goal 属于提前盖章。请先派意图补齐缺口（索引清单在 sourceref/index/routes.txt，可 Grep 出还没登记的路由），达标后再标记。%s",
+				m[1], cov.RoutesRegistered, cov.RoutesExpected, got, bound), true
 		}
 	}
 	if cov.Denominator > 0 && cov.Pct != nil {

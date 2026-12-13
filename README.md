@@ -32,10 +32,14 @@ SCA Audit 把「审计一个代码仓库」拆成**可并行的意图**，交给
 | 输入 | 代码 | 代码（**只读**） |
 | 产出 | 规则命中列表 | **接口清单 + 每条接口所需权限**、缺陷结论（带 `文件:行号` + 代码片段）、依赖可达性判定 |
 | 判断依据 | 模式匹配 | 读完整条**数据流**：参数从哪来 → 过没过校验 → 到没到 Sink |
-| 误报处理 | 人工逐条看 | **独立会话复核**，结论三态回写漏洞状态 |
+| 误报处理 | 人工逐条看 | **自动复核**（黑盒定级）+ 独立会话三态结论回写漏洞状态 |
 | 过程 | 黑盒 | 探索图 + 每次工具调用留痕，可复算 |
 
-**只做静态分析。** **审计运行期**不发起任何网络请求、不执行任何系统命令、不做任何运行时验证——结论必须由源码证据支撑。这不是靠提示词约束，而是**在工具装配层物理删除**（见下节）。
+平台内部也跑 **Semgrep**（57 条规则随二进制内置），但它只负责产出**候选线索**：一条线索 = 危险位置 + 疑似可控来源。命中不会直接变成漏洞，也不写发现列表——是否成立必须由 Agent 回源码按「入口 → 参数 → Sink」逐段验证。
+
+**只做静态分析。** **Agent 在审计运行期**不发起任何网络请求、不执行任何系统命令、不做任何运行时验证——结论必须由源码证据支撑。这不是靠提示词约束，而是**在工具装配层物理删除**（见下节）。
+
+平台侧另有两个**本地子进程**（Semgrep、可选的 OWASP Noir），它们同样零出站：Semgrep 以 `--metrics=off` / `--disable-version-check` 运行，且只接受本地 `--config`（规则来自内置目录，不会用 `p/...` 云端规则）；Noir 用一次性 `NOIR_HOME` + 空 `NOIR_AI_KEY` 启动，机器级配置里的 AI / 探测开关带不进来。
 
 唯一的例外是**平台自身**的源码搬运：创建任务时可以由服务端去 GitHub 或 GitLab 下载公开仓库的归档包（`githubsrc/`），产出一个和手动上传 zip 完全相同的源码目录。这条通道只出站到 `github.com` / `api.github.com` / `codeload.github.com` / `objects.githubusercontent.com` / `gitlab.com`（域名白名单 + 逐跳重定向校验 + 拨号期拒绝环回/内网/链路本地地址），不接受用户传入的任意 URL——请求地址由解析后的 `{provider,path,ref}` 重新拼装，因此不存在 SSRF 面。Agent 侧一行的权限都没有放宽：下载发生在 Agent 启动之前，Agent 看到的仍然只是本地只读源码。
 
@@ -117,9 +121,17 @@ var codeAuditDeniedTools = []string{
 | :---: | :---: |
 | ![Agent](screenshots/agents.png) | ![LLM](screenshots/llm.png) |
 
-| 后端日志（工具调用 / 拦截 / 依赖索引） |
+| 后端日志（工具调用 / 拦截 / 依赖索引） | 扫描线索（Semgrep · 状态条 + 严重度筛选） |
+| :---: | :---: |
+| ![日志](screenshots/logs.png) | ![扫描线索](screenshots/leads.png) |
+
+| 线索展开（「怎么否掉它」逐条核对） | 漏洞自动复核（自动复核标记 · 等级变化） |
+| :---: | :---: |
+| ![线索展开](screenshots/leads-detail.png) | ![自动复核](screenshots/auto-review.png) |
+
+| 系统设置 · 外部路由识别（OWASP Noir，可选） |
 | :---: |
-| ![日志](screenshots/logs.png) |
+| ![Noir](screenshots/settings-noir.png) |
 
 ---
 
@@ -226,19 +238,58 @@ flowchart LR
 
 只有三步全过才登记为漏洞。**仅凭版本命中 CVE、或「用了字符串拼接」就上报是被明令禁止的**——嫌疑项只能记为「存疑/待核实」。
 
-### 漏洞复核（独立会话 · 三态结论）
+### 静态扫描线索（Semgrep）：候选点，不是结论
 
-从漏洞详情或列表手动发起，平台会拉一个**独立的复核 Agent 会话**，它只复核这一个漏洞：重新核对触发路径是否可达、危险输入是否可控、关键校验是否真的缺失、原证据（`文件:行号` + 代码片段）是否真实存在且没断章取义。**主动证伪优先**——存在有效校验、路径不可达、仅测试/死代码、只靠版本推断，都算复核通过（方向相反）。
+平台内置一套**为代码审计写的** Semgrep 规则（57 条：Java / Python / PHP / Go / JS 与通用凭证），规则文件 `go:embed` 进二进制，不联网拉 Registry。源码上传完成与任务启动时各异步触发一次，结果写到 `sourceref/index/leads.txt`，并在 `sourceref/INDEX.md` 打一个标记块；任务详情的「扫描线索」Tab 是同一份数据的可视化。
 
-结论三态，会话成功结束且结论为 `confirmed` 时，系统自动把漏洞状态改为「已确认」；`refuted` 改为「误报」；`inconclusive`（缺源码、反编译不可读）保留原状态：
+一条线索只有三要素：**规则 → `文件:行号` → 严重度**，外加一句「**怎么否掉它**」——扫描器看不到、必须回源码确认的那部分。例如 `java.sql-concat-taint` 展开后提示「确认拼接来源是否为 `@RequestParam`；若走 `PreparedStatement` 的 `?` 占位或 MyBatis 的 `#{}`，判为误报」。
+
+三条边界：
+
+- **线索不是漏洞**：不写 findings、不改漏洞状态，也不会被自动复核当证据。条数永远显示总数，严重度筛选只影响当前视图；超过 `max_leads`（默认 400）会明确写「只保留前 N 条」。
+- **扫描面可能被仓库自己收窄**：Semgrep CE 会读源码根下的 `.semgrepignore`，源码树里有 `.git` 时还会只扫 git 跟踪的文件。平台会在状态条、`INDEX.md` 和日志里告警，但**绝不改动证据树**（删 ignore 文件就是篡改证据）。
+- **零出站**：`--metrics=off`、`--disable-version-check`，`--config` 只接受本地规则目录；`// nosemgrep` 也被关闭（`--disable-nosem`），否则被审代码一行注释就能删掉自己的线索。
+
+状态只有 `running / ok / failed / unavailable / skipped` 五种，全部不影响审计本身：缺引擎（`unavailable`）、超时、崩溃都只是让 Agent 少一份参考，可以随时点「重新扫描」。
+
+发布包已内置 Semgrep 运行时（CPython + semgrep，免安装、不用自己准备 Python 环境）；从源码 `go build` 不带运行时，此时把 `semgrep.bin` 指向任意 semgrep 可执行文件，或把运行时放到可执行文件旁的 `semgrep/` 即可。
+
+### 接口清点：内置索引 + 可选 OWASP Noir
+
+内置接口索引（正则 + 路由清单）**始终可用**；OWASP Noir 是可选增强，**不随包分发**——它是一个独立可执行文件，在 `config.json` 的 `noir.bin` 或「系统设置 → 外部路由识别」里指向它（填目录也行，平台会找 `noir.exe` / `noir`）。
+
+启用后平台执行 `noir scan <srcRoot> -f json --no-log`，把 `endpoints` 转成索引的 `routes.txt` 行（方法 / 路径 / `文件:行号`），并归一化各框架的参数形状：Django 的 `<int:pk>`、Rails / Express 的 `:id`、Spring 的 `{id:[0-9]+}` 都会还原成同一占位形式，避免同一接口被记成多条。
+
+它是 **best-effort**：没配置、二进制缺失、超时（默认 120 秒）、崩溃，都只回退到内置索引，不失败任务；`INDEX.md` 会写清「Noir 未生效：原因」。索引里同时记录外部工具的指纹（路径 / 大小 / 修改时间），因此开关 Noir 或换一个二进制之后会重建索引，不会把两个来源的行混进同一个分母。
+
+> Noir 子进程拿到的是一次性 `NOIR_HOME` 和空的 `NOIR_AI_KEY`：否则 Noir 会读用户机器级的 `config.yaml`，里面的 AI provider / passive scan 设置可能把被审源码送进 LLM 或对外发起探测。接口抽取在本平台必须是**纯静态**的。
+
+### 漏洞复核（自动 + 人工 · 三态结论）
+
+漏洞一经 `report_finding` 落库，平台就会**自动**起一个独立的复核会话（Agent `finding_reviewer`，UI 里叫「漏洞自动复核」）：它把原报告当成外部厂商交来的文档，**先证伪、再定级**，并额外回答一个代码审计本身回答不了的问题——**从黑盒攻击者视角，这条漏洞值多少级**。人工复核（`retester`）继续保留，在漏洞详情页手动发起。
+
+| | 自动复核（`finding_reviewer`） | 人工复核（`retester`） |
+| --- | --- | --- |
+| 谁发起 | `report_finding` 落库后平台自动，串行队列 | 人在漏洞详情页手动发起 |
+| 读什么 | 漏洞快照：原证据 / 报告 / 锚定资产 / 推演报文 / 源码根 | 同左，另按人给的侧重核对 |
+| 结论 | `confirmed` / `refuted` / `inconclusive` | 同左 |
+| 改等级 | **能**：`confirmed` 必须同时给 `severity`，在同一事务里写回漏洞与图节点 | 不能，只给结论 |
+
+自动复核先加载 `pua` skill 对原报告做蓝军自攻击，再按**黑盒攻击链**三段判定：**入口可达**（锚定的接口是否真在对外暴露面上；标成「内部接口」、只被内网 RPC 调用、管理后台无对外入口的，黑盒起点就没有这个接口）→ **输入可控**（攻击链需要的前置 id / token / 订单号，黑盒侧拿不到也枚举不了，就断在这里）→ **危害可达成**（读自己的数据不算危害）。任何一段断开都必须**降级**，并在依据里写死断在哪一行代码、哪个外部条件。
+
+> **降级是正常结论，不是偷懒。** 代码里有一个可注入的 `findUserById(id)` 并不等于 critical——如果那个 id 只出现在另一个需要管理员权限的接口响应里，黑盒攻击者连起点都没有。
+
+`confirmed` 时系统自动把漏洞状态改为「已确认」，并按复核给出的 `severity` 调整等级；`refuted` 改为「误报」；`inconclusive`（缺源码、反编译不可读）保留原状态：
 
 | verdict | 含义 | 联动 |
 | --- | --- | --- |
-| `confirmed` | 漏洞真实：触发路径、可控输入、危险操作三者闭合 | 状态 → 已确认 |
-| `refuted` | 漏洞不成立：证据被证伪或不足以支撑结论 | 状态 → 误报 |
-| `inconclusive` | 缺源码或证据，无法判定（需写清缺什么） | 状态不变 |
+| `confirmed` | 漏洞真实：触发路径、可控输入、危险操作三者闭合 | 状态 → 已确认，等级 → 复核等级 |
+| `refuted` | 漏洞不成立：证据被证伪或不足以支撑结论 | 状态 → 误报，等级不变 |
+| `inconclusive` | 缺源码或证据，无法判定（需写清缺什么） | 状态与等级都不变 |
 
-原证据与报告始终保留，复核只新增独立结论。同一漏洞正在复核时复用已有会话。
+写回前会校验漏洞快照（`status` / `severity` / `evidence_version`）：复核期间漏洞被人改过，就只保留结论、不回写状态与等级；一条漏洞是否已有「针对当前证据」的自动复核，也按 `evidence_version` 判断，旧结论不会冒充新证据的结论。同一漏洞同证据不会重复起会话。
+
+原证据与报告始终保留，复核只新增独立结论。
 
 ### worker 间的过程级信息交换
 
@@ -295,7 +346,7 @@ flowchart TB
     WK["worker　执行者 ×N"]
     MA["mainagent　人在环路"]
     PT["独立审计　一人走完整条链"]
-    RT["漏洞复核　独立会话三态结论"]
+    RT["漏洞复核　自动 finding_reviewer / 人工 retester"]
   end
   subgraph DB["PostgreSQL"]
     AGRAPH["资产图　assets / companies / task_scope"]
@@ -304,6 +355,7 @@ flowchart TB
   subgraph SUB["支撑子系统"]
     WS["源码包解压 / 任务工作目录"]
     DEPS["依赖清单 / 类名索引 / 按需反编译"]
+    STATIC["静态线索　semgrep → leads.txt · 接口索引（内置 / 可选 noir）"]
     GUARD["拦截规则　工具输入匹配门"]
     ENR["asset / finding　资产与缺陷落库"]
     EXT["skills · memory · report"]
@@ -323,6 +375,8 @@ flowchart TB
   GO --> DB
   WK -->|"Read / Grep / Glob 全程留痕"| WS
   WK --> DEPS
+  WK --> STATIC
+  WS --> STATIC
   WK --> GUARD
   WK --> ENR
   PL -.-> EXT
@@ -335,15 +389,15 @@ flowchart TB
 | **前端** | Next.js 静态导出，`go:embed` 内嵌进单二进制；可视化任务 / 资产 / 探索链路 / 覆盖图，人在环路对话 |
 | **server** | `net/http` 路由 + JWT 鉴权 + SSE；`Manager` 托管任务、引擎、DB store 的生命周期 |
 | **engine** | 每任务一个 `plannerLoop` + N 个 worker goroutine；意图领取、超时 / 暂停 / drain |
-| **agent** | goals / planner / worker / mainagent 的编排循环，外加两个单脑 Agent：独立审计、漏洞复核 |
+| **agent** | goals / planner / worker / mainagent 的编排循环，外加三个单脑 Agent：独立审计、漏洞复核（人工）、漏洞自动复核（自动） |
 | **db** | 双图的 Postgres 落地（pgx）；schema 随 `go:embed` 每次启动幂等建表 |
-| **支撑** | 源码包解压与工作目录、依赖索引与按需反编译、拦截门、技能 / 记忆 / 报告 |
+| **支撑** | 源码包解压与工作目录、依赖索引与按需反编译、静态线索（Semgrep）与接口索引（内置 + 可选 Noir）、拦截门、技能 / 记忆 / 报告 |
 
 ---
 
 ## 安装
 
-> 依赖 **PostgreSQL**、**Go >= 1.26**；内嵌前端还需要 **Node.js / npm**。需配置 **LLM**（`ANTHROPIC_API_KEY` 或 `OPENAI_API_KEY`，也可在 UI 里配）。反编译依赖源码需要本机 **Java（JRE 8+）**；反编译器 CFR 已编进二进制，无需额外下载。
+> 依赖 **PostgreSQL**、**Go >= 1.26**；内嵌前端还需要 **Node.js / npm**。需配置 **LLM**（`ANTHROPIC_API_KEY` 或 `OPENAI_API_KEY`，也可在 UI 里配）。反编译依赖源码需要本机 **Java（JRE 8+）**；反编译器 CFR 已编进二进制，无需额外下载。发布包还内置了 Semgrep 运行时（静态扫描线索开箱可用）；**OWASP Noir 是可选的外部可执行文件，不随包分发**。
 
 ### 从源码编译（唯一安装方式）
 
@@ -464,6 +518,47 @@ CGO_ENABLED=0 go build -tags embedui -trimpath -o codescan-artex ./cmd/artex
 
 内置 CFR 的版本、来源与 SHA-1 记录在 [javadeps/tools/CFR-LICENSE.txt](javadeps/tools/CFR-LICENSE.txt)，其 MIT 许可证随 release 压缩包以 `CFR-LICENSE.txt` 分发。
 
+### 静态扫描线索（Semgrep，可选）
+
+发布包自带运行时；从源码编译或想换引擎时用下面这组配置。整个功能是「能找到引擎就扫，找不到就记 `unavailable`」，不会因为没有 Semgrep 而拒绝服务。
+
+| `config.json`（`semgrep.*`） | 环境变量 | 说明 |
+| --- | --- | --- |
+| `disabled` | `ARTEX_SEMGREP=off` | 彻底关闭：不扫描、不写状态行 |
+| `bin` | `ARTEX_SEMGREP_BIN` | semgrep 可执行文件；空 = 先用可执行文件旁的 `semgrep/` 运行时，再找 PATH |
+| `timeout_seconds` | `ARTEX_SEMGREP_TIMEOUT` | 单次扫描上限，默认 600 秒 |
+| `max_leads` | `ARTEX_SEMGREP_MAX_LEADS` | 写入 `leads.txt` 的线索上限，默认 400 |
+| `jobs` | `ARTEX_SEMGREP_JOBS` | 单次扫描内部并发，默认 4 |
+| `concurrency` | `ARTEX_SEMGREP_CONCURRENCY` | 全平台同时跑几个扫描，默认 2（改完需重启） |
+
+```json
+{
+  "semgrep": {
+    "disabled": false, "bin": "", "timeout_seconds": 600,
+    "max_leads": 400, "jobs": 4, "concurrency": 2
+  }
+}
+```
+
+规则写作契约与评估闭环见 [semgrep/README.md](semgrep/README.md)；改完规则跑 `semgrep --test semgrep/rules`。
+
+### 外部路由识别（OWASP Noir，可选）
+
+Noir 不随包分发，`bin` 留空即关闭（平台不会去 PATH 里偷偷找一个）。也可以填包含 `noir(.exe)` 的目录，或在「系统设置 → 外部路由识别」里覆盖（设置页优先于 `config.json`）。
+
+| `config.json`（`noir.*`） | 环境变量 | 说明 |
+| --- | --- | --- |
+| `bin` | `ARTEX_NOIR_BIN` | noir 可执行文件或所在目录；空 = 不启用 |
+| `timeout_seconds` | `ARTEX_NOIR_TIMEOUT` | 单次扫描上限，默认 120 秒；超时降级为内置索引 |
+
+```json
+{
+  "noir": { "bin": "/usr/local/bin/noir", "timeout_seconds": 120 }
+}
+```
+
+`ARTEX_NOIR=off` 可直接关闭（优先级高于 `bin`）。扫描失败、超时、崩溃都不会让任务失败，`INDEX.md` 会写明原因。
+
 ### 源码导入（GitHub / GitLab / 自建实例）
 
 已获授权的公开 GitHub 仓库可在「新建任务 → 仓库链接 → 历史区间审计」按 UTC 日期选择连续范围（含起止日期，最多 90 天、40 条第一父链提交）。预览固定分支头，合并以并入分支时的改动计入。服务端按文件聚合实际增删行，按共享符号提供有限期末引用；不把整仓或标签快照交给 Agent。即使问题在期末已被回滚，也保留区间内的引入、影响与修复证据。超出回溯预算或提交数上限时须调整区间；缺失补丁或期末证据会提示覆盖缺口，不把「没有证据」当成已修复。普通源码快照和已建旧历史任务不变。
@@ -537,7 +632,7 @@ server {
 
 - 后端：`go run ./cmd/artex`（不带 `-tags embedui` 则不内嵌前端）
 - 前端：`cd web && npm run dev`（`/api` 反代到后端，带热更新）
-- 测试：`go test ./...`
+- 测试：`go test ./...`；Semgrep 规则另跑 `semgrep --test semgrep/rules`
 - **Mock 预览（无后端）**：`cd web && NEXT_PUBLIC_MOCK=1 npm run dev` —— 整站用内置示例数据跑通，不需要后端与数据库。
 
 ### Agent 与提示词
@@ -545,7 +640,7 @@ server {
 Agent 分两类，都在「Agent 管理」页配置（提示词版本、绑定 LLM、运行预算、工具与技能可见性）：
 
 - **编排循环**：`goals`（目标拆解）/ `planner`（规划，唯一意图生成者）/ `worker`（执行者 ×N）/ `mainagent`（人在环路）。它们的默认提示词在 `agent/{goals,planner,worker,mainagent}.go`。
-- **单脑 Agent**：`独立审计`（一人从代码结构 → 接口清单 → 权限判定 → 数据流追踪 → 缺陷确认 → 报告收尾走完整条链）与 `漏洞复核`（三态结论）。提示词分别在 `agent/promptcatalog.go` 与 `agent/retester.go`。
+- **单脑 Agent**：`独立审计`（一人从代码结构 → 接口清单 → 权限判定 → 数据流追踪 → 缺陷确认 → 报告收尾走完整条链）、`漏洞复核`（`retester`，人工发起，三态结论）与 `漏洞自动复核`（`finding_reviewer`，漏洞落库后自动发起，三态结论 + 黑盒定级）。提示词分别在 `agent/promptcatalog.go`、`agent/retester.go` 与 `agent/finding_reviewer.go`。
 
 预置提示词**只在首次创建时写入**，之后你在 UI 里的编辑不会被升级覆盖；需要恢复默认时用提示词版本历史回退。
 

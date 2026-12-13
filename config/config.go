@@ -93,6 +93,112 @@ type GitHubImport struct {
 	AllowPrivateNetwork *bool `json:"allow_private_network"`
 }
 
+// Semgrep configures the static-scan lead engine (see semgrep/README.md).
+//
+// The engine is OPTIONAL by design: a release package ships its own Python +
+// semgrep runtime under <exe dir>/semgrep/, but a plain `go build` does not, and
+// the platform must work exactly as before when there is none. So the zero value
+// means "auto" — scan when an engine is found (bundled first, then PATH), record
+// status=unavailable when it is not. Only an explicit `disabled: true` (or
+// ARTEX_SEMGREP=off) turns it off for good.
+type Semgrep struct {
+	// Disabled turns the whole feature off; no scan runs and no status row is written.
+	Disabled bool `json:"disabled"`
+	// Bin is the semgrep executable. Empty = use the bundled runtime next to the
+	// executable if present, then search PATH. A configured-but-missing path is
+	// reported as an error rather than silently skipped: someone who pinned a path
+	// wants to know it is wrong.
+	Bin string `json:"bin"`
+	// TimeoutSeconds caps one whole scan. Default 600.
+	TimeoutSeconds int `json:"timeout_seconds"`
+	// MaxLeads caps how many leads reach leads.txt. Default 400.
+	//
+	// This is a budget, not a safety valve: each lead costs the agent roughly one Read
+	// (~2–4k tokens), so 400 is already ~1.5M tokens. Raising it does not make an
+	// audit better, it makes the agent spend its context on the scanner.
+	MaxLeads int `json:"max_leads"`
+	// Jobs is semgrep's worker count. Default 4 — scans share the host with running
+	// audit sessions, so saturating every core is the wrong default.
+	Jobs int `json:"jobs"`
+	// Concurrency caps how many scans may run at the same time across ALL tasks.
+	// Default 2.
+	//
+	// The per-task single-flight lock only stops one task from starting twice; without
+	// this cap, ten tasks uploaded together start ten semgrep processes, each with its
+	// own Jobs workers. The requests still return immediately (the scan is a goroutine),
+	// so nothing else throttles them — the host just gets 40 processes.
+	Concurrency int `json:"concurrency"`
+}
+
+// SemgrepSettings resolves the scan settings with precedence:
+//
+//	env (ARTEX_SEMGREP / ARTEX_SEMGREP_BIN / ARTEX_SEMGREP_TIMEOUT /
+//	     ARTEX_SEMGREP_MAX_LEADS / ARTEX_SEMGREP_JOBS /
+//	     ARTEX_SEMGREP_CONCURRENCY)
+//	  >  config file (semgrep.*)
+//	  >  defaults
+//
+// It never fails; impossible values fall back instead of rejecting, so a bad config
+// cannot take the platform (or a task) down.
+func SemgrepSettings() Semgrep {
+	s := Load().Semgrep
+	if v := strings.TrimSpace(os.Getenv("ARTEX_SEMGREP")); v != "" {
+		s.Disabled = v == "0" || strings.EqualFold(v, "off") || strings.EqualFold(v, "false")
+	}
+	if v := strings.TrimSpace(os.Getenv("ARTEX_SEMGREP_BIN")); v != "" {
+		s.Bin = v
+	}
+	if v := strings.TrimSpace(os.Getenv("ARTEX_SEMGREP_TIMEOUT")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			s.TimeoutSeconds = n
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("ARTEX_SEMGREP_MAX_LEADS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			s.MaxLeads = n
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("ARTEX_SEMGREP_JOBS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			s.Jobs = n
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("ARTEX_SEMGREP_CONCURRENCY")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			s.Concurrency = n
+		}
+	}
+	if s.TimeoutSeconds <= 0 {
+		s.TimeoutSeconds = 600
+	}
+	if s.MaxLeads <= 0 {
+		s.MaxLeads = 400
+	}
+	if s.Jobs <= 0 {
+		s.Jobs = 4
+	}
+	if s.Concurrency <= 0 {
+		s.Concurrency = 2
+	}
+	// Per-lead budget is ~2–4k tokens; 2000 leads would be 6M+ and no session survives
+	// that. Clamp rather than reject so a typo cannot hang an audit.
+	if s.MaxLeads > 2000 {
+		s.MaxLeads = 2000
+	}
+	// 同一条理由也适用于超时：把毫秒填成秒（600000）会让一次扫描占住全局并发槽近一周，
+	// concurrency=2 时后面所有任务的扫描都排不上。上限按「单次审计合理上限」取 1 小时。
+	if s.TimeoutSeconds > 3600 {
+		s.TimeoutSeconds = 3600
+	}
+	if s.Jobs > 32 {
+		s.Jobs = 32
+	}
+	if s.Concurrency > 16 {
+		s.Concurrency = 16
+	}
+	return s
+}
+
 // PrivateNetworkAllowed reports whether imports may dial private / loopback IPs.
 func (g GitHubImport) PrivateNetworkAllowed() bool {
 	if g.AllowPrivateNetwork == nil {
@@ -101,12 +207,60 @@ func (g GitHubImport) PrivateNetworkAllowed() bool {
 	return *g.AllowPrivateNetwork
 }
 
+// Noir is the optional OWASP Noir route extractor. The binary is NOT bundled: it is a
+// large standalone executable, so the feature stays off until the user points at one in
+// config.json or in 系统设置. An empty Bin means "disabled", not "search PATH" — a silent
+// PATH lookup would turn the feature on for users who never asked for a second scanner.
+type Noir struct {
+	// Bin is the noir executable, or the directory that contains noir(.exe).
+	Bin string `json:"bin"`
+	// TimeoutSeconds caps one scan. Default 120. A scan that exceeds it degrades to the
+	// built-in index only; it never fails a task.
+	TimeoutSeconds int `json:"timeout_seconds"`
+}
+
+// NoirSettings resolves the external route extractor settings with precedence:
+//
+//	env (ARTEX_NOIR / ARTEX_NOIR_BIN / ARTEX_NOIR_TIMEOUT)
+//	  >  config file (noir.*)
+//	  >  disabled
+//
+// The settings page stores its own override in the DB; the server applies that on top of
+// this, so a UI value can both replace and explicitly disable a config.json value.
+func NoirSettings() Noir {
+	n := Load().Noir
+	if v := strings.TrimSpace(os.Getenv("ARTEX_NOIR_BIN")); v != "" {
+		n.Bin = v
+	}
+	// Off wins over a bin path, including one from ARTEX_NOIR_BIN or config.json: it is the
+	// explicit "do not run the second scanner" switch. The settings page uses a DB override
+	// on top of this, where storing "" plays the same role.
+	if v := strings.TrimSpace(os.Getenv("ARTEX_NOIR")); v != "" {
+		off := v == "0" || strings.EqualFold(v, "off") || strings.EqualFold(v, "false") || strings.EqualFold(v, "no")
+		if off {
+			n.Bin = ""
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("ARTEX_NOIR_TIMEOUT")); v != "" {
+		if sec, err := strconv.Atoi(v); err == nil && sec > 0 {
+			n.TimeoutSeconds = sec
+		}
+	}
+	if n.TimeoutSeconds <= 0 {
+		n.TimeoutSeconds = 120
+	}
+	n.Bin = strings.TrimSpace(n.Bin)
+	return n
+}
+
 // Config is the on-disk config file shape.
 type Config struct {
 	Database     Database       `json:"database"`
 	SkillDir     string         `json:"skill_dir"`
 	Java         JavaDecompiler `json:"java"`
 	GitHubImport GitHubImport   `json:"github_import"`
+	Semgrep      Semgrep        `json:"semgrep"`
+	Noir         Noir           `json:"noir"`
 }
 
 // 默认限额。软/硬上限分开：软上限只是「问一句」，硬上限才是闸门。

@@ -392,16 +392,22 @@ func (d *DB) SetTaskSourcePath(id int64, sourcePath string) error {
 	return err
 }
 
-// SetTaskRoutesExpected stores how many candidate entrypoints the source index found.
-// Written once per index build (see server.EnsureSourceIndex); 0 means "not indexed".
+// SetTaskRouteIndex stores how many distinct interfaces the source index found, and whether
+// that number is the whole surface or only a lower bound.
+// Written once per index build (see server.EnsureSourceIndex); expected=0 means "not indexed".
 // It backs the interface-reconciliation metric, which must NOT be derived from what the
 // agent itself registered — otherwise a missed controller shrinks numerator and
 // denominator together and the percentage lies.
-func (d *DB) SetTaskRoutesExpected(id int64, routes int) error {
-	if routes < 0 {
-		routes = 0
+//
+// complete=false means the scan was truncated (file/line/deadline budget, oversize file,
+// overlong line) or the route list hit its cap: real interfaces are ≥ expected. Callers
+// must render that as "at least", never as an exact denominator — a truncated scan makes
+// the denominator smaller, so 100% is reachable while whole controllers were never indexed.
+func (d *DB) SetTaskRouteIndex(id int64, expected int, complete bool) error {
+	if expected < 0 {
+		expected = 0
 	}
-	_, err := d.Exec(`UPDATE tasks SET routes_expected=$2 WHERE id=$1`, id, routes)
+	_, err := d.Exec(`UPDATE tasks SET routes_expected=$2, routes_complete=$3 WHERE id=$1`, id, expected, complete)
 	return err
 }
 

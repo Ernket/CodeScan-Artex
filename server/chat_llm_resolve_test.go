@@ -38,10 +38,15 @@ func TestChatUnavailableReasonDistinguishesStates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
+	// 必须是 defer，不能是 t.Cleanup：t.Cleanup 在函数返回后运行，而 `defer m.Close()`
+	// 已经把连接池关了，删除语句会被静默丢掉 —— 于是一个 **is_default=true** 的 profile
+	// 会留在库里给后面每个测试用。后果不是"多一行数据"：后续测试里任务会真的去调
+	// http://api.anthropic.com（sk-test → 403），agent 被拉起来跑 shell，Windows 上任务
+	// 目录被占住，删除任务报 `rename … Access is denied`（500），临时目录也删不掉。
+	defer func() {
 		_, _ = m.pg.Exec(`UPDATE llm_profiles SET is_default=false WHERE id=$1`, id)
 		_ = m.pg.DeleteProfile(id)
-	})
+	}()
 
 	// Profile exists but is not activated.
 	if reason := s.chatUnavailableReason(); !strings.Contains(reason, "没有已激活") {

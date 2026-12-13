@@ -352,6 +352,9 @@ func (s *Server) attachUploadToTask(caller *db.User, t *Task, uploadID string) e
 	// 源码已就位：顺手把候选面索引建好，让任务详情页在用户点「开始」之前就能看到地图。
 	// 幂等、best-effort（launchTask 里还有一次兜底调用）。
 	s.EnsureSourceIndex(t)
+	// 静态扫描同一时机发起：用户点「开始」之前线索就应该在，否则 Agent 的第一轮
+	// 探索拿不到它。异步 + 单飞，重复调用不会重复扫描。
+	s.EnsureSemgrepLeads(t)
 	return nil
 }
 

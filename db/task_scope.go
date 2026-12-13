@@ -278,8 +278,9 @@ type CoverageByType struct {
 // Tested = those anchored to at least one fact/finding node in the exploration.
 //
 // Routes* is a DIFFERENT metric and deliberately independent of what the agent wrote:
-// RoutesExpected comes from the generated source index (candidate entrypoints found by
-// regex in the code), RoutesRegistered is how many endpoint assets are in scope. That
+// RoutesExpected comes from the generated source index (distinct (verb, path) interfaces
+// found by regex, excluding mount points and unresolved-path placeholders),
+// RoutesRegistered is how many endpoint assets are in scope. That
 // pair answers "did we even look at every interface?", which the asset-based pct cannot:
 // a missed controller shrinks the asset denominator too, so pct stays healthy.
 type Coverage struct {
@@ -294,6 +295,12 @@ type Coverage struct {
 	RoutesExpected   int      `json:"routes_expected"`
 	RoutesRegistered int      `json:"routes_registered"`
 	RoutePct         *float64 `json:"route_pct"` // 分母 0 时 null
+
+	// RoutesComplete=false 表示 RoutesExpected 只是【下界】：索引在扫描时被截断（文件数/
+	// 行数/时间预算、超大文件、超长单行），真实接口数只会更多。此时"达到 100%"只能证明
+	// 已识别的接口都登记了，不能证明接口齐了；上层必须这样表述，不能把下界当真值。
+	// 旧索引没有该标记时按 true 处理（保持升级前的行为）。
+	RoutesComplete bool `json:"routes_complete"`
 
 	// RoutesOverflow 是 registered - expected 的正数部分：>0 说明"已登记接口数超过索引
 	// 识别到的路由数"（历史资产 / 模板化合并 / 索引被截断）。它不影响 RoutePct（已封顶

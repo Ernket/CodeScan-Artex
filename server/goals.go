@@ -32,7 +32,17 @@ func (s *Server) launchTask(t *Task, seedText string, seedFirstIntent bool) {
 	}
 	// 建索引要放在目标拆解与 engine.Run 之前：goal 拆解器与首个 worker 都可能立刻
 	// 需要"代码里有哪些入口"。这是一次纯本地文件遍历，best-effort，失败不影响任务。
-	s.EnsureSourceIndex(t)
+	// 这里走带外部识别器的版本（用户配置了 Noir 才会真正多跑一遍）；launchTask 本身在
+	// goroutine 里，不会把握手请求拖住，上传/建任务路径用的仍是不带外部扫描的快速版。
+	s.EnsureSourceIndexWithExternal(t)
+	// 静态扫描线索与索引同源同用途，但它要跑外部进程（分钟级），所以只能异步：
+	// 同步会把握手请求拖成"等一次扫描"。失败/未安装只是没有线索，任务照常跑。
+	//
+	// 上传源码时已经扫过一次（attachUploadToTask），所以这里先问一句是否可复用：
+	// 同一份源码 + 同一套规则就没有理由再解析一遍整棵树。判据见 semgrepLeadsReusable。
+	if !s.semgrepLeadsReusable(t) {
+		s.EnsureSemgrepLeads(t)
+	}
 	s.seed(t, seedText)
 	if seedFirstIntent {
 		s.seedFirstIntent(t)

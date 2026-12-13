@@ -32,10 +32,14 @@ What separates it from a scanner is the **output**:
 | Input | Code | Code (**read-only**) |
 | Output | List of rule hits | **Endpoint inventory + required permission per endpoint**, findings (with `file:line` + code snippet), dependency reachability verdicts |
 | Basis | Pattern matching | Full **data flow**: where the parameter comes from → whether it passes validation → whether it reaches the sink |
-| False positives | Manual triage | **Independent session re-review**, tri-state verdict written back to the finding |
+| False positives | Manual triage | **Automatic review** (black-box grading) + independent session, tri-state verdict written back to the finding |
 | Process | Black box | Exploration graph + every tool call recorded, reproducible |
 
-**Static analysis only.** **During an audit run** the platform issues no network requests, executes no system commands and performs no runtime verification — every conclusion must be backed by source evidence. This is not enforced by prompts but **physically removed at the tool-assembly layer** (see below).
+The platform also runs **Semgrep** internally (57 rules embedded in the binary), but only as a source of **candidate leads**: a lead = a dangerous location + a possibly controllable source. A hit never becomes a finding by itself and never enters the findings list — it must be verified by an agent against the actual data flow (entry → parameter → sink).
+
+**Static analysis only.** **During an audit run** an agent issues no network requests, executes no system commands and performs no runtime verification — every conclusion must be backed by source evidence. This is not enforced by prompts but **physically removed at the tool-assembly layer** (see below).
+
+The platform itself spawns two more **local subprocesses** (Semgrep and the optional OWASP Noir), both equally zero-egress: Semgrep runs with `--metrics=off` / `--disable-version-check` and accepts only a local `--config` (rules come from the embedded directory, never `p/...` cloud rules); Noir runs with a one-off `NOIR_HOME` and an empty `NOIR_AI_KEY`, so machine-level AI / probe settings cannot leak in.
 
 The only exception is **source transport by the platform itself**: when creating a task, the server may download the archive of a public repository from GitHub or GitLab (`githubsrc/`), producing a source directory identical to a manually uploaded zip. That path only reaches `github.com` / `api.github.com` / `codeload.github.com` / `objects.githubusercontent.com` / `gitlab.com` (domain allowlist + per-hop redirect validation + rejection of loopback/private/link-local addresses at dial time), and it never accepts an arbitrary user-supplied URL — the request URL is rebuilt from the parsed `{provider,path,ref}`, so there is no SSRF surface. Agents get zero extra permissions: the download happens before the agent starts, and the agent still only sees local read-only source.
 
@@ -101,7 +105,7 @@ By default the interception layer covers `Write` / `Edit` / `MultiEdit` (`Bash`,
 | :---: | :---: |
 | ![Sessions](screenshots/sessions.png) | ![Exploration graph](screenshots/graph.png) |
 
-| Findings (cross-task aggregation · grouped by severity / task) | Finding re-review (tri-state verdict + per-item evidence) |
+| Findings (cross-task aggregation · grouped by severity / task) | Finding review (tri-state verdict + per-item evidence) |
 | :---: | :---: |
 | ![Findings](screenshots/findings.png) | ![Re-reviews](screenshots/retests.png) |
 
@@ -117,9 +121,17 @@ By default the interception layer covers `Write` / `Edit` / `MultiEdit` (`Bash`,
 | :---: | :---: |
 | ![Agents](screenshots/agents.png) | ![LLM](screenshots/llm.png) |
 
-| Backend logs (tool calls / interception / dependency indexing) |
+| Backend logs (tool calls / interception / dependency indexing) | Scan leads (Semgrep · status line + severity filter) |
+| :---: | :---: |
+| ![Logs](screenshots/logs.png) | ![Scan leads](screenshots/leads.png) |
+
+| Lead detail ("how to disprove it", verified one by one) | Automatic finding review (auto badge · severity change) |
+| :---: | :---: |
+| ![Lead detail](screenshots/leads-detail.png) | ![Automatic review](screenshots/auto-review.png) |
+
+| System settings · external route recognition (OWASP Noir, optional) |
 | :---: |
-| ![Logs](screenshots/logs.png) |
+| ![Noir](screenshots/settings-noir.png) |
 
 ---
 
@@ -226,19 +238,58 @@ The right order for reading dependency source is three steps, not blind scanning
 
 Only when all three pass is it registered as a finding. **Reporting purely because a version matches a CVE, or because "string concatenation is used", is explicitly forbidden** — suspects may only be recorded as "doubtful / to be verified".
 
-### Finding re-review (independent session · tri-state verdict)
+### Static scan leads (Semgrep): candidates, not conclusions
 
-Started manually from a finding's detail or the list, the platform spins up an **independent re-review agent session** focused on that single finding: it re-checks whether the trigger path is reachable, whether the dangerous input is controllable, whether a key validation is truly missing, and whether the original evidence (`file:line` + snippet) really exists and is not quoted out of context. **Active falsification comes first** — a valid validation, an unreachable path, test-only/dead code, or inference based purely on a version all count as passing re-review (the opposite direction).
+The platform ships a set of Semgrep rules **written for code auditing** (57 rules: Java / Python / PHP / Go / JS plus generic secrets), embedded into the binary via `go:embed` — no Registry fetch. A scan is triggered asynchronously when source upload finishes and again when a task starts; results go to `sourceref/index/leads.txt` and a marker block in `sourceref/INDEX.md`. The task detail's "Scan leads" tab visualizes the same data.
 
-There are three verdicts; when a session finishes successfully with `confirmed` the system flips the finding to "confirmed", `refuted` flips it to "false positive", and `inconclusive` (missing source, unreadable decompilation) keeps the original state:
+A lead has only three elements — **rule → `file:line` → severity** — plus one sentence on "**how to disprove it**": the part the scanner cannot see and that must be checked in source. For example, `java.sql-concat-taint` expands to "confirm the concatenated value comes from `@RequestParam`; if it goes through a `PreparedStatement` `?` placeholder or MyBatis `#{}`, mark it a false positive".
+
+Three boundaries:
+
+- **A lead is not a finding**: it writes no findings, changes no status and is never used as evidence by automatic review. Counts always show the total; the severity filter only affects the current view, and hitting `max_leads` (400 by default) is stated explicitly ("only the first N kept").
+- **The scan surface can be narrowed by the repository itself**: Semgrep CE reads `.semgrepignore` at the source root, and when a `.git` directory exists it scans only git-tracked files. The platform warns about this in the status line, `INDEX.md` and logs, but **never modifies the evidence tree** (deleting an ignore file would be tampering with evidence).
+- **Zero egress**: `--metrics=off`, `--disable-version-check`, and `--config` only accepts a local rules directory; `// nosemgrep` is disabled too (`--disable-nosem`), otherwise one comment in the audited code could delete its own lead.
+
+Status is one of `running / ok / failed / unavailable / skipped`, and none of them affects the audit itself: a missing engine (`unavailable`), a timeout or a crash only means the agent has one reference less, and you can hit "Rescan" at any time.
+
+The release package bundles the Semgrep runtime (CPython + semgrep, no installation, no Python setup needed); a plain source `go build` does not, in which case point `semgrep.bin` at any semgrep executable or drop the runtime into `semgrep/` next to the binary.
+
+### Endpoint inventory: built-in index + optional OWASP Noir
+
+The built-in endpoint index (regex + route inventory) is **always available**; OWASP Noir is an optional enhancement and is **not bundled** — it is a standalone executable you point at in `config.json` (`noir.bin`) or under "System Settings → external route recognition" (a directory works too; the platform looks for `noir.exe` / `noir`).
+
+When enabled the platform runs `noir scan <srcRoot> -f json --no-log` and converts `endpoints` into `routes.txt` rows (method / path / `file:line`), normalizing framework-specific parameter shapes: Django `<int:pk>`, Rails / Express `:id` and Spring `{id:[0-9]+}` all collapse to the same placeholder so one endpoint is not recorded several times.
+
+It is **best-effort**: no config, a missing binary, a timeout (120 seconds by default) or a crash only falls back to the built-in index and never fails a task; `INDEX.md` states "Noir not effective: reason". The index also stores a fingerprint of the external tool (path / size / mtime), so toggling Noir or swapping the binary rebuilds the index instead of mixing rows from two sources into one denominator.
+
+> The Noir subprocess receives a one-off `NOIR_HOME` and an empty `NOIR_AI_KEY`: otherwise Noir reads the user's machine-level `config.yaml`, whose AI provider / passive scan settings could ship the audited source to an LLM or fire probes at it. Endpoint extraction here must be **purely static**.
+
+### Finding review (automatic + manual · tri-state verdict)
+
+As soon as a finding is persisted by `report_finding`, the platform **automatically** starts an independent review session (agent `finding_reviewer`, labelled "automatic finding review" in the UI): it treats the original report as a document handed over by an external vendor, **tries to disprove it first, then grades it**, and additionally answers a question code auditing cannot answer — **how severe is this finding from a black-box attacker's point of view**. Manual review (`retester`) remains available from the finding detail page.
+
+| | Automatic review (`finding_reviewer`) | Manual review (`retester`) |
+| --- | --- | --- |
+| Started by | platform, after `report_finding` persists a finding (serial queue) | a human, from the finding detail page |
+| Reads | finding snapshot: original evidence / report / anchored asset / attack packets / source root | same, with the human's focus |
+| Verdict | `confirmed` / `refuted` / `inconclusive` | same |
+| Severity change | **yes**: `confirmed` must carry a `severity`, written back to the finding and graph node in one transaction | no, verdict only |
+
+Automatic review first loads the `pua` skill to red-team the original report, then judges the **black-box attack chain** in three segments: **entry reachable** (is the anchored endpoint really exposed? an endpoint marked "internal", called only over intranet RPC, or an admin console with no external entry gives a black-box attacker no starting point) → **input controllable** (if the id / token / order number the chain needs cannot be obtained or enumerated from outside, the chain breaks here) → **impact achievable** (reading your own data is not impact). Any broken segment **must downgrade** the severity, and the evidence must name the exact line or external condition where it breaks.
+
+> **A downgrade is a normal conclusion, not laziness.** An injectable `findUserById(id)` is not automatically critical — if that id only appears in the response of another admin-only endpoint, a black-box attacker has no starting point at all.
+
+On `confirmed` the finding status becomes "confirmed" and the severity is set to the reviewed value; `refuted` becomes "false positive"; `inconclusive` (missing source, unreadable decompilation) keeps both status and severity:
 
 | verdict | Meaning | Effect |
 | --- | --- | --- |
-| `confirmed` | The finding is real: trigger path, controllable input and dangerous operation all hold | status → confirmed |
-| `refuted` | The finding does not hold: evidence refuted or insufficient | status → false positive |
-| `inconclusive` | Missing source or evidence; cannot decide (must state what is missing) | status unchanged |
+| `confirmed` | The finding is real: trigger path, controllable input and dangerous operation all hold | status → confirmed, severity → reviewed severity |
+| `refuted` | The finding does not hold: evidence refuted or insufficient | status → false positive, severity unchanged |
+| `inconclusive` | Missing source or evidence; cannot decide (must state what is missing) | status and severity unchanged |
 
-Original evidence and reports are always preserved; re-review only appends an independent conclusion. If a finding is already under re-review, the existing session is reused.
+Before writing back, the finding snapshot (`status` / `severity` / `evidence_version`) is checked: if the finding changed during the review, only the conclusion is kept and neither status nor severity is written back. Whether a finding already has an automatic review for its **current** evidence is also decided by `evidence_version`, so an old conclusion never masquerades as one about new evidence. The same finding with the same evidence never starts a duplicate session.
+
+Original evidence and reports are always preserved; a review only appends an independent conclusion.
 
 ### Process-level information exchange between workers
 
@@ -295,7 +346,7 @@ flowchart TB
     WK["worker　executors ×N"]
     MA["mainagent　human in the loop"]
     PT["standalone audit　one agent walks the whole chain"]
-    RT["finding re-review　independent session, tri-state verdict"]
+    RT["finding re-review　automatic finding_reviewer / manual retester"]
   end
   subgraph DB["PostgreSQL"]
     AGRAPH["asset graph　assets / companies / task_scope"]
@@ -304,6 +355,7 @@ flowchart TB
   subgraph SUB["Supporting subsystems"]
     WS["source archive extraction / task workdir"]
     DEPS["dependency inventory / class index / on-demand decompilation"]
+    STATIC["static leads　semgrep → leads.txt · endpoint index (built-in / optional noir)"]
     GUARD["interception rules　tool-input matching gate"]
     ENR["asset / finding　persistence"]
     EXT["skills · memory · report"]
@@ -323,6 +375,8 @@ flowchart TB
   GO --> DB
   WK -->|"Read / Grep / Glob fully logged"| WS
   WK --> DEPS
+  WK --> STATIC
+  WS --> STATIC
   WK --> GUARD
   WK --> ENR
   PL -.-> EXT
@@ -335,15 +389,15 @@ flowchart TB
 | **frontend** | Next.js static export, `go:embed`-ed into a single binary; visualizes tasks / assets / exploration chains / coverage graph, plus human-in-the-loop chat |
 | **server** | `net/http` routing + JWT auth + SSE; `Manager` owns the lifecycle of tasks, engines and DB stores |
 | **engine** | one `plannerLoop` + N worker goroutines per task; intent claiming, timeout / pause / drain |
-| **agent** | orchestration loop of goals / planner / worker / mainagent, plus two single-brain agents: standalone audit and finding re-review |
+| **agent** | orchestration loop of goals / planner / worker / mainagent, plus three single-brain agents: standalone audit, manual finding review and automatic finding review |
 | **db** | Postgres persistence of the dual graphs (pgx); schema is created idempotently from `go:embed`-ed sql on every start |
-| **support** | source archive extraction and workdirs, dependency index and on-demand decompilation, interception gate, skills / memory / reports |
+| **support** | source archive extraction and workdirs, dependency index and on-demand decompilation, static leads (Semgrep) and endpoint index (built-in + optional Noir), interception gate, skills / memory / reports |
 
 ---
 
 ## Installation
 
-> Requires **PostgreSQL** and **Go >= 1.26**; embedding the frontend additionally requires **Node.js / npm**. An **LLM** must be configured (`ANTHROPIC_API_KEY` or `OPENAI_API_KEY`, or set it in the UI). Decompiling dependency source needs **Java (JRE 8+)** on the machine; the CFR decompiler is compiled into the binary, no extra download needed.
+> Requires **PostgreSQL** and **Go >= 1.26**; embedding the frontend additionally requires **Node.js / npm**. An **LLM** must be configured (`ANTHROPIC_API_KEY` or `OPENAI_API_KEY`, or set it in the UI). Decompiling dependency source needs **Java (JRE 8+)** on the machine; the CFR decompiler is compiled into the binary, no extra download needed. The release package also bundles the Semgrep runtime (scan leads work out of the box); **OWASP Noir is an optional external executable and is not bundled**.
 
 ### Build from source (the only installation method)
 
@@ -464,6 +518,47 @@ With `local_repo` configured, tasks can pull jars from the local repository by `
 
 The version, origin and SHA-1 of the bundled CFR are recorded in [javadeps/tools/CFR-LICENSE.txt](javadeps/tools/CFR-LICENSE.txt); its MIT license is distributed as `CFR-LICENSE.txt` with the release archive.
 
+### Static scan leads (Semgrep, optional)
+
+The release package ships the runtime; use this block when building from source or swapping the engine. The feature works as "scan when an engine is found, record `unavailable` when it is not", and never refuses to serve because Semgrep is missing.
+
+| `config.json` (`semgrep.*`) | Environment variable | Description |
+| --- | --- | --- |
+| `disabled` | `ARTEX_SEMGREP=off` | turn the whole feature off: no scan, no status row |
+| `bin` | `ARTEX_SEMGREP_BIN` | semgrep executable; empty = use the `semgrep/` runtime next to the binary, then PATH |
+| `timeout_seconds` | `ARTEX_SEMGREP_TIMEOUT` | per-scan limit, default 600 seconds |
+| `max_leads` | `ARTEX_SEMGREP_MAX_LEADS` | maximum leads written to `leads.txt`, default 400 |
+| `jobs` | `ARTEX_SEMGREP_JOBS` | internal concurrency of one scan, default 4 |
+| `concurrency` | `ARTEX_SEMGREP_CONCURRENCY` | how many scans run at once platform-wide, default 2 (requires restart) |
+
+```json
+{
+  "semgrep": {
+    "disabled": false, "bin": "", "timeout_seconds": 600,
+    "max_leads": 400, "jobs": 4, "concurrency": 2
+  }
+}
+```
+
+The rule-writing contract and evaluation loop live in [semgrep/README.md](semgrep/README.md); after editing rules run `semgrep --test semgrep/rules`.
+
+### External route recognition (OWASP Noir, optional)
+
+Noir is not bundled; an empty `bin` means disabled (the platform never silently finds one on PATH). You may also point at a directory containing `noir(.exe)`, or override it under "System Settings → external route recognition" (the settings page wins over `config.json`).
+
+| `config.json` (`noir.*`) | Environment variable | Description |
+| --- | --- | --- |
+| `bin` | `ARTEX_NOIR_BIN` | noir executable or its directory; empty = disabled |
+| `timeout_seconds` | `ARTEX_NOIR_TIMEOUT` | per-scan limit, default 120 seconds; a timeout falls back to the built-in index |
+
+```json
+{
+  "noir": { "bin": "/usr/local/bin/noir", "timeout_seconds": 120 }
+}
+```
+
+`ARTEX_NOIR=off` disables it outright (it wins over `bin`). A failed scan, a timeout or a crash never fails a task; `INDEX.md` states the reason.
+
 ### Source import (GitHub / GitLab / self-hosted instances)
 
 When creating a task you can paste a repository URL; the platform resolves the project and `ref`, pins it to a concrete commit, then downloads the archive:
@@ -535,7 +630,7 @@ server {
 
 - Backend: `go run ./cmd/artex` (without `-tags embedui` the frontend is not embedded)
 - Frontend: `cd web && npm run dev` (`/api` is proxied to the backend, with hot reload)
-- Tests: `go test ./...`
+- Tests: `go test ./...`; for Semgrep rules also run `semgrep --test semgrep/rules`
 - **Mock preview (no backend)**: `cd web && NEXT_PUBLIC_MOCK=1 npm run dev` — the whole site runs on built-in sample data, no backend or database required.
 
 ### Agents and prompts
@@ -543,7 +638,7 @@ server {
 Agents fall into two categories, both configured on the "Agent management" page (prompt version, bound LLM, run budget, tool and skill visibility):
 
 - **Orchestration loop**: `goals` (goal decomposition) / `planner` (planning, sole intent producer) / `worker` (executors ×N) / `mainagent` (human in the loop). Their default prompts live in `agent/{goals,planner,worker,mainagent}.go`.
-- **Single-brain agents**: `standalone audit` (one agent walks the whole chain: code structure → endpoint inventory → permission determination → data-flow tracing → finding confirmation → report wrap-up) and `finding re-review` (tri-state verdict). Prompts live in `agent/promptcatalog.go` and `agent/retester.go` respectively.
+- **Single-brain agents**: `standalone audit` (one agent walks the whole chain: code structure → endpoint inventory → permission determination → data-flow tracing → finding confirmation → report wrap-up), `finding re-review` (`retester`, started manually, tri-state verdict) and `automatic finding review` (`finding_reviewer`, started by the platform after a finding is persisted, tri-state verdict + black-box severity). Prompts live in `agent/promptcatalog.go`, `agent/retester.go` and `agent/finding_reviewer.go` respectively.
 
 Preset prompts are **written only on first creation**, so your later edits in the UI are never overwritten by an upgrade; use the prompt version history to roll back to the defaults when needed.
 

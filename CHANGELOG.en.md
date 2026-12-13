@@ -6,6 +6,27 @@ Important changes to this project are documented in this file. The format is bas
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-13
+
+### Static Scan Leads (Semgrep)
+
+#### Fixed
+
+- **The bundled runtime is no longer started as a plain semgrep binary (P0)**: the server took the path returned by `Resolve()` and fed it back as `Options.Bin`, so `Run` re-resolved it with `ResolveRunner` — which dropped the bundled runtime's `-P -c <bootstrap>` and `ARTEX_SEMGREP_SITE`. The bundled CPython was started as `python.exe scan ...` and exited 2. Since the release package ships that runtime and the target host has no semgrep on PATH, **every task produced zero leads**; the integration tests pass no `Bin` at all, land on the PATH install, and stayed green. `Resolve()` is gone, replaced by an error-only `Available()`, so there is no path to feed back — the mistake is now impossible to write. The server passes the configured value through.
+- **A relative data directory no longer guarantees a failed scan (P0)**: `Run` uses `srcRoot` as both the scan target and `cmd.Dir`, so a relative value resolved against itself (`srcRoot/srcRoot`) and semgrep refused the run with `Invalid scanning root`, exit 2. `config.BaseDir()` returns `"."` under `go run`, so dev-mode scans (`dev.sh`) never succeeded; the release package hid it behind an absolute executable path. `Run` now calls `filepath.Abs` first.
+- **`// nosemgrep` can no longer silence a finding (P1)**: semgrep honours nosem comments by default, so the audited repository could delete its own leads with one line — and comments inherited from someone else's CI caused silent gaps without malice. The runner now always passes `--disable-nosem`. Same class of integrity problem as `.semgrepignore`, except that one can only be reported (the evidence tree is untouchable) while this one can be switched off.
+- **The bundled runtime can no longer be hijacked by the audited code (P0)**: the scan starts via `python -c`, and CPython puts the **current working directory** at `sys.path[0]` for `-c`; that directory is the audited source root, so a `json.py` / `subprocess.py` shipped in the uploaded archive shadowed the stdlib and executed inside the scan process (which inherits the platform environment, DB DSN included). The runner now passes `-P`, and `childEnv` forces `PYTHONSAFEPATH=1`; either one blocks the vector on its own.
+- **A repository-supplied `.semgrepignore` / `.gitignore` is reported instead of scanning silently empty**: both can produce `files=0 / findings=0` with exit code 0 (`--include` does not override them, and the JSON carries no `skipped` field). The scan now inspects the source root and surfaces the fact in `detail`, the `INDEX.md` block and a warning line in the UI — "no hits" is explicitly not "no problem" — without ever touching the evidence tree.
+- **A timeout no longer leaves an orphaned `semgrep-core`**: `exec.CommandContext` kills only the direct child, so `semgrep-core` kept burning CPU and, on Windows, kept a handle on the source directory (making `RemoveAll` fail with "being used by another process" on task delete/archive). `cmd.Cancel` now kills the process tree (`taskkill /T` on Windows) and `cmd.WaitDelay` bounds the wait.
+- **A read failure is no longer rendered as "not scanned yet"**: the tab has its own error state with a retry button, and the API reports `run_error` when the run record cannot be read instead of serving an empty `run`.
+- **Polling survives a transient failure**: consecutive failures retry with 1s/2s/3s backoff; previously a single blip stopped the loop and left the page on "scanning".
+- **`hint` is truncated by runes**: the 400-**byte** budget cut the 250-character (470-byte) tail of `audit.php.request-to-sink` — "已过 intval / 白名单的判误报", the very sentence that column exists for. `Message` / `ErrorDetail` share the same helper and are fixed with it.
+- **The default flow no longer scans the same source twice**: starting a task reuses an existing `ok` run when the rules hash is unchanged and `leads.txt` is still present; the manual rescan button and re-uploading source are unaffected.
+- **A failed scan rewrites the `INDEX.md` leads block**: previously only logged, so the agent — which uses the presence of that section as its only freshness signal — read the previous counts as this run's result. The block now states the failure, its reason and the time, and successful blocks carry a scan timestamp.
+- **A failed `leads.txt` write no longer updates the DB counts**: the record keeps the previous numbers, so the DB describes the file the user and the agent actually see.
+- Polling no longer re-reads the config file and re-runs PATH lookup every 3s (10s cache), and the API no longer echoes an absolute host path; the packaging wheel cache key now includes the Python version and ABI; the config comment lists `ARTEX_SEMGREP_CONCURRENCY`; the never-persisted `EndLine` field is gone.
+- **CI now validates rules and the bundled runtime**: a new `checks` job runs `go build ./...`, `semgrep --validate` and `semgrep --test`; the release package is unzipped and really `import semgrep`-ed with a license check, and the Windows zip gets interpreter/site-packages checks.
+
 ## [0.3.6] - 2026-12-12
 
 ### Automatic Finding Review

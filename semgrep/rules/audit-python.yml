@@ -1,0 +1,421 @@
+# 审计线索规则 —— Python
+#
+# 与 Java 同一套契约：宁滥勿缺，metadata.audit-hint 直接给 agent 读。
+#
+# 源的覆盖面决定了整套规则的召回：Flask 只占企业 Python 项目的一小部分，
+# request.headers / cookies / files、DRF 的 query_params、Django 的 META
+# 都是请求输入，缺一个就是整条数据流没人看。
+rules:
+  - id: audit.python.command-taint
+    languages: [python]
+    severity: ERROR
+    message: 请求输入流入命令执行或动态求值
+    metadata:
+      category: security
+      subcategory: rce
+      confidence: MEDIUM
+      impact: 远程命令执行
+      audit-hint: >-
+        只看 shell 语义：shell=True（以及 os.system / getoutput 这类自带 shell 的接口）
+        才有元字符注入；shell=False 且命令为列表时，只有程序名本身可控才成立。
+        参数已过 shlex.quote / int() / 白名单枚举的判误报。eval/exec 的入参可控即成立，
+        不要因为"看起来是内部表达式"放过。
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: flask.request.$ANY
+          - pattern: request.args
+          - pattern: request.args.get(...)
+          - pattern: request.args[...]
+          - pattern: request.form.get(...)
+          - pattern: request.form[...]
+          - pattern: request.json[...]
+          - pattern: request.get_json(...)
+          - pattern: request.values.get(...)
+          - pattern: request.headers.get(...)
+          - pattern: request.headers[...]
+          - pattern: request.cookies.get(...)
+          - pattern: request.cookies[...]
+          - pattern: request.files.get(...)
+          - pattern: request.files[...]
+          # Django / DRF：企业项目里 Flask 只是少数，源必须覆盖 request.GET/POST。
+          - pattern: request.GET.get(...)
+          - pattern: request.GET[...]
+          - pattern: request.POST.get(...)
+          - pattern: request.POST[...]
+          - pattern: request.META[...]
+          - pattern: request.body
+          - pattern: request.data
+          - pattern: request.data.get(...)
+          - pattern: request.data[...]
+          - pattern: request.query_params.get(...)
+          - pattern: request.query_params[...]
+    pattern-sinks:
+      - pattern-either:
+          - pattern: os.system(...)
+          - pattern: os.popen(...)
+          - pattern: os.execv(...)
+          - pattern: os.execvp(...)
+          - pattern: subprocess.run(..., shell=True, ...)
+          - pattern: subprocess.Popen(..., shell=True, ...)
+          - pattern: subprocess.call(..., shell=True, ...)
+          - pattern: subprocess.check_call(..., shell=True, ...)
+          - pattern: subprocess.check_output(..., shell=True, ...)
+          # 这两个接口内部固定走 shell，没有 shell=True 参数可看。
+          - pattern: subprocess.getoutput(...)
+          - pattern: subprocess.getstatusoutput(...)
+          - pattern: eval(...)
+          - pattern: exec(...)
+    pattern-sanitizers:
+      - pattern-either:
+          - pattern: shlex.quote(...)
+          - pattern: int(...)
+          - pattern: float(...)
+          - pattern: uuid.UUID(...)
+    options:
+      taint_assume_safe_numbers: true
+
+  # 反序列化独立成条：过去它和命令执行混在 command-taint 里，sink 列表里同时出现
+  # os.system 和 pickle.loads，agent 看到 subcategory=rce 会按命令注入的路径去验证，
+  # 方向从一开始就错了。
+  - id: audit.python.deserialization-taint
+    languages: [python]
+    severity: WARNING
+    message: 不可信输入进入反序列化
+    metadata:
+      category: security
+      subcategory: deserialization
+      confidence: MEDIUM
+      impact: pickle/yaml gadget 可直接 RCE
+      audit-hint: >-
+        pickle / dill / marshal / jsonpickle 只要输入可控就成立（没有安全的 loader）。
+        yaml.load 例外：Loader 为 SafeLoader / yaml.safe_load 是安全的，判误报；
+        yaml.unsafe_load 与不传 Loader 的 yaml.load 一律成立。torch.load 在加载
+        不可信权重时同样是 pickle 通道。
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: flask.request.$ANY
+          - pattern: request.args.get(...)
+          - pattern: request.args[...]
+          - pattern: request.form.get(...)
+          - pattern: request.form[...]
+          - pattern: request.get_json(...)
+          - pattern: request.values.get(...)
+          - pattern: request.headers[...]
+          - pattern: request.cookies[...]
+          - pattern: request.data
+          - pattern: request.data.get(...)
+          - pattern: request.data[...]
+          - pattern: request.body
+          - pattern: request.POST[...]
+          - pattern: request.FILES[...]
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: pickle.loads($SINK)
+              - pattern: pickle.load($SINK)
+              - pattern: dill.loads($SINK)
+              - pattern: marshal.loads($SINK)
+              - pattern: jsonpickle.decode($SINK)
+              - pattern: yaml.load($SINK)
+              - pattern: yaml.load($SINK, ...)
+              - pattern: yaml.unsafe_load($SINK)
+              - pattern: torch.load($SINK, ...)
+          - focus-metavariable: $SINK
+    options:
+      taint_assume_safe_numbers: true
+
+  - id: audit.python.debug-enabled
+    languages: [python]
+    severity: WARNING
+    message: 调试模式在生产入口被打开
+    metadata:
+      category: security
+      subcategory: misconfig
+      confidence: HIGH
+      impact: Werkzeug 调试器可导致任意代码执行
+      audit-hint: >-
+        只看 app.run(debug=True) 与 Flask(..., ) 后面同文件是否真的作为生产入口被调用
+        （main 块 / gunicorn 不会走这里）。Django 的 DEBUG = True 同理，但要结合
+        ALLOWED_HOSTS 判断。
+    patterns:
+      - pattern-either:
+          - pattern: $APP.run(..., debug=True, ...)
+          - pattern: |
+              DEBUG = True
+          - pattern: $APP.config["DEBUG"] = True
+
+  - id: audit.python.sql-taint
+    languages: [python]
+    severity: WARNING
+    message: 请求输入进入 SQL 语句文本
+    metadata:
+      category: security
+      subcategory: sqli
+      confidence: MEDIUM
+      impact: 数据库数据泄露或篡改
+      audit-hint: >-
+        只看语句文本（第一个参数）。% / f-string / format 拼接才是注入；把值放进
+        execute 的第二个参数（占位符 bind）是安全的。Django ORM 的 raw() / extra()
+        与 SQLAlchemy 的 text() 同理，只看字符串部分是否含输入。
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: flask.request.$ANY
+          - pattern: request.args.get(...)
+          - pattern: request.args[...]
+          - pattern: request.form.get(...)
+          - pattern: request.form[...]
+          - pattern: request.json[...]
+          - pattern: request.get_json(...)
+          - pattern: request.values.get(...)
+          - pattern: request.headers[...]
+          - pattern: request.cookies[...]
+          - pattern: request.GET.get(...)
+          - pattern: request.GET[...]
+          - pattern: request.POST.get(...)
+          - pattern: request.POST[...]
+          - pattern: request.data
+          - pattern: request.data.get(...)
+          - pattern: request.data[...]
+          - pattern: request.query_params.get(...)
+          - pattern: request.query_params[...]
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: $CUR.execute($SQL, ...)
+              - pattern: $CUR.executemany($SQL, ...)
+              - pattern: $DB.exec_driver_sql($SQL)
+              - pattern: $S.text($SQL)
+              - pattern: $QS.raw($SQL)
+              - pattern: $QS.extra(..., where=[$SQL], ...)
+          - focus-metavariable: $SQL
+    pattern-sanitizers:
+      - pattern-either:
+          - pattern: int(...)
+          - pattern: float(...)
+    options:
+      taint_assume_safe_numbers: true
+
+  # SSRF 与路径穿越分开：两者危害、验证方式、误报判据完全不同，合在一起时
+  # subcategory 只能二选一，leads 分组会把一半线索归错类。
+  - id: audit.python.ssrf-taint
+    languages: [python]
+    severity: WARNING
+    message: 请求输入流入出站 URL
+    metadata:
+      category: security
+      subcategory: ssrf
+      confidence: MEDIUM
+      impact: 探测内网、访问云元数据接口
+      audit-hint: >-
+        看 URL 的 host 能否被输入整体或改写：只有 path/query 可控时危害降级。
+        内网地址黑名单可绕（DNS rebinding、302、IPv6 映射），看到黑名单仍判成立；
+        白名单域名固定、且输入只拼 path 的判误报。
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: flask.request.$ANY
+          - pattern: request.args.get(...)
+          - pattern: request.args[...]
+          - pattern: request.form.get(...)
+          - pattern: request.form[...]
+          - pattern: request.get_json(...)
+          - pattern: request.values.get(...)
+          - pattern: request.headers[...]
+          - pattern: request.GET.get(...)
+          - pattern: request.POST.get(...)
+          - pattern: request.data
+          - pattern: request.data.get(...)
+          - pattern: request.query_params.get(...)
+          - pattern: request.query_params[...]
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: requests.get($SINK, ...)
+              - pattern: requests.post($SINK, ...)
+              - pattern: requests.put($SINK, ...)
+              - pattern: requests.delete($SINK, ...)
+              - pattern: requests.request($M, $SINK, ...)
+              - pattern: requests.Session().send($SINK, ...)
+              - pattern: urllib.request.urlopen($SINK, ...)
+              - pattern: urllib.request.urlretrieve($SINK, ...)
+              - pattern: urllib2.urlopen($SINK, ...)
+              - pattern: httpx.get($SINK, ...)
+              - pattern: httpx.post($SINK, ...)
+              - pattern: aiohttp.ClientSession().get($SINK, ...)
+          - focus-metavariable: $SINK
+    pattern-sanitizers:
+      - pattern-either:
+          - pattern: int(...)
+    options:
+      taint_assume_safe_numbers: true
+
+  - id: audit.python.path-traversal-taint
+    languages: [python]
+    severity: WARNING
+    message: 请求输入流入文件路径
+    metadata:
+      category: security
+      subcategory: path-traversal
+      confidence: MEDIUM
+      impact: 任意文件读写、覆盖配置或落 webshell
+      audit-hint: >-
+        看输入是否参与了目录部分：拼在固定根后面仍可 ../ 穿越，必须 os.path.basename
+        截断或 resolve 后校验前缀。Flask 的 send_from_directory 自带前缀校验，判误报；
+        send_file 不做。写入类（open(..., "w") / shutil.copy）比读取类影响更大。
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: flask.request.$ANY
+          - pattern: request.args.get(...)
+          - pattern: request.args[...]
+          - pattern: request.form.get(...)
+          - pattern: request.form[...]
+          - pattern: request.get_json(...)
+          - pattern: request.values.get(...)
+          - pattern: request.headers[...]
+          - pattern: request.cookies[...]
+          - pattern: request.files[...]
+          - pattern: request.GET.get(...)
+          - pattern: request.POST.get(...)
+          - pattern: request.data
+          - pattern: request.data.get(...)
+          - pattern: request.query_params.get(...)
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: open($SINK, ...)
+              - pattern: os.open($SINK, ...)
+              - pattern: os.remove($SINK)
+              - pattern: os.rename($SINK, ...)
+              - pattern: os.rename(..., $SINK)
+              - pattern: shutil.copy($SINK, ...)
+              - pattern: shutil.copyfile($SINK, ...)
+              - pattern: shutil.move($SINK, ...)
+              - pattern: send_file($SINK, ...)
+              - pattern: pathlib.Path($SINK)
+          - focus-metavariable: $SINK
+    pattern-sanitizers:
+      - pattern-either:
+          - pattern: os.path.basename(...)
+          - pattern: int(...)
+    options:
+      taint_assume_safe_numbers: true
+
+  - id: audit.python.template-injection-taint
+    languages: [python]
+    severity: ERROR
+    message: 请求输入作为模板字符串求值
+    metadata:
+      category: security
+      subcategory: ssti
+      confidence: MEDIUM
+      impact: 模板注入可直接 RCE（MRO 链）
+      audit-hint: >-
+        render_template_string / Template(...).render / Environment.from_string 把
+        输入当模板源码时成立。只要模板是常量、只有变量值来自输入，就是正常用法，
+        判误报。Django 的 render(request, 常量模板) 同理不算。确认成立时用 {{7*7}}
+        或 {{config}} 做无害验证。
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: flask.request.$ANY
+          - pattern: request.args.get(...)
+          - pattern: request.args[...]
+          - pattern: request.form.get(...)
+          - pattern: request.form[...]
+          - pattern: request.get_json(...)
+          - pattern: request.GET.get(...)
+          - pattern: request.POST.get(...)
+          - pattern: request.data
+          - pattern: request.data[...]
+    pattern-sinks:
+      - pattern-either:
+          - pattern: render_template_string(...)
+          - pattern: Template(...)
+          - pattern: $ENV.from_string(...)
+          - pattern: $ENV.from_string(...).render(...)
+    pattern-sanitizers:
+      - pattern-either:
+          - pattern: int(...)
+          - pattern: float(...)
+    options:
+      taint_assume_safe_numbers: true
+
+  # XXE：Python 侧此前的唯一空白。lxml 默认 resolve_entities=True，
+  # 而 defusedxml 与 etree.XMLParser(resolve_entities=False) 是安全写法。
+  - id: audit.python.xxe-taint
+    languages: [python]
+    severity: WARNING
+    message: 请求输入进入未加固的 XML 解析器
+    metadata:
+      category: security
+      subcategory: xxe
+      confidence: MEDIUM
+      impact: 任意文件读取、SSRF、拒绝服务
+      audit-hint: >-
+        只有解析器没关外部实体时才成立：查同文件是否用 defusedxml，或
+        etree.XMLParser(resolve_entities=False, no_network=True)、
+        minidom 的 forbid_dtd。解析常量字符串、或输入只作为 XPath 参数的判误报。
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: flask.request.$ANY
+          - pattern: request.args.get(...)
+          - pattern: request.form.get(...)
+          - pattern: request.get_json(...)
+          - pattern: request.data
+          - pattern: request.body
+          - pattern: request.POST[...]
+          - pattern: request.FILES[...]
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: $ET.parse($SINK, ...)
+              - pattern: $ET.fromstring($SINK, ...)
+              - pattern: etree.XML($SINK, ...)
+              - pattern: minidom.parseString($SINK)
+              - pattern: minidom.parse($SINK)
+              - pattern: xml.sax.parseString($SINK, ...)
+              - pattern: xml.sax.parse($SINK, ...)
+              - pattern: $SUITE.parseString($SINK, ...)
+          - focus-metavariable: $SINK
+    options:
+      taint_assume_safe_numbers: true
+
+  # 开放重定向：OAuth / SSO 回调里最常见的账号接管入口。
+  - id: audit.python.open-redirect-taint
+    languages: [python]
+    severity: WARNING
+    message: 请求输入直接作为跳转目标
+    metadata:
+      category: security
+      subcategory: open-redirect
+      confidence: MEDIUM
+      impact: 钓鱼跳转；OAuth 场景可窃取授权码
+      audit-hint: >-
+        看目标是否被限制为同站相对路径：以 / 开头且校验了 //evil.com、白名单域名、
+        或 django 的 url_has_allowed_host_and_scheme 时判误报。只拼 query 参数
+        （url?next=固定）不算。
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: flask.request.$ANY
+          - pattern: request.args.get(...)
+          - pattern: request.args[...]
+          - pattern: request.form.get(...)
+          - pattern: request.GET.get(...)
+          - pattern: request.GET[...]
+          - pattern: request.POST.get(...)
+          - pattern: request.query_params.get(...)
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: redirect($SINK, ...)
+              - pattern: HttpResponseRedirect($SINK)
+              - pattern: HttpResponsePermanentRedirect($SINK)
+          - focus-metavariable: $SINK
+    options:
+      taint_assume_safe_numbers: true

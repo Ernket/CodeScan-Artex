@@ -55,22 +55,22 @@ type Task struct {
 	CompanyIDs         []int64 `json:"company_ids,omitempty"`
 	Status             string  `json:"status"` // persisted lifecycle status (done/failed/timeout 为终态；空/其它则由运行态推导)
 	// 任务级超时(见 docs/任务级超时与收尾设计.md)。DeadlineAt/FirstRunAt 为 unix 秒,0=未设/未运行。
-	TimeoutSeconds       int                    `json:"timeout_seconds"`
-	PlanHeartbeatSeconds int                    `json:"plan_heartbeat_seconds"` // planner 心跳触发间隔(秒)
-	CoverageEnabled      bool                   `json:"coverage_enabled"`       // 资产覆盖度功能开关(创建时定,默认开)
+	TimeoutSeconds       int  `json:"timeout_seconds"`
+	PlanHeartbeatSeconds int  `json:"plan_heartbeat_seconds"` // planner 心跳触发间隔(秒)
+	CoverageEnabled      bool `json:"coverage_enabled"`       // 资产覆盖度功能开关(创建时定,默认开)
 	// 归属部门与创建者：权限判定的依据（普通用户只看得到自己所属部门下的任务）。
 	DepartmentID   *int64 `json:"department_id,omitempty"`
 	DepartmentName string `json:"department_name,omitempty"`
 	CreatedBy      *int64 `json:"created_by,omitempty"`
 	// SourcePath 是任务源码目录（相对 data 根），来自上传的源码包；空=未上传源码。
-	SourcePath string `json:"source_path,omitempty"`
-	FirstRunAt int64  `json:"first_run_at,omitempty"`
-	DeadlineAt int64  `json:"deadline_at,omitempty"`
-	Store                *pgdb.ExplorationStore `json:"-"`
-	Guard                *guard.Guard           `json:"-"`
-	notify               chan struct{}
-	lifecycleMu          sync.RWMutex
-	llmMu                sync.RWMutex
+	SourcePath  string                 `json:"source_path,omitempty"`
+	FirstRunAt  int64                  `json:"first_run_at,omitempty"`
+	DeadlineAt  int64                  `json:"deadline_at,omitempty"`
+	Store       *pgdb.ExplorationStore `json:"-"`
+	Guard       *guard.Guard           `json:"-"`
+	notify      chan struct{}
+	lifecycleMu sync.RWMutex
+	llmMu       sync.RWMutex
 
 	// pendingTriggers accumulates the concrete changes (worker done / finding) that
 	// fired planning rounds since the last one consumed them. The debounce coalesces
@@ -372,6 +372,12 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	if err := pg.RecoverFindingRetests(); err != nil {
 		pg.Close()
 		return nil, fmt.Errorf("recover finding retests: %w", err)
+	}
+	// 同理，但对象是静态扫描：扫描是 goroutine，进程重启会把行永远留在 running，
+	// 而界面把 running 当成「正在扫」并禁用重扫按钮。
+	if err := pg.RecoverSemgrepRuns(); err != nil {
+		pg.Close()
+		return nil, fmt.Errorf("recover semgrep runs: %w", err)
 	}
 	if err := pg.EnsureLLMRecordsTable(); err != nil {
 		log.Printf("[llmrec] create table: %v", err)
@@ -853,7 +859,7 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 		CoverageEnabled: pt.CoverageEnabled,
 		DepartmentID:    cloneInt64Ptr(pt.DepartmentID), DepartmentName: pt.DepartmentName,
 		CreatedBy: cloneInt64Ptr(pt.CreatedBy), SourcePath: pt.SourcePath,
-		FirstRunAt:      unixOrZero(pt.FirstRunAt), DeadlineAt: unixOrZero(pt.DeadlineAt),
+		FirstRunAt: unixOrZero(pt.FirstRunAt), DeadlineAt: unixOrZero(pt.DeadlineAt),
 		Store: store, Guard: guard.NewWithInterceptor(ic), notify: make(chan struct{}, 1),
 	}
 }

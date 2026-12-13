@@ -149,3 +149,118 @@ func TestLoadToleratesUTF8BOM(t *testing.T) {
 		t.Fatalf("dsn=%q 未反映配置内容（source=%s）", dsn, source)
 	}
 }
+
+// TestSemgrepSettingsDefaultsAndClamps pins the values the scanner runs with, because
+// they are budgets, not preferences: the defaults are what every deployment gets, and
+// the upper bounds are what keeps a typo from parking the global concurrency slot.
+func TestSemgrepSettingsDefaultsAndClamps(t *testing.T) {
+	t.Setenv("ARTEX_CONFIG", filepath.Join(t.TempDir(), "absent.json"))
+	for _, k := range []string{"ARTEX_SEMGREP", "ARTEX_SEMGREP_BIN", "ARTEX_SEMGREP_TIMEOUT",
+		"ARTEX_SEMGREP_MAX_LEADS", "ARTEX_SEMGREP_JOBS", "ARTEX_SEMGREP_CONCURRENCY"} {
+		t.Setenv(k, "")
+	}
+
+	s := SemgrepSettings()
+	if s.Disabled {
+		t.Error("默认应开启：零值语义是 auto，不是 off")
+	}
+	if s.TimeoutSeconds != 600 || s.MaxLeads != 400 || s.Jobs != 4 || s.Concurrency != 2 {
+		t.Errorf("默认值不对: %+v", s)
+	}
+
+	// 配置文件里的超限值也必须被钳制，不能只钳环境变量。
+	p := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(p, []byte(`{"semgrep":{"timeout_seconds":600000,"max_leads":9999,"jobs":99,"concurrency":99}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ARTEX_CONFIG", p)
+	s = SemgrepSettings()
+	if s.TimeoutSeconds != 3600 || s.MaxLeads != 2000 || s.Jobs != 32 || s.Concurrency != 16 {
+		t.Errorf("钳制没生效（毫秒填成秒会占住并发槽近一周）: %+v", s)
+	}
+}
+
+// TestSemgrepSettingsEnvPrecedence: env > config file, and a garbage env value must fall
+// back to the file instead of zeroing it — a typo may not silently disable the feature.
+func TestSemgrepSettingsEnvPrecedence(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "config.json")
+	body := `{"semgrep":{"disabled":true,"bin":"/opt/semgrep","timeout_seconds":120,"max_leads":50,"jobs":2,"concurrency":1}}`
+	if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ARTEX_CONFIG", p)
+	for _, k := range []string{"ARTEX_SEMGREP_TIMEOUT", "ARTEX_SEMGREP_MAX_LEADS",
+		"ARTEX_SEMGREP_JOBS", "ARTEX_SEMGREP_CONCURRENCY", "ARTEX_SEMGREP_BIN"} {
+		t.Setenv(k, "")
+	}
+
+	t.Setenv("ARTEX_SEMGREP", "on")
+	s := SemgrepSettings()
+	if s.Disabled {
+		t.Error("ARTEX_SEMGREP=on 应覆盖文件里的 disabled:true")
+	}
+	if s.Bin != "/opt/semgrep" || s.TimeoutSeconds != 120 || s.MaxLeads != 50 || s.Jobs != 2 || s.Concurrency != 1 {
+		t.Errorf("文件值没生效: %+v", s)
+	}
+
+	t.Setenv("ARTEX_SEMGREP_TIMEOUT", "abc")
+	t.Setenv("ARTEX_SEMGREP_MAX_LEADS", "-3")
+	t.Setenv("ARTEX_SEMGREP_JOBS", "0")
+	s = SemgrepSettings()
+	if s.TimeoutSeconds != 120 || s.MaxLeads != 50 || s.Jobs != 2 {
+		t.Errorf("垃圾环境变量不应清零配置值: %+v", s)
+	}
+
+	for _, v := range []string{"off", "OFF", "false", "0"} {
+		t.Setenv("ARTEX_SEMGREP", v)
+		if !SemgrepSettings().Disabled {
+			t.Errorf("ARTEX_SEMGREP=%q 应关闭扫描", v)
+		}
+	}
+	t.Setenv("ARTEX_SEMGREP", "1")
+	if SemgrepSettings().Disabled {
+		t.Error("ARTEX_SEMGREP=1 应开启扫描")
+	}
+}
+
+func TestNoirSettingsConfigEnvAndOff(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(p, []byte(`{"noir":{"bin":"C:\\Tools\\noir.exe","timeout_seconds":30}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ARTEX_CONFIG", p)
+	t.Setenv("ARTEX_NOIR", "")
+	t.Setenv("ARTEX_NOIR_BIN", "")
+	t.Setenv("ARTEX_NOIR_TIMEOUT", "")
+
+	n := NoirSettings()
+	if n.Bin != `C:\Tools\noir.exe` || n.TimeoutSeconds != 30 {
+		t.Fatalf("NoirSettings() = %+v, want config file values", n)
+	}
+
+	t.Setenv("ARTEX_NOIR_BIN", "/opt/noir")
+	t.Setenv("ARTEX_NOIR_TIMEOUT", "90")
+	n = NoirSettings()
+	if n.Bin != "/opt/noir" || n.TimeoutSeconds != 90 {
+		t.Fatalf("NoirSettings() = %+v, want env overrides", n)
+	}
+
+	t.Setenv("ARTEX_NOIR", "off")
+	if got := NoirSettings(); got.Bin != "" {
+		t.Fatalf("ARTEX_NOIR=off 应关闭，得到 %+v", got)
+	}
+}
+
+func TestNoirSettingsDefaultTimeout(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(p, []byte(`{"noir":{"bin":"/usr/local/bin/noir"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ARTEX_CONFIG", p)
+	t.Setenv("ARTEX_NOIR", "")
+	t.Setenv("ARTEX_NOIR_BIN", "")
+	t.Setenv("ARTEX_NOIR_TIMEOUT", "")
+	if got := NoirSettings().TimeoutSeconds; got != 120 {
+		t.Fatalf("默认超时 = %d, want 120", got)
+	}
+}

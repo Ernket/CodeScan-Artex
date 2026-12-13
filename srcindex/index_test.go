@@ -3,6 +3,7 @@ package srcindex
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -79,12 +80,13 @@ def run():
 
 	routes := readOut(t, out, "index/routes.txt")
 	for _, want := range []string{
-		"GET\t/list\tsrc/main/java/com/acme/UserController.java:6\tspring",
-		"POST\t/update\tsrc/main/java/com/acme/UserController.java:10\tspring",
-		"ANY\t/api/user\tsrc/main/java/com/acme/UserController.java:4\tspring",
+		// The class-level @RequestMapping("/api/user") is a PREFIX, not an interface:
+		// method paths must inherit it and no `ANY /api/user` row may exist.
+		"GET\t/api/user/list\tsrc/main/java/com/acme/UserController.java:6\tspring",
+		"POST\t/api/user/update\tsrc/main/java/com/acme/UserController.java:10\tspring",
 		"GET\t/api/health\tweb/routes.js:2\tnode",
 		"POST\t/api/login\tweb/routes.js:3\tnode",
-		"ANY\t/admin\tweb/routes.js:4\tnode",
+		"MOUNT\t/admin\tweb/routes.js:4\tnode",
 		"ANY\t/api/ping\tsvc/app.py:4\tpython",
 		"GET\t/api/run\tsvc/app.py:8\tpython",
 	} {
@@ -92,8 +94,16 @@ def run():
 			t.Errorf("routes.txt missing %q\n--- got ---\n%s", want, routes)
 		}
 	}
+	if strings.Contains(routes, "ANY\t/api/user\t") {
+		t.Errorf("class-level @RequestMapping leaked as a route row:\n%s", routes)
+	}
 	if strings.Contains(routes, "should/not/appear") || strings.Contains(routes, "/also/not") {
 		t.Errorf("excluded directories leaked into routes.txt:\n%s", routes)
+	}
+	// 7 rows, but `app.use('/admin', ...)` is a MOUNT: the reconciliation denominator must
+	// be the 6 real interfaces, not the row count.
+	if st.RoutesExpected != 6 {
+		t.Errorf("RoutesExpected = %d, want 6 (rows=%d)\n%s", st.RoutesExpected, st.Routes, routes)
 	}
 
 	auth := readOut(t, out, "index/auth.txt")
@@ -130,8 +140,8 @@ def run():
 	if !strings.Contains(md, "候选面清单") {
 		t.Errorf("INDEX.md missing the candidate-surface disclaimer:\n%s", md)
 	}
-	if st.Routes < 8 {
-		t.Errorf("Stats.Routes = %d, want >= 8", st.Routes)
+	if st.Routes < 7 {
+		t.Errorf("Stats.Routes = %d, want >= 7", st.Routes)
 	}
 	if st.Auths == 0 || st.Sinks == 0 || st.Files == 0 {
 		t.Errorf("stats look empty: %+v", st)
@@ -290,5 +300,265 @@ public class Run {
 	}
 	if !strings.Contains(auth, "@PreAuthorize") {
 		t.Errorf("the real annotation must still be recorded:\n%s", auth)
+	}
+}
+
+// TestIndexExcludesBuildOutputAtAnyDepth covers the failure mode the whole package exists to
+// prevent, one layer down: a JS repo that ships its build output (.next) or a Go module that
+// vendors its dependencies gets hundreds of thousands of minified/third-party lines scanned.
+// The line budget then runs out and the index is TRUNCATED — so the denominator is short, the
+// reconciliation looks healthy, and no one can tell which interfaces were never mapped.
+func TestIndexExcludesBuildOutputAtAnyDepth(t *testing.T) {
+	src := t.TempDir()
+	writeFile(t, src, "web/.next/server/pages/api/x.js", "router.get('/from-next-build', h);\n")
+	writeFile(t, src, "module/vendor/lib/x.go", `r.HandleFunc("/from-vendor", h)`+"\n")
+	writeFile(t, src, "svc/handler.go", `r.HandleFunc("/from-real-source", h)`+"\n")
+	out := t.TempDir()
+	st, err := Index(src, out, Options{})
+	if err != nil {
+		t.Fatalf("Index: %v", err)
+	}
+	routes := readOut(t, out, "index/routes.txt")
+	if !strings.Contains(routes, "from-real-source") {
+		t.Errorf("real source must be indexed:\n%s", routes)
+	}
+	for _, bad := range []string{"from-next-build", "from-vendor"} {
+		if strings.Contains(routes, bad) {
+			t.Errorf("%s must not be indexed:\n%s", bad, routes)
+		}
+	}
+	if st.Files != 1 {
+		t.Errorf("Files = %d, want 1 (build output and vendor are not source)", st.Files)
+	}
+	md := readOut(t, out, "INDEX.md")
+	for _, want := range []string{"web/.next/", "module/vendor/"} {
+		if !strings.Contains(md, want) {
+			t.Errorf("INDEX.md must disclose the skipped directory %q:\n%s", want, md)
+		}
+	}
+}
+
+// TestFingerprintDetectsReplacedSource pins the reuse contract: EnsureSourceIndex reuses an
+// existing index, which is only correct while the source tree is the same one. Without a
+// fingerprint a re-uploaded source keeps serving the previous routes.txt (and the previous
+// routes_expected), so the map disagrees with the code while still looking authoritative.
+func TestFingerprintDetectsReplacedSource(t *testing.T) {
+	src := t.TempDir()
+	writeFile(t, src, "a.js", "router.get('/a', h);\n")
+	out := t.TempDir()
+	st, err := Index(src, out, Options{})
+	if err != nil {
+		t.Fatalf("Index: %v", err)
+	}
+	if st.SourceFingerprint == "" {
+		t.Fatal("Stats.SourceFingerprint is empty: the index cannot be validated for reuse")
+	}
+	if md := readOut(t, out, "INDEX.md"); !strings.Contains(md, fingerprintPrefix+st.SourceFingerprint) {
+		t.Fatalf("INDEX.md must carry the fingerprint:\n%s", md)
+	}
+	read, ok := ReadFingerprint(filepath.Join(out, IndexFile))
+	if !ok || read != st.SourceFingerprint {
+		t.Fatalf("ReadFingerprint = (%q, %v), want (%q, true)", read, ok, st.SourceFingerprint)
+	}
+	// The same tree must reproduce the same value, or every launch would rebuild.
+	if cur, err := Fingerprint(src); err != nil || cur != st.SourceFingerprint {
+		t.Fatalf("Fingerprint of an unchanged tree = (%q, %v), want %q", cur, err, st.SourceFingerprint)
+	}
+	// A replaced tree must not.
+	writeFile(t, src, "b.js", "router.get('/b', h);\n")
+	if cur, _ := Fingerprint(src); cur == st.SourceFingerprint {
+		t.Fatal("a new source file must change the fingerprint")
+	}
+}
+
+// TestIndexMDTableNotInterrupted guards the shape of the 清单文件 table.
+//
+// A blank line or a blockquote between two `|` rows ends the Markdown table: everything
+// after it renders as loose text, so the agent reads auth.txt / sinks.txt as a paragraph
+// instead of a table row. The explanatory notes therefore have to live AFTER the table.
+func TestIndexMDTableNotInterrupted(t *testing.T) {
+	md := renderIndexMD(&Stats{})
+	lines := strings.Split(md, "\n")
+	start := -1
+	for i, l := range lines {
+		if strings.HasPrefix(l, "| `index/routes.txt`") {
+			start = i
+			break
+		}
+	}
+	if start < 0 {
+		t.Fatalf("清单文件表格缺少 routes.txt 行:\n%s", md)
+	}
+	for k := 1; k <= 4; k++ {
+		if start+k >= len(lines) {
+			t.Fatalf("清单文件表格在 routes.txt 之后提前结束")
+		}
+		if !strings.HasPrefix(lines[start+k], "| `index/") {
+			t.Fatalf("清单文件表格被第 %d 行打断（应为表格行）：%q", start+k, lines[start+k])
+		}
+	}
+}
+
+// TestIndexMarksCompleteRouteDenominator pins the happy half of the completeness contract:
+// an untruncated pass must SAY the denominator is complete, otherwise a reader cannot tell
+// "nothing was cut" from "nobody wrote the marker" (the latter is a legacy index).
+func TestIndexMarksCompleteRouteDenominator(t *testing.T) {
+	src := t.TempDir()
+	writeFile(t, src, "routes.js", "router.get('/a', h);\nrouter.post('/b', h);\n")
+	out := t.TempDir()
+	st, err := Index(src, out, Options{})
+	if err != nil {
+		t.Fatalf("Index: %v", err)
+	}
+	if !st.RoutesComplete {
+		t.Fatalf("RoutesComplete=false on an untruncated pass (truncated=%v)", st.Truncated)
+	}
+	complete, ok := ReadRoutesComplete(filepath.Join(out, IndexFile))
+	if !ok || !complete {
+		t.Fatalf("ReadRoutesComplete = (%v, %v), want (true, true)", complete, ok)
+	}
+	// Excluded dependency dirs are not a reason to downgrade the denominator.
+	writeFile(t, src, "node_modules/x/i.js", "router.get('/dep', h);\n")
+	if _, err := Index(src, out, Options{}); err != nil {
+		t.Fatalf("Index with excluded dir: %v", err)
+	}
+	if complete, ok := ReadRoutesComplete(filepath.Join(out, IndexFile)); !ok || !complete {
+		t.Fatalf("an excluded dependency dir must not mark the denominator incomplete, got (%v, %v)", complete, ok)
+	}
+}
+
+// TestIndexTruncatedRouteDenominatorIsLowerBound is the failure this flag exists for: the
+// route list cap (like every other budget) silently shrinks the reconciliation denominator,
+// so a reader that only gets routes_expected can reach 100% while whole controllers were
+// never indexed. The cap must flip the marker AND INDEX.md must say "下界".
+func TestIndexTruncatedRouteDenominatorIsLowerBound(t *testing.T) {
+	src := t.TempDir()
+	var b strings.Builder
+	for i := 0; i < 20; i++ {
+		b.WriteString("router.get('/api/x" + strconv.Itoa(i) + "', h);\n")
+	}
+	writeFile(t, src, "routes.js", b.String())
+	out := t.TempDir()
+	st, err := Index(src, out, Options{MaxEntriesPerList: 3})
+	if err != nil {
+		t.Fatalf("Index: %v", err)
+	}
+	if st.RoutesComplete {
+		t.Fatalf("RoutesComplete=true although the route list was capped (routes=%d, truncated=%v)", st.Routes, st.Truncated)
+	}
+	complete, ok := ReadRoutesComplete(filepath.Join(out, IndexFile))
+	if !ok || complete {
+		t.Fatalf("ReadRoutesComplete = (%v, %v), want (false, true)", complete, ok)
+	}
+	md := readOut(t, out, "INDEX.md")
+	if !strings.Contains(md, completenessPrefix+"下界") {
+		t.Fatalf("INDEX.md must state that the denominator is a lower bound:\n%s", md)
+	}
+}
+
+func TestMergeExternalDedupesByVerbAndPath(t *testing.T) {
+	w := newCollector(10)
+	w.routes = []string{"GET\t/users\tapp.py:1\tpython"}
+	n := mergeExternal(w, []string{
+		"GET\t/users\tnoir.py:9\tnoir",       // same interface, different source: dropped
+		"POST\t/users\tnoir.py:10\tnoir",     // new
+		"GET\t/users/{id}\tnoir.py:11\tnoir", // new (parameter spelling already normalized)
+		"not-a-row",
+	})
+	if n != 2 {
+		t.Fatalf("mergeExternal added %d, want 2", n)
+	}
+	if len(w.routes) != 3 {
+		t.Fatalf("routes = %v, want 3 rows", w.routes)
+	}
+	if !w.routesComplete() {
+		t.Fatal("a merge that fits the cap must not clear completeness")
+	}
+}
+
+func TestMergeExternalCapClearsCompleteness(t *testing.T) {
+	w := newCollector(1)
+	w.routes = []string{"GET\t/a\tx:1\tgo"}
+	if n := mergeExternal(w, []string{"GET\t/b\ty:2\tnoir"}); n != 0 {
+		t.Fatalf("mergeExternal added %d rows past the cap, want 0", n)
+	}
+	if w.routesComplete() {
+		t.Fatal("dropping an external row must be disclosed as an incomplete denominator")
+	}
+}
+
+func TestIndexRecordsExternalSourceInIndexMD(t *testing.T) {
+	src := t.TempDir()
+	if err := os.WriteFile(filepath.Join(src, "routes.php"), []byte("<?php\nRoute::get('/base', 'C@base');\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := t.TempDir()
+	opt := Defaults()
+	opt.ExternalRoutes = []string{
+		"GET\t/base\troutes.php:2\tnoir", // duplicate of the built-in row
+		"POST\t/extra\tnoir.php:7\tnoir", // new
+	}
+	opt.ExternalNote = "Noir 识别 2 条"
+	opt.ExternalFingerprint = "/usr/bin/noir|123|1700000000"
+	st, err := Index(src, out, opt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.ExternalRoutes != 1 {
+		t.Fatalf("ExternalRoutes = %d, want 1", st.ExternalRoutes)
+	}
+	md, err := os.ReadFile(filepath.Join(out, IndexFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"Noir 识别 2 条", "去重后新增 1 行", externalPrefix} {
+		if !strings.Contains(string(md), want) {
+			t.Fatalf("INDEX.md missing %q:\n%s", want, md)
+		}
+	}
+	got, ok := ReadExternalFingerprint(filepath.Join(out, IndexFile))
+	if !ok || got != opt.ExternalFingerprint {
+		t.Fatalf("ReadExternalFingerprint = %q/%v, want %q/true", got, ok, opt.ExternalFingerprint)
+	}
+	routes, err := os.ReadFile(filepath.Join(out, DirName, "routes.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(routes), "POST\t/extra") {
+		t.Fatalf("routes.txt missing external row:\n%s", routes)
+	}
+}
+
+// TestFingerprintDetectsRename: aggregate counts cannot see a rename. `a.js -> b.js` keeps
+// the file count, the byte total and the newest mtime identical, so the old fingerprint
+// matched, the index was reused, and routes.txt went on pointing at `a.js:42` — a line in a
+// file that no longer exists. The paths are folded into the hash to close that.
+func TestFingerprintDetectsRename(t *testing.T) {
+	src := t.TempDir()
+	body := "router.get('/a', h);\n"
+	writeFile(t, src, "a.js", body)
+	before, err := Fingerprint(src)
+	if err != nil {
+		t.Fatalf("Fingerprint: %v", err)
+	}
+	if err := os.Rename(filepath.Join(src, "a.js"), filepath.Join(src, "b.js")); err != nil {
+		t.Fatal(err)
+	}
+	after, err := Fingerprint(src)
+	if err != nil {
+		t.Fatalf("Fingerprint after rename: %v", err)
+	}
+	if before == after {
+		t.Fatalf("renaming a.js to b.js must change the fingerprint (both %q): the index "+
+			"would be reused and every routes.txt coordinate would point at the old path", before)
+	}
+	// Content changes at the same size must be caught as well.
+	writeFile(t, src, "b.js", "router.get('/b', h);\n")
+	changed, err := Fingerprint(src)
+	if err != nil {
+		t.Fatalf("Fingerprint after edit: %v", err)
+	}
+	if changed == after {
+		t.Fatalf("editing a file must change the fingerprint (both %q)", after)
 	}
 }

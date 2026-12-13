@@ -36,6 +36,10 @@ export default function SystemSettingsPage() {
   const [saving, setSaving] = React.useState(false);
   const [savingKey, setSavingKey] = React.useState(false);
   const [pyInterp, setPyInterp] = React.useState("");
+  const [noirBin, setNoirBin] = React.useState("");
+  const [noirConfigBin, setNoirConfigBin] = React.useState("");
+  const [noirEffective, setNoirEffective] = React.useState("");
+  const [savingNoir, setSavingNoir] = React.useState(false);
   const [workers, setWorkers] = React.useState("3");
   const [savingWorkers, setSavingWorkers] = React.useState(false);
   // 操作约束注入范围(默认都开)。
@@ -56,6 +60,9 @@ export default function SystemSettingsPage() {
     setProxyInput(s.web_search_proxy ?? "");
     setGlobalProxyInput(s.global_proxy ?? "");
     setPyInterp(s.python_interpreter ?? "");
+    setNoirBin(s.noir_bin ?? "");
+    setNoirConfigBin(s.noir_config_bin ?? "");
+    setNoirEffective(s.noir_effective_bin ?? "");
     setWorkers(String(s.workers ?? 3));
     setInjectPlanner(s.constraints_inject_planner !== false);
     setInjectWorker(s.constraints_inject_worker !== false);
@@ -97,6 +104,20 @@ export default function SystemSettingsPage() {
       .then((r) => setPyInterp(r.python_interpreter))
       .catch(() => undefined)
       .finally(() => setSaving(false));
+  };
+
+  const saveNoir = () => {
+    setSavingNoir(true);
+    api
+      .setSettings({ noir_bin: noirBin.trim() })
+      .then((s) => {
+        apply(s);
+        toast.success(
+          noirBin.trim() ? "已启用外部路由识别（重新建索引后生效）" : "已清除系统设置覆盖（是否启用按 config.json 决定）",
+        );
+      })
+      .catch((e) => toast.error("保存失败：" + (e as Error).message))
+      .finally(() => setSavingNoir(false));
   };
 
   React.useEffect(() => {
@@ -633,6 +654,38 @@ export default function SystemSettingsPage() {
                 保存
               </Button>
             </div>
+          </CardContent>
+        </Card>
+
+        <Card className="mb-4 break-inside-avoid md:mb-6">
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2 text-base">
+              <RadioTowerIcon className="size-4" />
+              外部路由识别 · OWASP Noir（可选）
+            </CardTitle>
+            <CardDescription>
+              填写 noir 可执行文件（或包含 noir.exe 的目录）后，下一次建索引会把 Noir 识别到的接口
+              去重合并进 routes.txt，用来补内置规则覆盖不到的框架。留空 = 使用 config.json /
+              环境变量；两边都没配则不启用。二进制不随包分发，需自行安装。
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="flex flex-col gap-3">
+            <div className="flex items-center gap-2">
+              <Input
+                className="font-mono text-sm"
+                placeholder="C:\\Tools\\noir\\noir.exe（留空=按 config.json）"
+                value={noirBin}
+                disabled={!loaded || savingNoir}
+                onChange={(e) => setNoirBin(e.target.value)}
+              />
+              <Button onClick={saveNoir} disabled={!loaded || savingNoir}>
+                保存
+              </Button>
+            </div>
+            <p className="text-xs text-muted-foreground">
+              当前生效：{noirEffective || "未启用"}
+              {noirConfigBin && !noirBin ? `（来自 config.json：${noirConfigBin}）` : ""}
+            </p>
           </CardContent>
         </Card>
 

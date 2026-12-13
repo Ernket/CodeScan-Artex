@@ -567,12 +567,18 @@ ALTER TABLE tasks ADD COLUMN IF NOT EXISTS queued BOOLEAN NOT NULL DEFAULT false
 -- 给 agent 开放 add_task_scope/list_untested_assets;false=全部关闭(见 task_scope.go)。
 -- 存量任务默认 true 保持原行为;company 关联(task_scope kind=company)不受此开关影响。
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS coverage_enabled BOOLEAN NOT NULL DEFAULT true;
--- routes_expected = 源码索引（sourceref/index/routes.txt）里的候选入口条数。
+-- routes_expected = 源码索引里去重后的真实接口数（按 (方法,路径) 去重，
+-- 排除 MOUNT 挂载点与路径未解析的占位行；routes.txt 的行数可能更多）。
 -- 它是【独立于 Agent 的】分母：coverage 原来的分母由 Agent 自己 insert_assets 累积，
 -- 漏报会同时缩小分子与分母，百分比永远看起来健康。有了这一列，"接口覆盖度"才第一次
 -- 变成可对账的数字（已登记 endpoint / 代码里实际有多少路由）。
 -- 0 = 该任务还没建索引（或源码里确实没识别到路由），此时不参与对账。
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS routes_expected INTEGER NOT NULL DEFAULT 0;
+-- routes_complete = 这次索引是否完整覆盖了源码。false 表示扫描被截断（文件数/行数/时间预算、
+-- 超大文件、超长单行），此时 routes_expected 只是【下界】而不是真值：真实接口数只会更多，
+-- 达到下界不等于接口已齐。默认 true：存量任务没有这个标记，保持"按原行为处理"，避免升级后
+-- 所有旧索引一夜之间变成"不完整"。
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS routes_complete BOOLEAN NOT NULL DEFAULT true;
 -- queued_at makes admission FIFO reflect the actual enqueue order rather than the
 -- task creation order. queue_mode distinguishes first bootstrap from resuming an
 -- exploration that already owns goals/history.
@@ -1654,3 +1660,36 @@ DROP TRIGGER IF EXISTS trg_task_dependencies_upd ON task_dependencies;
 CREATE TRIGGER trg_task_dependencies_upd BEFORE UPDATE ON task_dependencies
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 
+
+-- ---------------------------------------------------------------------------
+-- 静态扫描（Semgrep 线索层，见 semgrep/README.md）
+--
+-- 只存"这次扫描的状态与规模"，不存线索本身：线索留在
+-- sourceref/index/leads.txt（Agent 读的就是那一份）。
+-- 两份数据一旦分散落库，rescan 就可能让 DB 和文件对不上，而 Agent 只信文件。
+--
+-- status 取值：running / ok / failed / unavailable / skipped
+--   unavailable = 宿主机上没有 semgrep 可执行文件（配置状态，不是任务失败）
+--   skipped     = 该任务没有源码目录，或属于区间模式（没有可扫的树）
+-- total  = 截断前的命中总数；leads = 实际写入文件的条数。两者不等即"清单不全"，
+--          这个差值必须可见，否则"400 条"会被误读成"全部就这些"。
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS task_semgrep_runs (
+    task_id        BIGINT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    engine         TEXT NOT NULL DEFAULT 'semgrep',
+    status         TEXT NOT NULL DEFAULT 'running',
+    leads          INTEGER NOT NULL DEFAULT 0,
+    total          INTEGER NOT NULL DEFAULT 0,
+    files          INTEGER NOT NULL DEFAULT 0,
+    errors         INTEGER NOT NULL DEFAULT 0,
+    engine_version TEXT NOT NULL DEFAULT '',
+    rules_hash     TEXT NOT NULL DEFAULT '',
+    detail         TEXT NOT NULL DEFAULT '',
+    started_at     TIMESTAMPTZ,
+    finished_at    TIMESTAMPTZ,
+    updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_task_semgrep_runs_status ON task_semgrep_runs(status);
+DROP TRIGGER IF EXISTS trg_task_semgrep_runs_upd ON task_semgrep_runs;
+CREATE TRIGGER trg_task_semgrep_runs_upd BEFORE UPDATE ON task_semgrep_runs
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();

@@ -1,0 +1,318 @@
+# 审计线索规则 —— Go
+#
+# 与 Java / Python 同一套契约：消费方是 LLM Agent，不是 CI 门禁；允许误报，不允许漏报。
+# 每条规则的 metadata.audit-hint 会被拼进 leads.txt 的最后一列，直接给 agent 读。
+#
+# 源模式不要写成 $X.Query(...) 这种"半截形状"：它会同时命中 SQL sink 的 db.Query(...)
+# 调用，于是整条语句（包括占位符字符串）都被当成污染源，安全写法也报。gin 的 c.Query
+# 因此在下面缺位，hint 里写明要人工看；c.GetQuery / c.DefaultQuery / c.QueryArray 都保留。
+rules:
+  - id: audit.go.command-taint
+    languages: [go]
+    severity: ERROR
+    message: 请求输入流入命令执行
+    metadata:
+      category: security
+      subcategory: rce
+      confidence: MEDIUM
+      impact: 远程命令执行
+      audit-hint: >-
+        分两种情形看：exec.Command 的第一个参数（程序名）被污染时几乎必中；只有后续参数
+        被污染时，确认是否拼进 "sh -c" 这类解释器，或参数里带空格被拆成多个参数。
+        若污染值已过 strconv.Atoi / 白名单，或程序名固定且参数是独立元素，判为误报。
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: $R.URL.Query()
+          - pattern: $R.URL.Query().Get(...)
+          - pattern: $R.FormValue(...)
+          - pattern: $R.PostFormValue(...)
+          - pattern: $R.PostForm[$K]
+          - pattern: $R.Form[$K]
+          - pattern: $R.MultipartForm
+          - pattern: $R.FormFile(...)
+          - pattern: $R.URL.Path
+          - pattern: $R.URL.RawQuery
+          - pattern: $R.Header.Get(...)
+          - pattern: $R.Cookie(...)
+          - pattern: $C.Param(...)
+          - pattern: $C.PostForm(...)
+          - pattern: $C.DefaultQuery(...)
+          - pattern: $C.GetQuery(...)
+          - pattern: $C.QueryArray(...)
+          - pattern: $C.QueryMap(...)
+          - pattern: $C.QueryParam(...)
+          - pattern: $C.GetHeader(...)
+          - pattern: $C.GetRawData()
+          - pattern: chi.URLParam(...)
+    pattern-sinks:
+      - pattern-either:
+          - pattern: exec.Command(...)
+          - pattern: exec.CommandContext(...)
+    pattern-sanitizers:
+      - pattern-either:
+          - pattern: strconv.Atoi(...)
+          - pattern: strconv.ParseInt(...)
+          - pattern: strconv.ParseFloat(...)
+          - pattern: filepath.Base(...)
+    options:
+      taint_assume_safe_numbers: true
+
+  - id: audit.go.sql-taint
+    languages: [go]
+    severity: WARNING
+    message: 请求输入进入 SQL 语句文本
+    metadata:
+      category: security
+      subcategory: sqli
+      confidence: MEDIUM
+      impact: 数据库数据泄露或篡改
+      audit-hint: >-
+        只看语句文本（第一个参数）里是否拼进了请求输入。走 ? / $1 占位符并把值放后续
+        参数是安全的；gorm 的 Where/Raw/Order、squirrel 的 Where 同样只看字符串部分。
+        表名/列名/排序方向这类不能占位的东西由输入决定时，确认为注入。
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: $R.URL.Query()
+          - pattern: $R.URL.Query().Get(...)
+          - pattern: $R.FormValue(...)
+          - pattern: $R.PostFormValue(...)
+          - pattern: $R.PostForm[$K]
+          - pattern: $R.Form[$K]
+          - pattern: $R.URL.Path
+          - pattern: $R.Header.Get(...)
+          - pattern: $C.Param(...)
+          - pattern: $C.PostForm(...)
+          - pattern: $C.DefaultQuery(...)
+          - pattern: $C.GetQuery(...)
+          - pattern: $C.QueryParam(...)
+          - pattern: chi.URLParam(...)
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: $DB.Query($SINK, ...)
+              - pattern: $DB.QueryRow($SINK, ...)
+              - pattern: $DB.Exec($SINK, ...)
+              - pattern: $DB.QueryContext($CTX, $SINK, ...)
+              - pattern: $DB.ExecContext($CTX, $SINK, ...)
+              - pattern: $DB.Raw($SINK, ...)
+              - pattern: $GORM.Where($SINK, ...)
+              - pattern: $GORM.Order($SINK)
+          - focus-metavariable: $SINK
+    pattern-sanitizers:
+      - pattern-either:
+          - pattern: strconv.Atoi(...)
+          - pattern: strconv.ParseInt(...)
+    options:
+      taint_assume_safe_numbers: true
+
+  # 路径穿越与 SSRF 分开：Go 侧两者的判据完全不同（Clean+前缀校验 vs host 可控），
+  # 合成一条时 subcategory 只能取 path-traversal，SSRF 线索会被归错组。
+  - id: audit.go.path-traversal-taint
+    languages: [go]
+    severity: WARNING
+    message: 请求输入流入文件路径
+    metadata:
+      category: security
+      subcategory: path-traversal
+      confidence: MEDIUM
+      impact: 任意文件读写、覆盖配置或落 webshell
+      audit-hint: >-
+        filepath.Join(固定根, 输入) 不阻止 ..，必须 Clean 后校验前缀，或 filepath.Base
+        只取文件名。http.ServeFile 的第三个参数直接可控是最典型的任意文件下载。
+        写入/删除类（os.Create / os.RemoveAll）影响大于读取类；只拼固定后缀挡不住 ..。
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: $R.URL.Query()
+          - pattern: $R.URL.Query().Get(...)
+          - pattern: $R.FormValue(...)
+          - pattern: $R.PostFormValue(...)
+          - pattern: $R.PostForm[$K]
+          - pattern: $R.Form[$K]
+          - pattern: $R.MultipartForm
+          - pattern: $R.FormFile(...)
+          - pattern: $R.URL.Path
+          - pattern: $R.Header.Get(...)
+          - pattern: $C.Param(...)
+          - pattern: $C.PostForm(...)
+          - pattern: $C.GetQuery(...)
+          - pattern: $C.QueryParam(...)
+          - pattern: chi.URLParam(...)
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: os.Open($SINK)
+              - pattern: os.OpenFile($SINK, ...)
+              - pattern: os.ReadFile($SINK)
+              - pattern: os.Create($SINK)
+              - pattern: os.WriteFile($SINK, ...)
+              - pattern: os.Stat($SINK)
+              - pattern: os.Remove($SINK)
+              - pattern: os.RemoveAll($SINK)
+              - pattern: os.MkdirAll($SINK, ...)
+              - pattern: ioutil.ReadFile($SINK)
+              - pattern: ioutil.WriteFile($SINK, ...)
+              - pattern: filepath.Walk($SINK, ...)
+              - pattern: http.ServeFile($W, $R, $SINK)
+          - focus-metavariable: $SINK
+    pattern-sanitizers:
+      - pattern-either:
+          - pattern: filepath.Base(...)
+          - pattern: strconv.Atoi(...)
+    options:
+      taint_assume_safe_numbers: true
+
+  - id: audit.go.ssrf-taint
+    languages: [go]
+    severity: WARNING
+    message: 请求输入作为出站请求地址
+    metadata:
+      category: security
+      subcategory: ssrf
+      confidence: MEDIUM
+      impact: 探测内网、访问云元数据接口
+      audit-hint: >-
+        看 URL 的 host 能否被输入整体改写：只有 path/query 可控时危害降级。内网黑名单
+        可绕（302、DNS rebinding、十进制 IP、IPv6 映射），看到黑名单仍判成立。
+        client.Get / resty 这类封装本规则不自动跟（形状与 r.URL.Query().Get 混淆），
+        看到它们请人工确认。
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: $R.URL.Query()
+          - pattern: $R.URL.Query().Get(...)
+          - pattern: $R.FormValue(...)
+          - pattern: $R.PostFormValue(...)
+          - pattern: $R.PostForm[$K]
+          - pattern: $R.Form[$K]
+          - pattern: $R.URL.Path
+          - pattern: $R.Header.Get(...)
+          - pattern: $C.Param(...)
+          - pattern: $C.PostForm(...)
+          - pattern: $C.GetQuery(...)
+          - pattern: $C.QueryParam(...)
+          - pattern: chi.URLParam(...)
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: http.Get($SINK)
+              - pattern: http.Post($SINK, ...)
+              - pattern: http.Head($SINK)
+              - pattern: http.NewRequest($M, $SINK, ...)
+              - pattern: http.NewRequestWithContext($C, $M, $SINK, ...)
+              - pattern: $CLIENT.Do($SINK)
+          - focus-metavariable: $SINK
+    pattern-sanitizers:
+      - pattern-either:
+          - pattern: strconv.Atoi(...)
+    options:
+      taint_assume_safe_numbers: true
+
+  # zip-slip：解压时用条目名直接拼目标路径，压缩包里的 ../../ 就能写到 Web 根之外。
+  # 这条不需要请求源（压缩包本身就是外部输入），所以走 pattern-inside 而不是 taint。
+  - id: audit.go.zip-slip
+    languages: [go]
+    severity: WARNING
+    message: 解压时用压缩包内条目名拼目标路径（zip-slip）
+    metadata:
+      category: security
+      subcategory: path-traversal
+      confidence: MEDIUM
+      impact: 覆盖任意文件、写入 webshell 或 crontab
+      audit-hint: >-
+        只看 for range 里对 $F.Name 的使用：拼进 filepath.Join 就成立，必须先
+        filepath.Base 截断，或 Clean 后校验目标仍在解压根目录内。只解压固定文件、
+        或条目名来自内置清单的判误报。
+    patterns:
+      - pattern-inside: |
+          for _, $F := range $ZR.File {
+            ...
+          }
+      - pattern-either:
+          - pattern: filepath.Join($DIR, $F.Name)
+          - pattern: filepath.Join($DIR, $F.Name, ...)
+          - pattern: path.Join($DIR, $F.Name)
+          - pattern: $DIR + $F.Name
+
+  # 反射型 XSS：Go 的 html/template 默认转义，template.HTML / template.JS / template.URL
+  # 是显式关掉转义的开关，请求输入传到这些函数里就等于把转义交还给用户。
+  - id: audit.go.html-template-taint
+    languages: [go]
+    severity: WARNING
+    message: 请求输入被标记为可信 HTML/JS
+    metadata:
+      category: security
+      subcategory: xss
+      confidence: MEDIUM
+      impact: 反射型 XSS
+      audit-hint: >-
+        template.HTML / template.JS / template.URL / template.HTMLAttr 是"跳过转义"的
+        断言，参数可控即成立。若输入先过 bluemonday / html.EscapeString 再包，判误报。
+        text/template 本身不转义，看到它渲染 HTML 也按 XSS 登记。
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: $R.URL.Query()
+          - pattern: $R.URL.Query().Get(...)
+          - pattern: $R.FormValue(...)
+          - pattern: $R.PostFormValue(...)
+          - pattern: $R.PostForm[$K]
+          - pattern: $R.Form[$K]
+          - pattern: $R.URL.Path
+          - pattern: $R.Header.Get(...)
+          - pattern: $C.Param(...)
+          - pattern: $C.PostForm(...)
+          - pattern: $C.GetQuery(...)
+          - pattern: $C.QueryParam(...)
+          - pattern: chi.URLParam(...)
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: template.HTML($SINK)
+              - pattern: template.JS($SINK)
+              - pattern: template.URL($SINK)
+              - pattern: template.HTMLAttr($SINK)
+              - pattern: template.CSS($SINK)
+          - focus-metavariable: $SINK
+    pattern-sanitizers:
+      - pattern-either:
+          - pattern: html.EscapeString(...)
+          - pattern: template.HTMLEscapeString(...)
+    options:
+      taint_assume_safe_numbers: true
+
+  - id: audit.go.open-redirect-taint
+    languages: [go]
+    severity: WARNING
+    message: 请求输入直接作为跳转目标
+    metadata:
+      category: security
+      subcategory: open-redirect
+      confidence: MEDIUM
+      impact: 钓鱼跳转；OAuth/SSO 场景可窃取授权码
+      audit-hint: >-
+        看第三个参数是否被限制为同站相对路径：以 / 开头且拒绝 //evil.com、或过域名
+        白名单时判误报。只拼 query 参数、或跳转目标来自常量路由表的判误报。
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: $R.URL.Query()
+          - pattern: $R.URL.Query().Get(...)
+          - pattern: $R.FormValue(...)
+          - pattern: $R.PostFormValue(...)
+          - pattern: $R.PostForm[$K]
+          - pattern: $R.Form[$K]
+          - pattern: $R.Header.Get(...)
+          - pattern: $C.Param(...)
+          - pattern: $C.PostForm(...)
+          - pattern: $C.GetQuery(...)
+          - pattern: $C.QueryParam(...)
+          - pattern: chi.URLParam(...)
+    pattern-sinks:
+      - patterns:
+          - pattern: http.Redirect($W, $R, $SINK, ...)
+          - focus-metavariable: $SINK
+    options:
+      taint_assume_safe_numbers: true

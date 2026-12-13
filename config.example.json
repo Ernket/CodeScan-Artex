@@ -1,7 +1,11 @@
 {
-  "_comment": "复制为 config.json（或用环境变量 ARTEX_CONFIG 指定其它路径）。本文件仅含 database 与 skill_dir 两项；LLM 等其余配置走环境变量或应用内设置，不在此文件。",
+  "_comment": "复制为 config.json（或用环境变量 ARTEX_CONFIG 指定其它路径）。本文件是全部可选配置块的示例：database、skill_dir、github_import、java、semgrep、noir；LLM 等其余配置走环境变量或应用内设置，不在此文件。",
 
-  "_comment_database": "PostgreSQL 连接。优先级：环境变量 ARTEX_PG_DSN > 本文件 database。两种写法二选一：(A) 填下面的分字段；(B) 只填 database.dsn 一个完整连接串。",
+  "_comment_bundled": "自带说明：【发行包自带】= 用 build.sh 打出的发布 zip 内已经包含，目标机器无需再下载；【需自行安装】= 不在发布包内，必须宿主机准备；【需自行下载】= 可选组件，用到才装；【无额外依赖】= 不需要安装任何组件。",
+
+  "_comment_bundled_summary": "与配置相关的组件一览——自带：artex 二进制（前端页面已编进去）、semgrep/ 运行时（CPython + semgrep）、skills/、内置 CFR 0.152 jar、start.sh / start.bat、本示例配置；需自行安装：PostgreSQL、Java 运行时（JRE/JDK，反编译用）；需自行下载（可选）：Vineflower jar、OWASP Noir 二进制。",
+
+  "_comment_database": "【需自行安装】PostgreSQL 不在发布包内，需先准备好库和账号。连接优先级：环境变量 ARTEX_PG_DSN > 本文件 database。两种写法二选一：(A) 填下面的分字段；(B) 只填 database.dsn 一个完整连接串。",
   "database": {
     "host": "127.0.0.1",
     "port": 5433,
@@ -18,17 +22,38 @@
     }
   },
 
-  "_comment_skill_dir": "skill 根目录（每个子目录一个 skill，含 SKILL.md）。优先级：环境变量 ARTEX_SKILL_DIR > 本字段 > 默认（可执行文件同级的 skills/）。留空或删除本字段即用默认。相对路径相对当前工作目录解析。",
+  "_comment_skill_dir": "【发行包自带】skills/ 目录会随发布 zip 一起分发，默认就用可执行文件同级的 skills/，无需配置。本字段只用于改用自定义 skill 目录（每个子目录一个 skill，含 SKILL.md）。优先级：环境变量 ARTEX_SKILL_DIR > 本字段 > 默认（可执行文件同级的 skills/）。留空或删除本字段即用默认。相对路径相对当前工作目录解析。",
   "skill_dir": "/opt/artex/skills",
 
-  "_comment_github_import": "仓库导入（可选）。extra_hosts 用来接入自建 GitLab / GitHub Enterprise：只填主机名或 IP 即可，协议、端口、路径会被忽略；平台会自动探测（先 GitLab，再 GitHub Enterprise）。注意 API 需使用标准路径（GitLab /api/v4、GHES /api/v3），子路径部署暂不支持；若归档下载会跳转到独立的对象存储域名，也要把该域名加进来。allow_private_network 默认 true，允许访问内网地址；云元数据地址（169.254/16、fe80::/10）始终拦截。也可用环境变量 ARTEX_GITHUB_EXTRA_HOSTS（逗号分隔）与 ARTEX_GITHUB_ALLOW_PRIVATE_NETWORK。",
+  "_comment_github_import": "【无额外依赖】仓库导入（可选），不需要安装任何组件，只要服务器能访问目标代码托管站点。extra_hosts 用来接入自建 GitLab / GitHub Enterprise：只填主机名或 IP 即可，协议、端口、路径会被忽略；平台会自动探测（先 GitLab，再 GitHub Enterprise）。注意 API 需使用标准路径（GitLab /api/v4、GHES /api/v3），子路径部署暂不支持；若归档下载会跳转到独立的对象存储域名，也要把该域名加进来。allow_private_network 默认 true，允许访问内网地址；云元数据地址（169.254/16、fe80::/10）始终拦截。也可用环境变量 ARTEX_GITHUB_EXTRA_HOSTS（逗号分隔）与 ARTEX_GITHUB_ALLOW_PRIVATE_NETWORK。",
   "github_import": {
     "extra_hosts": ["gitlab.example.internal", "192.168.1.50"],
     "allow_private_network": true
   },
 
-  "_comment_java": "Java 依赖反编译（可选）。java.local_repo 指向服务器本机的 Maven 仓库目录（就是 ~/.m2/repository）。配上之后【所有任务】都能在依赖页按坐标把 jar 拉进来，不用再上传依赖包；平台只读该目录，绝不修改它，也绝不遍历它——只会去被点名坐标对应的那一条路径上取件。优先级：环境变量 ARTEX_JAVA_LOCAL_REPO > 本字段 > 默认（空 = 关闭该功能）。路径不存在或不可读时该功能自动关闭，其余功能不受影响。",
+  "_comment_java": "【部分自带】Java 依赖反编译（可选）。CFR 0.152 的 jar 已编进二进制，【无需单独下载】，首次使用会释放到 data/cache/decompiler/；但 Java 运行时【需自行安装】（CFR 要 JRE 6+，Vineflower 要 JRE 17+）。Vineflower 是可选增强，jar【需自行下载】，不随包分发。默认零配置即可用。解析顺序：java.vineflower_jar / java.cfr_jar（或对应环境变量）> <data>/tools 下自动发现的 vineflower/cfr jar > 内置 CFR > 不可用。两者都配时优先 Vineflower。java_path 留空 = 搜索 PATH；timeout_seconds 是单个 jar 的反编译预算（默认 180）；max_heap 是反编译 JVM 堆上限（默认 2g）。java.local_repo 指向服务器本机的 Maven 仓库（Linux 多为 /root/.m2/repository，Windows 多为 C:\\Users\\<你>\\.m2\\repository）：配上后【所有任务】都能按坐标拉 jar，平台只读、不遍历、不修改。路径不存在或不可读时该功能自动关闭，其余功能不受影响。环境变量：ARTEX_JAVA_PATH / ARTEX_VINEFLOWER_JAR / ARTEX_CFR_JAR / ARTEX_DECOMPILE_TIMEOUT / ARTEX_DECOMPILE_MAX_HEAP / ARTEX_JAVA_LOCAL_REPO。",
   "java": {
+    "java_path": "",
+    "vineflower_jar": "",
+    "cfr_jar": "",
+    "timeout_seconds": 180,
+    "max_heap": "2g",
     "local_repo": "/root/.m2/repository"
+  },
+
+  "_comment_semgrep": "【发行包自带】静态扫描线索（可选，见 semgrep/README.md）。用 build.sh 打出的发布 zip 内置了 CPython + semgrep 运行时（安装目录下的 semgrep/），目标机器【不需要装 Python，也不需要装 semgrep】。只有用 ARTEX_SEMGREP_BUNDLE=0 打的包、或自行 go build 的二进制才不带运行时，需要宿主机自行安装 semgrep：找不到可执行文件时任务照常跑，只是任务详情页的「扫描线索」显示未启用。bin 留空 = 先找可执行文件同级目录的 semgrep/ 内置运行时，再搜索 PATH。timeout_seconds 是一次扫描的总预算；max_leads 决定 leads.txt 保留多少条（默认 400，每条线索对 Agent 约 2-4k token，调大不会让审计更准，只会挤占上下文）；jobs 是单个扫描进程的并发；concurrency 是同时最多跑几个扫描（默认 2）——批量上传任务时真正决定机器负载的是 concurrency × jobs，不是单个任务。两者都与正在跑的审计会话共享机器，别开满。优先级：ARTEX_SEMGREP=off / ARTEX_SEMGREP_BIN / ARTEX_SEMGREP_TIMEOUT / ARTEX_SEMGREP_MAX_LEADS / ARTEX_SEMGREP_JOBS / ARTEX_SEMGREP_CONCURRENCY > 本字段 > 默认。",
+  "semgrep": {
+    "disabled": false,
+    "bin": "",
+    "timeout_seconds": 600,
+    "max_leads": 400,
+    "jobs": 4,
+    "concurrency": 2
+  },
+
+  "_comment_noir": "【需自行下载】可选的外部路由识别器（OWASP Noir，https://github.com/owasp-noir/noir）。官方【不随包分发】：这是一个约 62MB 的独立二进制，需要自己下载（官方提供 Windows x86_64 exe）。bin 为空 = 关闭；填可执行文件或包含 noir.exe/noir 的目录。启用后，任务启动建索引时会先跑一遍 Noir，把识别到的接口按 (方法, 路径) 去重后并入 routes.txt 和对账基数；扫描失败或超时只会退回内置索引，不会阻断任务。timeout_seconds 是一次扫描预算（默认 120）。优先级：系统设置页（DB）> ARTEX_NOIR=off / ARTEX_NOIR_BIN / ARTEX_NOIR_TIMEOUT > 本字段 > 关闭。切换路径或升级二进制后，外部指纹变化会自动触发索引重建。",
+  "noir": {
+    "bin": "",
+    "timeout_seconds": 120
   }
 }

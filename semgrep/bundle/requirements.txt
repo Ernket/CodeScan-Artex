@@ -1,0 +1,82 @@
+# 随发布包分发的 semgrep 运行时依赖（build.sh 的 stage_semgrep 使用）。
+#
+# 为什么是一份钉死的清单，而不是在打包时跑一遍 pip 解析：
+#   * 可复算。规则包有 hash，引擎和依赖也必须有版本，否则两次打包产出的包行为不同，
+#     leads.txt 对不上时无法判断是规则变了还是引擎变了。
+#   * 可跨平台。打包在 ubuntu 上跑，pip 解析依赖时会按【打包机】评估环境标记
+#     （pywin32 的 sys_platform == "win32" 就会被判成 false），导致 Windows 包里缺 DLL。
+#     清单 + --no-deps 下载绕过了解析器，平台差异只剩 wheel 文件本身。
+#
+# 更新方式（改 semgrep 版本时）：在一个干净的 venv 里 `pip install semgrep==X`，
+# 用 `pip list --format=freeze` 取全集，再把 pywin32 摘出去（由 build.sh 按目标平台单独加）。
+#
+# cffi / cryptography 压在支持 macOS x86_64 的最后版本：新版不再发布 macOS Intel wheel，
+# 而 darwin/amd64 仍在发布矩阵里。semgrep 只在 `semgrep login` 类命令用到它们，
+# 本地 --config 扫描不碰这条路径。
+cffi==2.0.0
+cryptography==48.0.1
+
+semgrep==1.157.0
+annotated-types==0.8.0
+anyio==4.16.0
+attrs==26.1.0
+boltons==21.0.0
+bracex==3.2.4
+certifi==2026.11.20
+charset-normalizer==3.5.3
+click-option-group==0.5.10
+click==8.1.8
+colorama==0.4.6
+exceptiongroup==1.2.2
+face==26.0.1
+glom==25.12.0
+googleapis-common-protos==1.76.0
+h11==0.16.0
+httpcore==1.0.9
+httpx-sse==0.4.3
+httpx==0.29.0
+idna==3.22
+importlib-metadata==8.7.1
+jsonschema-specifications==2025.9.1
+jsonschema==4.25.1
+markdown-it-py==4.3.0
+mcp==1.23.3
+mdurl==0.1.2
+opentelemetry-api==1.37.0
+opentelemetry-exporter-otlp-proto-common==1.37.0
+opentelemetry-exporter-otlp-proto-http==1.37.0
+opentelemetry-instrumentation-requests==0.58b0
+opentelemetry-instrumentation-threading==0.58b0
+opentelemetry-instrumentation==0.58b0
+opentelemetry-proto==1.37.0
+opentelemetry-sdk==1.37.0
+opentelemetry-semantic-conventions==0.58b0
+opentelemetry-util-http==0.58b0
+packaging==26.4
+peewee==3.19.0
+protobuf==6.33.6
+pycparser==3.12
+pydantic-core==2.50.5
+pydantic-settings==2.16.4
+pydantic==2.14.4
+pygments==2.21.0
+pyjwt==2.12.1
+python-dotenv==1.2.4
+python-multipart==0.0.34
+referencing==0.37.0
+requests==2.34.2
+rich==15.0.0
+rpds-py==2026.9.1
+ruamel.yaml.clib==0.2.14
+ruamel.yaml==0.19.1
+semantic-version==2.10.0
+sse-starlette==3.7.1
+starlette==1.10.0
+tomli==2.0.2
+typing-extensions==4.16.0
+typing-inspection==0.4.5
+urllib3==2.8.0
+uvicorn==0.56.0
+wcmatch==8.5.2
+wrapt==1.17.3
+zipp==4.1.2

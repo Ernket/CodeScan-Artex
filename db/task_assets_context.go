@@ -168,9 +168,9 @@ FROM target GROUP BY target.type ORDER BY target.type`, taskID)
 }
 
 // fillRouteReconciliation fills the interface-reconciliation half of Coverage:
-// expected = candidate entrypoints the source index found (tasks.routes_expected,
-// summed over the current task and its direct sources), registered = endpoint assets
-// currently in scope.
+// expected = distinct (verb, path) interfaces the source index found (tasks.routes_expected,
+// summed over the current task and its direct sources; MOUNT rows and unresolved-path
+// placeholders are excluded at index time), registered = endpoint assets currently in scope.
 //
 // This is the only coverage number that does not depend on what the agent chose to
 // write down, so it is what "接口覆盖度" should mean. Both sides are optional: a task
@@ -180,9 +180,16 @@ func (s *AssetStore) fillRouteReconciliation(cov *Coverage, taskID int64) error 
 	if cov == nil || taskID <= 0 {
 		return nil
 	}
+	// 上下文任务取和而不是取最大值：一个上下文可能覆盖多份源码，取最大值会在只覆盖其一时
+	// 提前判定「接口齐了」。代价是两个任务索引同一份源码时分母会翻倍；tasks 表没有源码指纹
+	// 可用于去重，这里选择保守方向（把闸门卡得更严，而不是更松）。
+	//
+	// 完整性取"全为真才为真"：任何一份源码的索引被截断，合并后的分母就只是下界。
+	// 空集合（没建索引）由 COALESCE 兜成 true，与 expected=0 时"对账不可用"的语义一致。
 	if err := s.db.QueryRow(`WITH `+directTaskContextCTE+`
-SELECT COALESCE(sum(t.routes_expected),0)::int
-FROM context_tasks ctx JOIN tasks t ON t.id=ctx.task_id`, taskID).Scan(&cov.RoutesExpected); err != nil {
+SELECT COALESCE(sum(t.routes_expected),0)::int,
+       COALESCE(bool_and(COALESCE(t.routes_complete,true)),true)
+FROM context_tasks ctx JOIN tasks t ON t.id=ctx.task_id`, taskID).Scan(&cov.RoutesExpected, &cov.RoutesComplete); err != nil {
 		return err
 	}
 	// 「已登记」= 归属本任务（或直接来源任务）的 endpoint：既认 task_ids 归属，也认

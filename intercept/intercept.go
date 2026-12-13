@@ -146,18 +146,18 @@ const settingEnabled = "intercept_enabled"
 // defaultEnabledTools is the hard-coded set of tools that enter the intercept
 // rule system when no intercept_enabled_tools setting has been saved.
 //
-// 只收「能执行 / 能出网」的工具。历史上这里还包含 Write / Edit / MultiEdit，那套
-// 规则是为渗透场景写的（防止 agent 在被测机器上删库）。代码审计平台把这些动作全删了，
-// 但拦截规则仍按【序列化的工具输入】匹配 tool_input —— 于是一条审计笔记或修复建议只要
-// 正文里出现 "DROP TABLE" / "TRUNCATE TABLE" / "rm -rf"（SQL 注入、命令注入报告的
-// 标准文本）就会被 deny，直接锁死最高频的两类发现。见 guard/guard.go 的注释。
+// 默认是空集：代码审计平台没有任何「能执行 / 能出网」的工具。所有 agent 的通用工具集
+// 都来自 agent.CodeAuditTools()（Read/Write/Edit/MultiEdit/LS/Glob/Grep），装配的最后
+// 一步还会按名字剔除 Bash / WebFetch / web_search / MCP / 流量 / 自定义工具（见
+// agent/codeaudit_tools.go 的 stripCodeAuditDeniedTools）。把不存在的工具留在默认
+// 拦截范围里，只会让「命令拦截 / 拦截审批」看起来在工作，实际永远不可能命中。
 //
-// 老库里已持久化的 intercept_enabled_tools 由 server.pruneContentInterceptTools 一次性
-// 收敛，不会因为只改这里的默认值而失效。
-var defaultEnabledTools = []string{
-	"Bash", "WebFetch", "web_search",
-	"shell_open", "shell_send",
-}
+// 历史：这里曾包含 Bash / WebFetch / web_search / shell_open / shell_send（渗透期
+// 遗留）；再早还包含 Write / Edit / MultiEdit——规则按【序列化的工具输入】匹配
+// tool_input，审计笔记或修复建议正文里出现 "DROP TABLE" / "rm -rf" 就会被 deny。
+// 将来若重新引入执行类工具，把它的名字加回这里（或在「命令拦截 → 拦截范围」里勾选）
+// 即可恢复原有判定。
+var defaultEnabledTools = []string{}
 
 // DefaultEnabledTools returns a copy of the built-in intercept tool set. Exported so
 // callers (and tests) can reason about the default without a database: the persisted

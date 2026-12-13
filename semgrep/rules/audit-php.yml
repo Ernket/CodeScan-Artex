@@ -1,0 +1,402 @@
+# 审计线索规则 —— PHP
+#
+# PHP 项目是甲方审计的主力，而 CodeQL 不覆盖 PHP，这块只能靠 Semgrep + 人。
+# PHP 的高价值点集中在 5 处：命令执行、SQL 拼接、文件包含、反序列化、文件上传。
+#
+# 这里曾经是一条 request-to-sink 大规则（22 个 sink 全标 injection）：leads.txt 里
+# 所有 PHP 线索挤在同一组，agent 无法按危害排序，也无法针对 SSRF 和 LFI 给出不同的
+# 验证方法。拆开之后每条规则的 audit-hint 才能写到具体动作上。
+rules:
+  - id: audit.php.command-taint
+    languages: [php]
+    severity: ERROR
+    message: 请求输入流入命令执行或动态求值
+    metadata:
+      category: security
+      subcategory: rce
+      confidence: MEDIUM
+      impact: 远程命令执行
+      audit-hint: >-
+        system / exec / shell_exec / backtick 系看是否拼进了 shell 元字符（; | $()
+        反引号）；proc_open / popen 看命令数组的第一个元素是否可控。eval / assert /
+        create_function / call_user_func 只要入参可控即成立，不要因为"参数是内部
+        拼出来的"放过。已过 intval / 白名单的判误报。
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: $_GET
+          - pattern: $_GET[...]
+          - pattern: $_POST
+          - pattern: $_POST[...]
+          - pattern: $_REQUEST
+          - pattern: $_REQUEST[...]
+          - pattern: $_COOKIE
+          - pattern: $_COOKIE[...]
+          - pattern: $_FILES
+          - pattern: $_FILES[...]
+          - pattern: $_SERVER
+          - pattern: $_SERVER[...]
+    pattern-sinks:
+      - pattern-either:
+          - pattern: system(...)
+          - pattern: exec(...)
+          - pattern: shell_exec(...)
+          - pattern: passthru(...)
+          - pattern: popen(...)
+          - pattern: proc_open(...)
+          - pattern: pcntl_exec(...)
+          - pattern: eval(...)
+          - pattern: assert(...)
+          - pattern: create_function(...)
+          - pattern: call_user_func(...)
+          - pattern: call_user_func_array(...)
+    pattern-sanitizers:
+      - pattern-either:
+          - pattern: intval(...)
+          - pattern: (int) $X
+          - pattern: floatval(...)
+          - pattern: in_array($X, $WHITELIST)
+
+  - id: audit.php.sql-taint
+    languages: [php]
+    severity: WARNING
+    message: 请求输入拼进 SQL 语句文本
+    metadata:
+      category: security
+      subcategory: sqli
+      confidence: MEDIUM
+      impact: 数据库数据泄露或篡改
+      audit-hint: >-
+        只看语句文本。用 PDO::prepare + bindValue / bindParam 且占位符在语句里的
+        是安全的；直接拼接、或把输入塞进表名/列名/ORDER BY（不能占位）时成立。
+        mysqli_real_escape_string 在非 UTF-8 连接下可绕，看到它仍要确认字符集。
+        addslashes 一律不算修复。
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: $_GET
+          - pattern: $_GET[...]
+          - pattern: $_POST
+          - pattern: $_POST[...]
+          - pattern: $_REQUEST
+          - pattern: $_REQUEST[...]
+          - pattern: $_COOKIE
+          - pattern: $_COOKIE[...]
+          - pattern: $_SERVER
+          - pattern: $_SERVER[...]
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: mysqli_query($C, $SINK, ...)
+              - pattern: mysqli_multi_query($C, $SINK)
+              - pattern: mysql_query($SINK, ...)
+              - pattern: $X->query($SINK, ...)
+              - pattern: $X->exec($SINK)
+              - pattern: $X->prepare($SINK, ...)
+              - pattern: mysqli_prepare($C, $SINK)
+          - focus-metavariable: $SINK
+    pattern-sanitizers:
+      - pattern-either:
+          - pattern: intval(...)
+          - pattern: (int) $X
+          - pattern: floatval(...)
+
+  - id: audit.php.lfi-taint
+    languages: [php]
+    severity: ERROR
+    message: 请求输入进入文件包含
+    metadata:
+      category: security
+      subcategory: lfi
+      confidence: MEDIUM
+      impact: 本地文件包含可读配置/日志，配合上传或伪协议可 RCE
+      audit-hint: >-
+        include / require 的路径可控即成立：先看能否 ../ 读到 /etc/passwd 或日志，
+        再看 allow_url_include=On 时能否 http:// / php://input / data:// 直接执行。
+        路径被白名单数组或 basename 限制的判误报；只拼固定后缀（".php"）挡不住 ../。
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: $_GET
+          - pattern: $_GET[...]
+          - pattern: $_POST
+          - pattern: $_POST[...]
+          - pattern: $_REQUEST
+          - pattern: $_REQUEST[...]
+          - pattern: $_COOKIE
+          - pattern: $_COOKIE[...]
+    pattern-sinks:
+      - pattern-either:
+          - pattern: include($X)
+          - pattern: include_once($X)
+          - pattern: require($X)
+          - pattern: require_once($X)
+    pattern-sanitizers:
+      - pattern-either:
+          - pattern: basename(...)
+          - pattern: in_array($X, $WHITELIST)
+
+  - id: audit.php.path-traversal-taint
+    languages: [php]
+    severity: WARNING
+    message: 请求输入进入文件路径
+    metadata:
+      category: security
+      subcategory: path-traversal
+      confidence: MEDIUM
+      impact: 任意文件读写、删除或覆盖配置
+      audit-hint: >-
+        看输入是否参与目录部分：拼在固定根后仍可 ../ 穿越，必须 basename 截断或
+        realpath 后校验前缀。file_get_contents / fopen 的参数若以 http(s):// 开头，
+        改按 SSRF 判（本规则也会报，分类请以 URL 为准）。写入/删除类（unlink、
+        file_put_contents、rename）影响大于读取类。参数是常量、或读的是
+        php://input（原始请求体）时判误报。
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: $_GET
+          - pattern: $_GET[...]
+          - pattern: $_POST
+          - pattern: $_POST[...]
+          - pattern: $_REQUEST
+          - pattern: $_REQUEST[...]
+          - pattern: $_COOKIE
+          - pattern: $_COOKIE[...]
+          - pattern: $_FILES
+          - pattern: $_FILES[...]
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: fopen($SINK, ...)
+              - pattern: file_get_contents($SINK, ...)
+              - pattern: file_put_contents($SINK, ...)
+              - pattern: readfile($SINK, ...)
+              - pattern: file($SINK, ...)
+              - pattern: unlink($SINK)
+              - pattern: copy($SINK, ...)
+              - pattern: rename($SINK, ...)
+              - pattern: mkdir($SINK, ...)
+              - pattern: rmdir($SINK)
+              - pattern: scandir($SINK, ...)
+              - pattern: glob($SINK, ...)
+              - pattern: new SplFileObject($SINK, ...)
+          - focus-metavariable: $SINK
+    pattern-sanitizers:
+      - pattern-either:
+          - pattern: basename(...)
+          - pattern: intval(...)
+          - pattern: (int) $X
+
+  - id: audit.php.ssrf-taint
+    languages: [php]
+    severity: WARNING
+    message: 请求输入作为出站请求地址
+    metadata:
+      category: security
+      subcategory: ssrf
+      confidence: MEDIUM
+      impact: 探测内网、访问云元数据、打穿内网服务
+      audit-hint: >-
+        看 URL 的 host 能否被输入整体改写。内网黑名单（127.0.0.1 / 10. / 192.168.）
+        可绕：302 跳转、DNS rebinding、十进制 IP、IPv6 映射都能过，看到黑名单仍判成立。
+        curl_setopt 的 CURLOPT_URL 与 curl_init 参数是等价入口。
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: $_GET
+          - pattern: $_GET[...]
+          - pattern: $_POST
+          - pattern: $_POST[...]
+          - pattern: $_REQUEST
+          - pattern: $_REQUEST[...]
+          - pattern: $_COOKIE
+          - pattern: $_COOKIE[...]
+          - pattern: $_SERVER
+          - pattern: $_SERVER[...]
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: curl_init($SINK)
+              - pattern: curl_setopt($CH, CURLOPT_URL, $SINK)
+              - pattern: curl_exec($SINK)
+              - pattern: get_headers($SINK, ...)
+              - pattern: fsockopen($SINK, ...)
+              - pattern: stream_socket_client($SINK, ...)
+              - pattern: new SoapClient($SINK, ...)
+          - focus-metavariable: $SINK
+    pattern-sanitizers:
+      - pattern-either:
+          - pattern: intval(...)
+          - pattern: (int) $X
+
+  - id: audit.php.deserialization-taint
+    languages: [php]
+    severity: WARNING
+    message: 不可信输入进入反序列化
+    metadata:
+      category: security
+      subcategory: deserialization
+      confidence: MEDIUM
+      impact: gadget chain 可导致任意代码执行或任意文件删除
+      audit-hint: >-
+        unserialize 的输入可控即成立，接下来找同仓库/依赖里的 __destruct / __wakeup /
+        __toString gadget（Monolog、Guzzle、Laravel 都有已知链）。__PHP_Incomplete_Class
+        白名单（allowed_classes）为 false 或限定类数组时判误报；json_decode 不是本规则。
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: $_GET
+          - pattern: $_GET[...]
+          - pattern: $_POST
+          - pattern: $_POST[...]
+          - pattern: $_REQUEST
+          - pattern: $_REQUEST[...]
+          - pattern: $_COOKIE
+          - pattern: $_COOKIE[...]
+          - pattern: $_FILES
+          - pattern: $_FILES[...]
+    pattern-sinks:
+      - pattern-either:
+          - pattern: unserialize(...)
+    pattern-sanitizers:
+      - pattern-either:
+          - pattern: base64_decode(...)
+
+  - id: audit.php.upload-unrestricted
+    languages: [php]
+    severity: WARNING
+    message: 文件上传未校验扩展名或 MIME
+    metadata:
+      category: security
+      subcategory: upload
+      confidence: MEDIUM
+      impact: 上传 webshell
+      audit-hint: >-
+        重点看 move_uploaded_file 的目标目录是否在 Web 可访问路径下，以及校验的是
+        扩展名、MIME 还是内容。只校验 $_FILES['type'] 等于没校验。文件名是否被用户
+        完全控制（可导致 ../ 穿越）也要看。
+    patterns:
+      - pattern-either:
+          - pattern: move_uploaded_file($_FILES[...][...], $DEST)
+      - pattern-not-inside: |
+          if (<... in_array(...) ...>) { ... }
+
+  - id: audit.php.xxe-taint
+    languages: [php]
+    severity: WARNING
+    message: 不可信 XML 进入未加固的解析器
+    metadata:
+      category: security
+      subcategory: xxe
+      confidence: MEDIUM
+      impact: 任意文件读取、SSRF、拒绝服务
+      audit-hint: >-
+        PHP 8 起 DOMDocument 默认不加载外部实体，PHP 7 及 libxml < 2.9 需要显式
+        LIBXML_NOENT 才可读文件——看到 LIBXML_NOENT 或 LIBXML_DTDLOAD 直接判成立。
+        simplexml_load_string 在旧版本同样受影响。解析固定字符串的判误报。
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: $_GET
+          - pattern: $_GET[...]
+          - pattern: $_POST
+          - pattern: $_POST[...]
+          - pattern: $_REQUEST
+          - pattern: $_REQUEST[...]
+          - pattern: $_SERVER
+          - pattern: $_SERVER[...]
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: $DOM->loadXML($SINK, ...)
+              - pattern: $DOM->load($SINK, ...)
+              - pattern: simplexml_load_string($SINK, ...)
+              - pattern: simplexml_load_file($SINK, ...)
+          - focus-metavariable: $SINK
+
+  - id: audit.php.template-injection-taint
+    languages: [php]
+    severity: ERROR
+    message: 请求输入被当作模板源码编译
+    metadata:
+      category: security
+      subcategory: ssti
+      confidence: MEDIUM
+      impact: 模板注入可直接 RCE（Twig/Smarty 的 PHP 函数）
+      audit-hint: >-
+        只有"输入变成模板源码"才成立：Twig 的 createTemplate、Smarty 的
+        fetch/eval 语义、或把输入拼进 eval 的模板编译器。render('固定模板',
+        ['v' => 输入]) 是正常用法，判误报。验证用 {{7*7}}。
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: $_GET
+          - pattern: $_GET[...]
+          - pattern: $_POST
+          - pattern: $_POST[...]
+          - pattern: $_REQUEST
+          - pattern: $_REQUEST[...]
+          - pattern: $_COOKIE
+          - pattern: $_COOKIE[...]
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: $TWIG->createTemplate($SINK, ...)
+              - pattern: $SMARTY->fetch($SINK, ...)
+              - pattern: $SMARTY->display($SINK, ...)
+          - focus-metavariable: $SINK
+    pattern-sanitizers:
+      - pattern-either:
+          - pattern: in_array($X, $WHITELIST)
+
+  - id: audit.php.open-redirect-taint
+    languages: [php]
+    severity: WARNING
+    message: 请求输入直接作为跳转目标
+    metadata:
+      category: security
+      subcategory: open-redirect
+      confidence: MEDIUM
+      impact: 钓鱼跳转；OAuth 场景可窃取授权码
+      audit-hint: >-
+        看 Location 的值是否被限制为同站相对路径：以 / 开头且拒绝了 //evil.com、
+        或过域名白名单时判误报。header("X-Foo: " + 输入) 是响应头注入而非跳转，
+        按 header injection 处理（同样成立，危害不同）。
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: $_GET
+          - pattern: $_GET[...]
+          - pattern: $_POST
+          - pattern: $_POST[...]
+          - pattern: $_REQUEST
+          - pattern: $_REQUEST[...]
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: header($SINK, ...)
+              - pattern: $RESP->redirect($SINK, ...)
+              - pattern: $RESP->withHeader("Location", $SINK)
+          - focus-metavariable: $SINK
+
+  # 变量覆盖：extract($_GET) 把请求参数直接变成局部变量，能顶掉同函数里稍后赋值的
+  # $isAdmin / $table 之类。它不是数据流问题，正则形状就够，不必上 taint。
+  - id: audit.php.variable-override
+    languages: [php]
+    severity: WARNING
+    message: 请求数组被直接展开为变量（变量覆盖）
+    metadata:
+      category: security
+      subcategory: variable-override
+      confidence: HIGH
+      impact: 覆盖同作用域变量，绕过后面的校验或改掉表名/路径
+      audit-hint: >-
+        看 extract 之后同一作用域里有没有先赋值、后使用的变量（尤其是 $isAdmin、
+        $role、$table、$file）。extract 带 EXTR_SKIP 或只解包服务端自建数组的
+        判误报；解包 $_GET/$_POST/$_REQUEST 一律要跟到受影响变量的使用点。
+    patterns:
+      - pattern-either:
+          - pattern: extract($_GET)
+          - pattern: extract($_POST)
+          - pattern: extract($_REQUEST)
+          - pattern: extract($_COOKIE)
