@@ -53,7 +53,7 @@ SLACK = "xoxb-1234567890-abcdefghij"
 GOOGLE = "AIzaSyA1234567890abcdefghijklmnopqrstuv"
 
 # ruleid: audit.generic.token-format
-STRIPE = "sk_live_51H8xYzAbCdEfGhIjK"
+STRIPE = "sk_live_51H8xYzAbCdEfGhIjKlM"
 
 # ruleid: audit.generic.token-format
 HOOK = "https://hooks.slack.com/services/T0000000/B0000000/abcdefghijklmnop"
