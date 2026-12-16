@@ -1,0 +1,6 @@
+<mapper namespace="UserMapper">
+  <!-- ruleid: audit.java.mybatis-dollar-xml -->
+  <select id="byName">select * from t where name = '${name}'</select>
+  <!-- ok: audit.java.mybatis-dollar-xml -->
+  <select id="byId">select * from t where id = #{id}</select>
+</mapper>
