@@ -29,11 +29,34 @@ rules:
           - pattern: (HttpServletRequest $R).getHeader(...)
           - pattern: (HttpServletRequest $R).getQueryString()
           - pattern: (HttpServletRequest $R).getRequestURI()
-          - pattern: "@RequestParam $T $V"
-          - pattern: "@PathVariable $T $V"
-          - pattern: "@RequestHeader $T $V"
-          - pattern: "@CookieValue $T $V"
-          - pattern: "@RequestBody $T $V"
+          - pattern: (HttpServletRequest $R).getInputStream()
+          - pattern: (HttpServletRequest $R).getReader()
+          - pattern: (HttpServletRequest $R).getCookies()
+          - pattern: $MF.getOriginalFilename()
+      # Spring 注解参数：必须用 pattern-inside 落在方法签名上再取 $V。
+      # 单独写 `@RequestParam $T $V` 当 pattern 永远匹配不到参数（实测 0 命中），
+      # 这五类注解是 Spring 控制器最常见的入口，缺了它们规则只在
+      # HttpServletRequest 直接入参时生效。
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @RequestParam(...) $T $V, ...) { ... }
+          - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @PathVariable(...) $T $V, ...) { ... }
+          - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @RequestHeader(...) $T $V, ...) { ... }
+          - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @CookieValue(...) $T $V, ...) { ... }
+          - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @RequestBody(...) $T $V, ...) { ... }
+          - pattern: $V
     pattern-sinks:
       - patterns:
           - pattern-either:
@@ -43,6 +66,9 @@ rules:
               - pattern: $ST.addBatch($SQL)
               - pattern: $JDBC.query($SQL, ...)
               - pattern: $JDBC.queryForObject($SQL, ...)
+              - pattern: $JDBC.queryForList($SQL, ...)
+              - pattern: $JDBC.update($SQL, ...)
+              - pattern: $JDBC.batchUpdate($SQL, ...)
           - focus-metavariable: $SQL
     pattern-sanitizers:
       - pattern-either:
@@ -115,13 +141,38 @@ rules:
     pattern-sources:
       - pattern-either:
           - pattern: (HttpServletRequest $R).getParameter(...)
+          - pattern: (HttpServletRequest $R).getParameterMap()
           - pattern: (HttpServletRequest $R).getHeader(...)
           - pattern: (HttpServletRequest $R).getQueryString()
-          - pattern: "@RequestParam $T $V"
-          - pattern: "@PathVariable $T $V"
-          - pattern: "@RequestHeader $T $V"
-          - pattern: "@CookieValue $T $V"
-          - pattern: "@RequestBody $T $V"
+          - pattern: (HttpServletRequest $R).getRequestURI()
+          - pattern: (HttpServletRequest $R).getInputStream()
+          - pattern: (HttpServletRequest $R).getReader()
+          - pattern: (HttpServletRequest $R).getCookies()
+          - pattern: $MF.getOriginalFilename()
+      # Spring 注解参数：必须用 pattern-inside 落在方法签名上再取 $V。
+      # 单独写 `@RequestParam $T $V` 当 pattern 永远匹配不到参数（实测 0 命中），
+      # 这五类注解是 Spring 控制器最常见的入口，缺了它们规则只在
+      # HttpServletRequest 直接入参时生效。
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @RequestParam(...) $T $V, ...) { ... }
+          - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @PathVariable(...) $T $V, ...) { ... }
+          - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @RequestHeader(...) $T $V, ...) { ... }
+          - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @CookieValue(...) $T $V, ...) { ... }
+          - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @RequestBody(...) $T $V, ...) { ... }
+          - pattern: $V
     pattern-sinks:
       - pattern-either:
           - pattern: Runtime.getRuntime().exec(...)
@@ -152,11 +203,39 @@ rules:
     mode: taint
     pattern-sources:
       - pattern-either:
+          - pattern: (HttpServletRequest $R).getParameter(...)
+          - pattern: (HttpServletRequest $R).getParameterMap()
+          - pattern: (HttpServletRequest $R).getHeader(...)
+          - pattern: (HttpServletRequest $R).getQueryString()
+          - pattern: (HttpServletRequest $R).getRequestURI()
           - pattern: (HttpServletRequest $R).getInputStream()
           - pattern: (HttpServletRequest $R).getReader()
-          - pattern: (HttpServletRequest $R).getParameter(...)
-          - pattern: "@RequestBody $T $V"
-          - pattern: "@RequestParam $T $V"
+          - pattern: (HttpServletRequest $R).getCookies()
+          - pattern: $MF.getOriginalFilename()
+      # Spring 注解参数：必须用 pattern-inside 落在方法签名上再取 $V。
+      # 单独写 `@RequestParam $T $V` 当 pattern 永远匹配不到参数（实测 0 命中），
+      # 这五类注解是 Spring 控制器最常见的入口，缺了它们规则只在
+      # HttpServletRequest 直接入参时生效。
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @RequestParam(...) $T $V, ...) { ... }
+          - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @PathVariable(...) $T $V, ...) { ... }
+          - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @RequestHeader(...) $T $V, ...) { ... }
+          - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @CookieValue(...) $T $V, ...) { ... }
+          - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @RequestBody(...) $T $V, ...) { ... }
+          - pattern: $V
     pattern-sinks:
       - pattern-either:
           - pattern: $OIS.readObject()
@@ -183,11 +262,39 @@ rules:
     mode: taint
     pattern-sources:
       - pattern-either:
+          - pattern: (HttpServletRequest $R).getParameter(...)
+          - pattern: (HttpServletRequest $R).getParameterMap()
+          - pattern: (HttpServletRequest $R).getHeader(...)
+          - pattern: (HttpServletRequest $R).getQueryString()
+          - pattern: (HttpServletRequest $R).getRequestURI()
           - pattern: (HttpServletRequest $R).getInputStream()
           - pattern: (HttpServletRequest $R).getReader()
-          - pattern: (HttpServletRequest $R).getParameter(...)
-          - pattern: "@RequestBody $T $V"
-          - pattern: "@RequestParam $T $V"
+          - pattern: (HttpServletRequest $R).getCookies()
+          - pattern: $MF.getOriginalFilename()
+      # Spring 注解参数：必须用 pattern-inside 落在方法签名上再取 $V。
+      # 单独写 `@RequestParam $T $V` 当 pattern 永远匹配不到参数（实测 0 命中），
+      # 这五类注解是 Spring 控制器最常见的入口，缺了它们规则只在
+      # HttpServletRequest 直接入参时生效。
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @RequestParam(...) $T $V, ...) { ... }
+          - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @PathVariable(...) $T $V, ...) { ... }
+          - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @RequestHeader(...) $T $V, ...) { ... }
+          - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @CookieValue(...) $T $V, ...) { ... }
+          - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @RequestBody(...) $T $V, ...) { ... }
+          - pattern: $V
     pattern-sinks:
       - pattern-either:
           - pattern: $DB.parse(...)
@@ -214,10 +321,38 @@ rules:
     pattern-sources:
       - pattern-either:
           - pattern: (HttpServletRequest $R).getParameter(...)
+          - pattern: (HttpServletRequest $R).getParameterMap()
           - pattern: (HttpServletRequest $R).getHeader(...)
-          - pattern: "@RequestParam $T $V"
-          - pattern: "@PathVariable $T $V"
-          - pattern: "@RequestBody $T $V"
+          - pattern: (HttpServletRequest $R).getQueryString()
+          - pattern: (HttpServletRequest $R).getRequestURI()
+          - pattern: (HttpServletRequest $R).getInputStream()
+          - pattern: (HttpServletRequest $R).getReader()
+          - pattern: (HttpServletRequest $R).getCookies()
+          - pattern: $MF.getOriginalFilename()
+      # Spring 注解参数：必须用 pattern-inside 落在方法签名上再取 $V。
+      # 单独写 `@RequestParam $T $V` 当 pattern 永远匹配不到参数（实测 0 命中），
+      # 这五类注解是 Spring 控制器最常见的入口，缺了它们规则只在
+      # HttpServletRequest 直接入参时生效。
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @RequestParam(...) $T $V, ...) { ... }
+          - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @PathVariable(...) $T $V, ...) { ... }
+          - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @RequestHeader(...) $T $V, ...) { ... }
+          - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @CookieValue(...) $T $V, ...) { ... }
+          - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @RequestBody(...) $T $V, ...) { ... }
+          - pattern: $V
     pattern-sinks:
       - pattern-either:
           - pattern: $P.parseExpression(...)
@@ -246,10 +381,38 @@ rules:
     pattern-sources:
       - pattern-either:
           - pattern: (HttpServletRequest $R).getParameter(...)
+          - pattern: (HttpServletRequest $R).getParameterMap()
           - pattern: (HttpServletRequest $R).getHeader(...)
-          - pattern: "@RequestParam $T $V"
-          - pattern: "@PathVariable $T $V"
-          - pattern: "@RequestBody $T $V"
+          - pattern: (HttpServletRequest $R).getQueryString()
+          - pattern: (HttpServletRequest $R).getRequestURI()
+          - pattern: (HttpServletRequest $R).getInputStream()
+          - pattern: (HttpServletRequest $R).getReader()
+          - pattern: (HttpServletRequest $R).getCookies()
+          - pattern: $MF.getOriginalFilename()
+      # Spring 注解参数：必须用 pattern-inside 落在方法签名上再取 $V。
+      # 单独写 `@RequestParam $T $V` 当 pattern 永远匹配不到参数（实测 0 命中），
+      # 这五类注解是 Spring 控制器最常见的入口，缺了它们规则只在
+      # HttpServletRequest 直接入参时生效。
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @RequestParam(...) $T $V, ...) { ... }
+          - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @PathVariable(...) $T $V, ...) { ... }
+          - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @RequestHeader(...) $T $V, ...) { ... }
+          - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @CookieValue(...) $T $V, ...) { ... }
+          - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @RequestBody(...) $T $V, ...) { ... }
+          - pattern: $V
     pattern-sinks:
       - patterns:
           - pattern-either:
@@ -287,14 +450,38 @@ rules:
     pattern-sources:
       - pattern-either:
           - pattern: (HttpServletRequest $R).getParameter(...)
+          - pattern: (HttpServletRequest $R).getParameterMap()
           - pattern: (HttpServletRequest $R).getHeader(...)
+          - pattern: (HttpServletRequest $R).getQueryString()
           - pattern: (HttpServletRequest $R).getRequestURI()
+          - pattern: (HttpServletRequest $R).getInputStream()
+          - pattern: (HttpServletRequest $R).getReader()
+          - pattern: (HttpServletRequest $R).getCookies()
           - pattern: $MF.getOriginalFilename()
-          - pattern: "@RequestParam $T $V"
-          - pattern: "@PathVariable $T $V"
-          - pattern: "@RequestHeader $T $V"
-          - pattern: "@CookieValue $T $V"
-          - pattern: "@RequestBody $T $V"
+      # Spring 注解参数：必须用 pattern-inside 落在方法签名上再取 $V。
+      # 单独写 `@RequestParam $T $V` 当 pattern 永远匹配不到参数（实测 0 命中），
+      # 这五类注解是 Spring 控制器最常见的入口，缺了它们规则只在
+      # HttpServletRequest 直接入参时生效。
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @RequestParam(...) $T $V, ...) { ... }
+          - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @PathVariable(...) $T $V, ...) { ... }
+          - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @RequestHeader(...) $T $V, ...) { ... }
+          - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @CookieValue(...) $T $V, ...) { ... }
+          - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @RequestBody(...) $T $V, ...) { ... }
+          - pattern: $V
     pattern-sinks:
       - patterns:
           - pattern-either:
@@ -417,10 +604,38 @@ rules:
     pattern-sources:
       - pattern-either:
           - pattern: (HttpServletRequest $R).getParameter(...)
+          - pattern: (HttpServletRequest $R).getParameterMap()
           - pattern: (HttpServletRequest $R).getHeader(...)
-          - pattern: "@RequestParam $T $V"
-          - pattern: "@PathVariable $T $V"
-          - pattern: "@RequestBody $T $V"
+          - pattern: (HttpServletRequest $R).getQueryString()
+          - pattern: (HttpServletRequest $R).getRequestURI()
+          - pattern: (HttpServletRequest $R).getInputStream()
+          - pattern: (HttpServletRequest $R).getReader()
+          - pattern: (HttpServletRequest $R).getCookies()
+          - pattern: $MF.getOriginalFilename()
+      # Spring 注解参数：必须用 pattern-inside 落在方法签名上再取 $V。
+      # 单独写 `@RequestParam $T $V` 当 pattern 永远匹配不到参数（实测 0 命中），
+      # 这五类注解是 Spring 控制器最常见的入口，缺了它们规则只在
+      # HttpServletRequest 直接入参时生效。
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @RequestParam(...) $T $V, ...) { ... }
+          - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @PathVariable(...) $T $V, ...) { ... }
+          - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @RequestHeader(...) $T $V, ...) { ... }
+          - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @CookieValue(...) $T $V, ...) { ... }
+          - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @RequestBody(...) $T $V, ...) { ... }
+          - pattern: $V
     pattern-sinks:
       - patterns:
           - pattern-either:
@@ -449,9 +664,38 @@ rules:
     pattern-sources:
       - pattern-either:
           - pattern: (HttpServletRequest $R).getParameter(...)
-          - pattern: "@RequestParam $T $V"
-          - pattern: "@PathVariable $T $V"
-          - pattern: "@RequestBody $T $V"
+          - pattern: (HttpServletRequest $R).getParameterMap()
+          - pattern: (HttpServletRequest $R).getHeader(...)
+          - pattern: (HttpServletRequest $R).getQueryString()
+          - pattern: (HttpServletRequest $R).getRequestURI()
+          - pattern: (HttpServletRequest $R).getInputStream()
+          - pattern: (HttpServletRequest $R).getReader()
+          - pattern: (HttpServletRequest $R).getCookies()
+          - pattern: $MF.getOriginalFilename()
+      # Spring 注解参数：必须用 pattern-inside 落在方法签名上再取 $V。
+      # 单独写 `@RequestParam $T $V` 当 pattern 永远匹配不到参数（实测 0 命中），
+      # 这五类注解是 Spring 控制器最常见的入口，缺了它们规则只在
+      # HttpServletRequest 直接入参时生效。
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @RequestParam(...) $T $V, ...) { ... }
+          - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @PathVariable(...) $T $V, ...) { ... }
+          - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @RequestHeader(...) $T $V, ...) { ... }
+          - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @CookieValue(...) $T $V, ...) { ... }
+          - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @RequestBody(...) $T $V, ...) { ... }
+          - pattern: $V
     pattern-sinks:
       - patterns:
           - pattern: $CTX.search($BASE, $SINK, ...)
@@ -480,10 +724,38 @@ rules:
     pattern-sources:
       - pattern-either:
           - pattern: (HttpServletRequest $R).getParameter(...)
+          - pattern: (HttpServletRequest $R).getParameterMap()
           - pattern: (HttpServletRequest $R).getHeader(...)
-          - pattern: "@RequestParam $T $V"
-          - pattern: "@RequestHeader $T $V"
-          - pattern: "@RequestBody $T $V"
+          - pattern: (HttpServletRequest $R).getQueryString()
+          - pattern: (HttpServletRequest $R).getRequestURI()
+          - pattern: (HttpServletRequest $R).getInputStream()
+          - pattern: (HttpServletRequest $R).getReader()
+          - pattern: (HttpServletRequest $R).getCookies()
+          - pattern: $MF.getOriginalFilename()
+      # Spring 注解参数：必须用 pattern-inside 落在方法签名上再取 $V。
+      # 单独写 `@RequestParam $T $V` 当 pattern 永远匹配不到参数（实测 0 命中），
+      # 这五类注解是 Spring 控制器最常见的入口，缺了它们规则只在
+      # HttpServletRequest 直接入参时生效。
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @RequestParam(...) $T $V, ...) { ... }
+          - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @PathVariable(...) $T $V, ...) { ... }
+          - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @RequestHeader(...) $T $V, ...) { ... }
+          - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @CookieValue(...) $T $V, ...) { ... }
+          - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @RequestBody(...) $T $V, ...) { ... }
+          - pattern: $V
     pattern-sinks:
       - patterns:
           - pattern-either:
@@ -492,3 +764,63 @@ rules:
           - focus-metavariable: $SINK
     options:
       taint_assume_safe_numbers: true
+
+  # MyBatis 的 ${} 是直接字符串替换（不是预编译），DAO 里的 $ 拼进请求参数就是
+  # 注入面。企业 Java 审计里 SQL 注入大半落在这里，而 Java taint 规则看不到
+  # XML 里的 SQL 文本。XML 与注解两种写法各一条，都只认 ${}，不碰 #{}。
+  - id: audit.java.mybatis-dollar-xml
+    languages: [generic]
+    severity: WARNING
+    message: MyBatis 映射 XML 用 ${} 直接拼接参数
+    metadata:
+      category: security
+      subcategory: sqli
+      confidence: MEDIUM
+      impact: 数据库数据泄露或篡改；${} 还把表名/列名/ORDER BY 一起开放给输入
+      audit-hint: >-
+        只认 ${}：把它换成 #{} 就是参数绑定，判误报。确认为 ${} 后顺着变量名找到
+        对应参数：来自 @RequestParam / 请求体或 Map 的即成立；只用于固定表名
+        枚举或服务端常量判误报。如果是 ${ew.sqlSegment} 这类代码生成的 SQL 片段，
+        看拼接内容里有没有输入。
+    paths:
+      include:
+        - "*Mapper.xml"
+        - "*mapper.xml"
+        - "*Dao.xml"
+        - "*dao.xml"
+      exclude:
+        - "*/target/*"
+        - "*/build/*"
+    patterns:
+      # 限定在 <mapper> 块内：--test 会忽略 paths，且真实仓库里也只想认映射文件
+      # 的 SQL 文本，不想把普通 XML 里的 ${}（如 pom 属性）算进来。
+      - pattern-inside: |
+          <mapper ...>
+          ...
+          </mapper>
+      - pattern-regex: '\$\{[^}]+\}'
+
+  - id: audit.java.mybatis-dollar-annotation
+    languages: [java, kotlin]
+    severity: WARNING
+    message: MyBatis 注解 SQL 用 ${} 直接拼接参数
+    metadata:
+      category: security
+      subcategory: sqli
+      confidence: MEDIUM
+      impact: 数据库数据泄露或篡改
+      audit-hint: >-
+        @Select/@Update/@Insert/@Delete 里的 ${} 是字符串替换；#{id} 是安全占位符。
+        成立条件同 XML 映射：${} 引用的值来自请求参数或请求体。@Value("${...}")
+        这类 Spring 配置占位符在本规则外（只认 MyBatis 注解）。
+    paths:
+      include:
+        - "*.java"
+        - "*.kt"
+    patterns:
+      - pattern-either:
+          - pattern: "@Select(...)"
+          - pattern: "@Update(...)"
+          - pattern: "@Insert(...)"
+          - pattern: "@Delete(...)"
+      - pattern-regex: '\$\{[^}]+\}'

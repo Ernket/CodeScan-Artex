@@ -6,10 +6,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/internal/sourcehistory"
@@ -74,8 +76,12 @@ type ToolSet struct {
 	// touches get anchored to it as lineage/provenance (NOT visibility — the asset
 	// graph is global and shared). Worker = its claimed intent; planner = begin root.
 	ownerNode int64
-	GoalMet   bool
-	Reason    string
+	// GoalMetDirect 标记这次 GoalMet 来自 goal_met（整体收官，目标不置 met），而不是
+	// prove_goal 把所有目标逐个标 met——引擎拿它区分「met 声明是否可能被拷打退回过期」：
+	// 只有 prove_goal 逐个盖章这条路，收尾时看到 open 目标才说明盖章之后被拷打退回了。
+	GoalMet       bool
+	GoalMetDirect bool
+	Reason        string
 	writes    WriteCounts
 	// killWork, if set, terminates a running work by intent id (engine callback,
 	// wired by the planner). nil = the kill_work tool reports unavailable.
@@ -114,6 +120,17 @@ type ToolSet struct {
 	// the planner having to spot it folded into the graph overview. Wired for the main
 	// agent + cross-task orchestration; nil elsewhere → falls back to the bare notify.
 	notifyHint func(texts []string)
+	// interroGoal, if set, is called when a goal transitions to met (planner only).
+	// 它把「目标被判定完成」这件事交给服务端后台的拷打者复核；ToolSet 自己不等待
+	// 结果——拷打是独立会话，跑完按结论把目标退回或放行，不能阻塞本轮规划。
+	// 回调返回后 prove_goal 仍照常判「是否所有目标都已 met」（首次盖章与拷打并行）。
+	// retry=true 表示目标本来就是 met，只是上一轮没跑出结论（标了未经复核），这次
+	// 重复盖章是请求再验收一次；服务端按预算决定是否真的再入队。
+	interroGoal func(goalID int64, retry bool)
+	// interro 是本轮拷打（worker="interrogator"）提交的结论。只在 TorturerToolSet
+	// 那一侧被写入；planner/worker 的 ToolSet 里恒为 nil。
+	interro   *InterrogationResult
+	interroMu sync.Mutex // 并行 tool_use 下保护 interro 的检查与首次写入
 }
 
 // SetNotifyGoal wires the goal-add trigger callback (see ToolSet.notifyGoal). Set only
@@ -135,6 +152,24 @@ func (t *ToolSet) SetNotify(fn func()) { t.notify = fn }
 
 // SetNotifyFinding wires the finding-wake callback (see ToolSet.notifyFinding).
 func (t *ToolSet) SetNotifyFinding(fn func(int64, string)) { t.notifyFinding = fn }
+
+// SetInterrogateGoal wires the「目标被标记完成 → 后台拷打」callback (see ToolSet.interroGoal).
+// 只由 planner 接线：worker 没有 prove_goal，其它 agent 也不该盖章。
+func (t *ToolSet) SetInterrogateGoal(fn func(goalID int64, retry bool)) { t.interroGoal = fn }
+
+// InterrogationResult 返回本轮拷打提交的结论；ok=false 表示 Agent 跑完却没交结论
+// （步数耗尽/直接放弃）——调用方必须把它当「这轮拷打没结果」处理，不能默认放行。
+func (t *ToolSet) InterrogationResult() (InterrogationResult, bool) {
+	if t == nil {
+		return InterrogationResult{}, false
+	}
+	t.interroMu.Lock()
+	defer t.interroMu.Unlock()
+	if t.interro == nil {
+		return InterrogationResult{}, false
+	}
+	return *t.interro, true
+}
 
 // EnrichTrigger is the enrichment engine seen from the tool layer (see package
 // enrich). Kept as an interface here to avoid coupling agent → enrich.
@@ -1250,8 +1285,58 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 			if violation, ok := t.coverageClaimViolation(goalNode); ok {
 				return actool.Errorf(violation), nil
 			}
+			// 被拷打退回之后，必须拿出**退回之后才产生**的证据才能重新盖章。
+			//
+			// 为什么必须机械拦：退回只是把目标改回 open，模型完全可以什么都不补、拿同一个
+			// 证据节点再 prove 一次，而这一轮的拷打预算已经用尽（默认 1 轮），服务端会
+			// 「采纳规划者结论」放行——那样拷打就只是让它多按一次按钮。节点 id 单调递增，
+			// 所以 ev <= GapFactID 精确等价于"用的是退回前就存在的旧证据"。
+			//
+			// 读状态失败时 fail-closed：零值（Runs=0/GapFactID=0）等价于"从没被拷打、也没
+			// 有未消化的缺口"，一次瞬时 DB 故障就能把整道关卡拆掉，而失败方向是放行。
+			st, stErr := t.ts.GoalInterrogation(goal)
+			if stErr != nil {
+				return actool.Errorf(fmt.Sprintf(
+					"读取目标 #%d 的拷打状态失败，本次不能盖章（否则可能拿退回之前的旧证据绕过验收）：%v。请重试一次；持续失败请报告。",
+					goal, stErr)), nil
+			}
+			if st.LastVerdict == "reject" && st.GapFactID > 0 && ev <= st.GapFactID {
+				hint := ""
+				if st.LastSummary != "" {
+					hint = "上次的结论是：" + st.LastSummary + "。"
+				}
+				return actool.Errorf(fmt.Sprintf(
+					"目标 #%d 上一轮被拷打判为【未通过】，你现在用的证据 #%d 是退回之前就存在的旧证据，不能用来重新盖章。"+
+						"%s缺口清单在事实 #%d 里（node_detail 读全文）。先去把那些缺口补上——派意图执行、把结果记成**新的**事实/漏洞节点——再拿新证据来 prove。",
+					goal, ev, hint, st.GapFactID)), nil
+			}
 			_ = t.ts.Link(ev, db.RelProves, goal)
+			wasMet := goalNode.State == "met"
 			_ = t.ts.SetNodeState(goal, "met")
+			// 目标首次被盖章 → 交给后台拷打者复核（服务端按「拷打次数」预算决定是否真起
+			// 会话）。必须在下面判「全部目标已 met」之前触发：拷打可能把目标退回，而任务
+			// 暂判完成本来就允许被打回（服务端会复活任务），两条路互不阻塞。
+			//
+			// 已 met 的目标再 prove 一次通常是模型的重复调用，不再触发拷打（否则一次盖章能
+			// 把次数预算瞬间烧完）。但上一轮**没跑出结论**（无可用 LLM / 会话失败 / 队列满 /
+			// 读状态失败…）的目标会停在 met + 未经复核：它不会再被证明一次，若不在这里放行
+			// 重试就永远没有第二次验收。传 retry=true，由服务端按预算决定是否真的再问一轮
+			// （预算用尽/已通过时静默跳过，不产生空转作业）。
+			trigger, retry := !wasMet, false
+			if wasMet && st.Unverified && !st.Pending && st.LastVerdict != "pass" {
+				trigger, retry = true, true
+			}
+			if trigger {
+				if t.interroGoal != nil {
+					t.interroGoal(goal, retry)
+				} else {
+					// 关卡接线在装配层（server 只给 planner 装了回调）。如果 prove_goal 被
+					// 绑给别的 agent，盖章就不会触发拷打，而且从图上完全看不出来——留一条
+					// 日志，至少让"这个目标没被验收过"有据可查。
+					log.Printf("[拷打] agent %s 调用 prove_goal 把目标 #%d 标为 met，但没有装配拷打回调："+
+						"该目标的完成不会被复核", t.worker, goal)
+				}
+			}
 			// 每标记一个目标 met，就检查本任务是否【所有目标】都已 met；若是，自动判定
 			// 任务完成（置 GoalMet），无需再依赖模型显式调 goal_met。
 			if goals, err := t.ts.ListByKind(db.KindGoal, 1000); err == nil && len(goals) > 0 {
@@ -1357,6 +1442,77 @@ func (t *ToolSet) coverageClaimViolation(goal *db.Node) (string, bool) {
 	return "", false
 }
 
+// --- 拷打者（interrogator）专用 ---
+
+// recordInterrogationResult 是拷打会话唯一的写工具：它不写库、不改图，只把结论
+// 交给宿主（server 侧读完再按规则应用：pass 放行 / reject 退回目标并唤醒规划者）。
+//
+// 为什么不做成"直接改目标状态"的工具：改状态要连带复活任务、写事实节点、发活动——
+// 这些都是服务端的职责，模型只能给判定，不能自己决定"打回"怎么落地（否则它一条
+// 调用就能把任务搅乱，且绕过次数预算）。
+func (t *ToolSet) recordInterrogationResult() actool.CoreTool {
+	return t.writeExpTool(interrogationResultToolName,
+		"提交本轮拷打的唯一结论。拷打默认找茬：即使目标字面达成、指标对得上，只要还有可执行的更深审计方向就应 reject 并逐条给出 gaps；verdict=pass 只用于每条验收项都有可复核证据、完成度 100、且逐维找茬后确实没有更深方向（evidence 写明依据）；reject=打回（必须逐条给出可执行的 gaps，含更深审计方向）；insufficient 表示证据不可读/源码缺失，无法判定（不是放行手段）。",
+		obj(map[string]any{
+			"verdict":    map[string]any{"type": "string", "enum": []string{"pass", "reject", "insufficient"}, "description": "pass=确实没有更深方向才可放行（例外）；reject=默认档，打回继续挖；insufficient=无法判定"},
+			"completion": intp("完成度百分比，0-100 的整数（按「审到底」算）。pass 必须为 100；存在更深缺口未审时不得给 100"),
+			"summary":    str("一句话结论，例如「接口清单齐了，但权限链未回到源码实证，判定停在 service 层，还有可深挖的一层」"),
+			"gaps":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "缺口清单（reject 必填）：每条写清对象（模块/接口/调用链/文件:行号）+ 还要确认什么 + 为什么现在这步还不够（浅在哪）。含 Q4 找到的更深审计方向。不接受「建议进一步深入」这类空话"},
+			"evidence":   str("必填——你的查证过程：抽检了哪些文件:行号、看到什么、结论为什么成立；若判 pass，还要写明按 Q4 找过哪些更深方向、为何都封死。只复述摘要不算查证；evidence 为空或整场未调查证工具就判 pass 会被平台降级为无法判定"),
+		}, "verdict", "completion", "summary", "evidence"),
+		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+			var a struct {
+				Verdict    string   `json:"verdict"`
+				Completion int      `json:"completion"`
+				Summary    string   `json:"summary"`
+				Gaps       []string `json:"gaps"`
+				Evidence   string   `json:"evidence"`
+			}
+			if res, ok := decodeToolArgs("record_interrogation_result", in, &a); !ok {
+				return res, nil
+			}
+			// 一次拷打只认第一份结论：后写的覆盖前写会让已经落地的结论与模型最后一句
+			// 对不上（审计口径只该有一份）。
+			res := InterrogationResult{
+				Verdict: a.Verdict, Completion: a.Completion, Summary: a.Summary,
+				Gaps: a.Gaps, Evidence: a.Evidence,
+			}
+			t.interroMu.Lock()
+			dup := t.interro != nil
+			if !dup {
+				t.interro = &res
+			}
+			t.interroMu.Unlock()
+			if dup {
+				return actool.Errorf("本轮结论已经提交过，不能覆盖；请直接结束本轮，不要重复调用 record_interrogation_result"), nil
+			}
+			return actool.Text(fmt.Sprintf("interrogation recorded: %s (%d%%)", a.Verdict, a.Completion)), nil
+		})
+}
+
+// InterrogationResultTool 暴露结论工具本体（服务端种子化要用它的 name/description/schema
+// 建 tools 行）。让它有行而不是"无行即放行"，是为了把这条能力只绑给拷打 Agent。
+func (t *ToolSet) InterrogationResultTool() actool.CoreTool { return t.recordInterrogationResult() }
+
+// InterrogatorTools 是拷打者的工具面：够它核对证据（态势 + 节点 + worker 轨迹 + 源码
+// 抽检），但**没有任何写图能力**——没有 add_intent / prove_goal / record_fact /
+// report_finding，也没有恢复已折叠节点的写侧工具。它连"顺手把结论记成事实"的路径都
+// 没有，因为那会让退回的目标带上未经规划的结论。
+func (t *ToolSet) InterrogatorTools() []actool.CoreTool {
+	tools := []actool.CoreTool{
+		t.graphOverview(), t.listFindings(), t.listFacts(), t.nodeDetail(),
+		t.expandDigest(),     // 冷区摘要 → 成员 → 详情，否则被折叠的证据它读不到
+		t.getWorkerOutput(),  // worker 的结论原文（摘要 ≠ 结论）
+		t.getWorkerTrace(),   // 它实际读了哪些文件、做了哪些调用
+		t.searchAllWorkerTraces(),
+		t.listGoals(),      // 该目标之外还有哪些目标，判断"整体完成"是否也有水分
+		t.listAssets(),     // 覆盖类目标要自己数接口，不能只信 agent 报的数
+		t.listCompanies(),  // 资产归属口径
+		t.recordInterrogationResult(),
+	}
+	return t.DropCoverageTools(append(tools, t.listUntestedAssets()))
+}
+
 func (t *ToolSet) goalMet() actool.CoreTool {
 	return writeTool("goal_met", "【立即结束整个任务】——仅当你确认任务的【全部目标都已真正达成、整体收官】时才调（注意是任务【整体】完成；仅仅达成了其中某一个目标/某一个 flag/某一个漏洞【不算】——那种情况用 prove_goal 标记该目标即可）。⚠️它不是用来“结束本轮规划”的：本轮没有新意图要派、或在等 worker 产出，都【直接结束本轮即可，不要调本工具】（0 个意图是完全正常的）。正常判定优先用 prove_goal 逐个证明目标；goal_met 只是绕过逐个证明、直接从全局收官的手段。",
 		obj(map[string]any{"reason": str("达成理由（必须是目标真正达成的证据，不能是“本轮无新方向”这类结束本轮的理由）")}, "reason"),
@@ -1386,6 +1542,7 @@ func (t *ToolSet) goalMet() actool.CoreTool {
 				}
 			}
 			t.GoalMet = true
+			t.GoalMetDirect = true
 			t.Reason = a.Reason
 			return actool.Text("acknowledged: goal marked met"), nil
 		})

@@ -591,6 +591,11 @@ ALTER TABLE tasks ADD COLUMN IF NOT EXISTS pinned_at TIMESTAMPTZ;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS active_llm_profile_id BIGINT REFERENCES llm_profiles(id) ON DELETE SET NULL;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS llm_chain_revision BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS archived_at TIMESTAMPTZ;
+-- interrogation_rounds = 本任务的「拷打次数」覆盖值：NULL=跟随系统配置(settings.interrogation_rounds)，
+-- 0=本任务关闭「目标盖章后自动拷打」，1..5=本任务每个目标最多被拷打几轮。
+-- 拷打次数本身按目标累计在 exploration_nodes.payload->'interrogations' 里(见 db/interrogation.go)：
+-- 它天然属于「这个目标被盖章了几次」，目标一删计数就该消失，不需要额外表和外键。
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS interrogation_rounds INTEGER;
 CREATE INDEX IF NOT EXISTS idx_tasks_category ON tasks(category_id, created_at DESC)
     WHERE deleted_at IS NULL AND category_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_tasks_pinned ON tasks(pinned_at DESC)

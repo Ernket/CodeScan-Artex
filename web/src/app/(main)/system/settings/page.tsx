@@ -2,7 +2,15 @@
 
 import * as React from "react";
 
-import { CpuIcon, FlaskConicalIcon, KeyboardIcon, RadioTowerIcon, SearchIcon, ShieldAlertIcon } from "lucide-react";
+import {
+  CpuIcon,
+  FlaskConicalIcon,
+  GavelIcon,
+  KeyboardIcon,
+  RadioTowerIcon,
+  SearchIcon,
+  ShieldAlertIcon,
+} from "lucide-react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
@@ -42,6 +50,9 @@ export default function SystemSettingsPage() {
   const [savingNoir, setSavingNoir] = React.useState(false);
   const [workers, setWorkers] = React.useState("3");
   const [savingWorkers, setSavingWorkers] = React.useState(false);
+  // 拷打次数：目标被规划者标记完成后，后台「拷打」agent 复核几轮（0=关闭）。
+  const [interrogationRounds, setInterrogationRounds] = React.useState("1");
+  const [savingInterrogation, setSavingInterrogation] = React.useState(false);
   // 操作约束注入范围(默认都开)。
   const [injectPlanner, setInjectPlanner] = React.useState(true);
   const [injectWorker, setInjectWorker] = React.useState(true);
@@ -64,6 +75,7 @@ export default function SystemSettingsPage() {
     setNoirConfigBin(s.noir_config_bin ?? "");
     setNoirEffective(s.noir_effective_bin ?? "");
     setWorkers(String(s.workers ?? 3));
+    setInterrogationRounds(String(s.interrogation_rounds ?? 1));
     setInjectPlanner(s.constraints_inject_planner !== false);
     setInjectWorker(s.constraints_inject_worker !== false);
     setNoaCompaction(!!s.noa_compaction);
@@ -84,6 +96,24 @@ export default function SystemSettingsPage() {
       })
       .catch((e) => toast.error("保存失败：" + (e as Error).message))
       .finally(() => setSavingWorkers(false));
+  };
+
+  const saveInterrogation = () => {
+    // 空输入 Number("") === 0，直接判整数会通过并把拷打静默关闭——先挡住空串。
+    const n = Number(interrogationRounds);
+    if (interrogationRounds.trim() === "" || !Number.isInteger(n) || n < 0 || n > 5) {
+      toast.error("拷打次数必须是 0 到 5 之间的整数（0=关闭）");
+      return;
+    }
+    setSavingInterrogation(true);
+    api
+      .setSettings({ interrogation_rounds: n })
+      .then((s) => {
+        apply(s);
+        toast.success(n === 0 ? "已关闭目标完成后的自动拷打" : `已保存：每个目标最多拷打 ${n} 轮（对之后的目标盖章生效）`);
+      })
+      .catch((e) => toast.error("保存失败：" + (e as Error).message))
+      .finally(() => setSavingInterrogation(false));
   };
 
   const savePython = () => {
@@ -685,6 +715,45 @@ export default function SystemSettingsPage() {
             <p className="text-xs text-muted-foreground">
               当前生效：{noirEffective || "未启用"}
               {noirConfigBin && !noirBin ? `（来自 config.json：${noirConfigBin}）` : ""}
+            </p>
+          </CardContent>
+        </Card>
+
+        <Card className="mb-4 break-inside-avoid md:mb-6">
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2 text-base">
+              <GavelIcon className="size-4" />
+              目标拷打 · 拷打次数
+            </CardTitle>
+            <CardDescription>
+              规划者把目标标记完成时，平台会<b>另起一个「拷打」agent</b>找茬：不只核对真的做完了吗、
+              完成度多少、证据是否只是自证——<b>哪怕目标已完成、指标都对得上，也会继续挑更深一层的审计方向</b>，
+              判不通过就把目标退回，逼规划者往更深处审。这里是<b>每个目标</b>最多被拷打的轮数：
+              <b>0=关闭</b>，默认 1，上限 5。
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="flex flex-col gap-3">
+            <div className="flex items-center gap-2">
+              <Input
+                type="number"
+                min={0}
+                max={5}
+                className="w-32 font-mono text-sm"
+                placeholder="1"
+                value={interrogationRounds}
+                disabled={!loaded || savingInterrogation}
+                onChange={(e) => setInterrogationRounds(e.target.value)}
+              />
+              <Button onClick={saveInterrogation} disabled={!loaded || savingInterrogation}>
+                保存
+              </Button>
+            </div>
+            <p className="text-muted-foreground text-xs">
+              {Number(interrogationRounds) === 0
+                ? "当前：已关闭 · 目标盖章后不拷打"
+                : `当前：每个目标最多 ${interrogationRounds || "?"} 轮拷打`}
+              （次数用完后若仍未通过，会补一轮不计次数的复验；再不过则放行并标注「未经复审」。
+              每轮一次完整 LLM 会话。任务详情页可按任务覆盖，对之后的目标盖章生效）
             </p>
           </CardContent>
         </Card>

@@ -36,7 +36,7 @@ import (
 // startup (which in turn gets it from -ldflags "-X main.version=<tag>").
 // Defaults to the current release so a plain `go build` still reports a
 // comparable version. Exposed to the frontend via GET /api/health.
-var BuildVersion = "0.4.0"
+var BuildVersion = "0.4.1"
 
 // Server exposes the ARTEX backend over a JSON HTTP API for the shadcn/ui
 // frontend.
@@ -87,6 +87,15 @@ type Server struct {
 	// 而失败的那批自动复核无法自动重试。
 	reviewOnce sync.Once
 	reviewQ    chan int64
+
+	// interroOnce / interroQ 是「目标盖章后的后台拷打」串行队列（见 interrogation.go）。
+	// 与漏洞复核同构：懒初始化、串行消费，没开拷打时零开销。
+	interroOnce sync.Once
+	interroQ    chan interrogationJob
+	// interroMu / interroInflight 记录每个任务下「已入队/在跑」的目标（去重）：恢复重排
+	// 与手动继续都会尝试入队，没有这张表同一目标会被重复拷打。
+	interroMu       sync.Mutex
+	interroInflight map[string]map[int64]struct{}
 
 	// triggerQ buffers P3 trigger fires PER AGENT. A per-agent "pump" launches runs up
 	// to a concurrency limit derived from the agent's策略: serial → limit 1 (+ optional
@@ -257,6 +266,11 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		if err := s.seedFindingReviewer(); err != nil {
 			log.Printf("[review] 自动复核 Agent 种子化: %v", err)
 		}
+		// 拷打 Agent（interrogator）：agent 行 + 提示词 + 读工具/结论工具绑定 + pua skill。
+		// 同样必须在 seedOrchestrationTools 之后（它要追加绑定到已存在的 tools 行）。
+		if err := s.seedInterrogator(); err != nil {
+			log.Printf("[拷打] 拷打 Agent 种子化: %v", err)
+		}
 		go s.evidenceStore().RunGC(s.ctx)
 		s.seedPythonInterpreter()     // 自定义脚本工具:开机检测 python 解释器入库(仅空时)
 		go newScheduler(s).Run(s.ctx) // P3 触发器调度(定时/finding/目标事件),仅自定义 agent
@@ -312,6 +326,10 @@ func (s *Server) restoreTaskRuntimes() {
 			s.engine.startDeadlineCoordinator(s.ctx, t)
 		}
 	}
+	// 重启前"已入队但没出结论"的拷打要在启动 planner/worker 循环之前重新排队：
+	// 队列是内存的，没有任何 goroutine 记得它们（而目标已经是 met，不会再有下一次
+	// 盖章把它们捞回来）；放后面会让先启动的循环在内存计数为 0 的窗口里误判已出结论。
+	s.resumePendingInterrogations()
 	// Restore every task that had already been admitted before shutdown. Starting
 	// only the active UI task left other non-queued tasks counted as concurrency
 	// occupants without live loops, which could permanently block the persistent
@@ -800,6 +818,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/tasks/{id}/constraints/{cid}", s.deleteConstraint) // 约束管理:删除约束
 	mux.HandleFunc("POST /api/tasks/{id}/control", s.control)
 	mux.HandleFunc("PUT /api/tasks/{id}/llm", s.updateTaskLLMProfiles)
+	mux.HandleFunc("PUT /api/tasks/{id}/interrogation", s.updateTaskInterrogation)
 	mux.HandleFunc("GET /api/tasks/{id}/llm/resolution", s.taskLLMResolutionHandler)
 	mux.HandleFunc("POST /api/tasks/{id}/intents/{iid}/control", s.controlIntent)
 	mux.HandleFunc("POST /api/tasks/{id}/intents/{iid}/messages", s.sendWorkerMessage)
@@ -2930,6 +2949,9 @@ func parseActivitySession(sess string) (db.ActivitySessionFilter, bool) {
 		return db.ActivitySessionFilter{Main: true, MainSeg: &seg}, true
 	case sess == "plan":
 		return db.ActivitySessionFilter{Worker: "planner"}, true
+	case sess == "interrogator":
+		// 目标拷打是目标级复核会话（无 intent_id），按 worker 名单独成轨。
+		return db.ActivitySessionFilter{Worker: db.InterrogatorAgentKey}, true
 	case strings.HasPrefix(sess, "intent:"):
 		id, err := strconv.ParseInt(strings.TrimPrefix(sess, "intent:"), 10, 64)
 		if err != nil {
@@ -3557,6 +3579,9 @@ func (s *Server) settingsPayload() map[string]any {
 		// 实验功能:noa 模型驱动上下文压缩(默认关)。开启后平台接入的四类 agent 由 noa
 		// 接管上下文压缩,取代内置 compaction;每 run 读一次,对之后启动的 run 生效。
 		"noa_compaction": s.m.NoaCompactionEnabled(),
+		// 拷打次数：目标被标 met 后由后台拷打者复核几轮（0=关闭，默认 1，上限 5）。
+		// 任务详情页可用同名覆盖值（tasks.interrogation_rounds），这里是全局默认。
+		"interrogation_rounds": s.interrogationRoundsGlobal(),
 		// 漏洞 IM 推送的全局项。渠道本身是独立资源，走 /api/notify/* 管理；
 		// 这里只放「作用于全部渠道」的三项。
 		"notify_enabled":             s.m.pg.GetBool(settingNotifyEnabled, true),
@@ -3640,6 +3665,9 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		ConstraintsInjectWorker  *bool `json:"constraints_inject_worker"`
 		// 实验功能:noa 上下文压缩开关(默认关);每 run 读,对之后启动的 run 生效,无需重建 agent。
 		NoaCompaction *bool `json:"noa_compaction"`
+		// 拷打次数（全局默认）：0=关闭，1..5=每个目标最多被拷打几轮。即时生效——
+		// 每轮拷打都现读一次，不需要重建 agent。
+		InterrogationRounds *int `json:"interrogation_rounds"`
 		// 漏洞 IM 推送的全局项。三者都由投递引擎每轮读一次，改完即时生效，
 		// 不需要重建 agent 或重启。
 		NotifyEnabled    *bool   `json:"notify_enabled"`
@@ -3696,6 +3724,19 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := s.m.pg.SetSetting(settingNotifyDigestMinutes, strconv.Itoa(*req.NotifyDigestMins)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.InterrogationRounds != nil {
+		v := *req.InterrogationRounds
+		if v < 0 || v > db.MaxInterrogationRounds {
+			writeErr(w, 400, fmt.Sprintf("拷打次数需在 0 到 %d 之间（0=关闭）", db.MaxInterrogationRounds))
+			return
+		}
+		// 写 settings 而不是内存字段：它是「下一轮拷打现读」的配置，落库即可生效，
+		// 无需重建 agent、也不影响正在跑的任务。
+		if err := s.m.pg.SetSetting(settingInterrogationRounds, strconv.Itoa(v)); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}

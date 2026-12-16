@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -89,6 +90,11 @@ func Run(ctx context.Context, srcRoot string, opt Options) (*Result, error) {
 	for _, ex := range opt.Exclude {
 		args = append(args, "--exclude", ex)
 	}
+	// .env files are dotfiles and semgrep skips them outright (and 1.189 has no --hidden
+	// flag). A repository whose only credential is in .env therefore scans clean, and
+	// the agent is never told the secret was outside the surface. Name them explicitly
+	// as extra targets; the generic rules' path filters still decide what is eligible.
+	args = append(args, hiddenEnvTargets(srcRoot)...)
 	args = append(args, srcRoot)
 
 	runCtx, cancel := context.WithTimeout(ctx, opt.Timeout)
@@ -165,6 +171,48 @@ func Run(ctx context.Context, srcRoot string, opt Options) (*Result, error) {
 //
 // These are warnings, not failures: the scan really did succeed, it just may have seen
 // a smaller tree than the auditor assumes. The evidence tree is never modified.
+// hiddenEnvTargets returns absolute paths of `.env` / `.env.*` files under srcRoot.
+//
+// Semgrep does not scan dotfiles, so `.env` — where credentials most often live — is
+// invisible to the rules unless passed as an explicit target. Templates (.env.example
+// etc.) are skipped: they exist to hold placeholders, and the rules exclude them too.
+// The walk skips the same generated directories as the scan so a 100k-file
+// node_modules never turns this into a timeout of its own.
+func hiddenEnvTargets(srcRoot string) []string {
+	skipDirs := map[string]bool{
+		".git": true, "node_modules": true, "vendor": true, "dist": true, "build": true,
+		"target": true, "out": true, ".next": true, "__pycache__": true,
+		".venv": true, "venv": true,
+	}
+	var out []string
+	_ = filepath.WalkDir(srcRoot, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if p != srcRoot && skipDirs[d.Name()] {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		name := d.Name()
+		if name != ".env" && !strings.HasPrefix(name, ".env.") {
+			return nil
+		}
+		lower := strings.ToLower(name)
+		if strings.HasSuffix(lower, ".example") || strings.HasSuffix(lower, ".sample") ||
+			strings.HasSuffix(lower, ".template") || strings.HasSuffix(lower, ".dist") {
+			return nil
+		}
+		if d.Type().IsRegular() {
+			out = append(out, p)
+		}
+		return nil
+	})
+	sort.Strings(out)
+	return out
+}
+
 func scanSurfaceWarnings(srcRoot string) []string {
 	var out []string
 	if fi, err := os.Stat(filepath.Join(srcRoot, ".semgrepignore")); err == nil && !fi.IsDir() {

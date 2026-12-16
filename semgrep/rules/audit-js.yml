@@ -29,11 +29,16 @@ rules:
           - pattern: $REQ.body
           - pattern: $REQ.body.$P
           - pattern: $REQ.body[$P]
+          - pattern: $REQ.params
           - pattern: $REQ.params.$P
           - pattern: $REQ.params[$P]
+          - pattern: $REQ.headers
           - pattern: $REQ.headers.$P
           - pattern: $REQ.headers[$P]
+          - pattern: $REQ.cookies
           - pattern: $REQ.cookies.$P
+          - pattern: $REQ.cookies[$P]
+          - pattern: $REQ.files
           - pattern: $REQ.files.$P
     pattern-sinks:
       - pattern-either:
@@ -71,14 +76,22 @@ rules:
     mode: taint
     pattern-sources:
       - pattern-either:
+          - pattern: $REQ.query
           - pattern: $REQ.query.$P
           - pattern: $REQ.query[$P]
+          - pattern: $REQ.body
           - pattern: $REQ.body.$P
           - pattern: $REQ.body[$P]
+          - pattern: $REQ.params
           - pattern: $REQ.params.$P
           - pattern: $REQ.params[$P]
+          - pattern: $REQ.headers
+          - pattern: $REQ.headers.$P
           - pattern: $REQ.headers[$P]
+          - pattern: $REQ.cookies
+          - pattern: $REQ.cookies.$P
           - pattern: $REQ.cookies[$P]
+          - pattern: $REQ.files
           - pattern: $REQ.files.$P
     pattern-sinks:
       - patterns:
@@ -119,14 +132,22 @@ rules:
     mode: taint
     pattern-sources:
       - pattern-either:
+          - pattern: $REQ.query
           - pattern: $REQ.query.$P
           - pattern: $REQ.query[$P]
+          - pattern: $REQ.body
           - pattern: $REQ.body.$P
           - pattern: $REQ.body[$P]
+          - pattern: $REQ.params
           - pattern: $REQ.params.$P
           - pattern: $REQ.params[$P]
+          - pattern: $REQ.headers
+          - pattern: $REQ.headers.$P
           - pattern: $REQ.headers[$P]
+          - pattern: $REQ.cookies
+          - pattern: $REQ.cookies.$P
           - pattern: $REQ.cookies[$P]
+          - pattern: $REQ.files
           - pattern: $REQ.files.$P
     pattern-sinks:
       - patterns:
@@ -171,13 +192,23 @@ rules:
     mode: taint
     pattern-sources:
       - pattern-either:
+          - pattern: $REQ.query
           - pattern: $REQ.query.$P
           - pattern: $REQ.query[$P]
+          - pattern: $REQ.body
           - pattern: $REQ.body.$P
           - pattern: $REQ.body[$P]
+          - pattern: $REQ.params
           - pattern: $REQ.params.$P
           - pattern: $REQ.params[$P]
+          - pattern: $REQ.headers
+          - pattern: $REQ.headers.$P
           - pattern: $REQ.headers[$P]
+          - pattern: $REQ.cookies
+          - pattern: $REQ.cookies.$P
+          - pattern: $REQ.cookies[$P]
+          - pattern: $REQ.files
+          - pattern: $REQ.files.$P
     pattern-sinks:
       - patterns:
           - pattern-either:
@@ -185,11 +216,18 @@ rules:
               - pattern: axios.post($SINK, ...)
               - pattern: axios.put($SINK, ...)
               - pattern: axios.delete($SINK, ...)
+              - pattern: $AXIOS.get($SINK, ...)
+              - pattern: $AXIOS.post($SINK, ...)
+              - pattern: $AXIOS.put($SINK, ...)
+              - pattern: $AXIOS.delete($SINK, ...)
               - pattern: "axios.request({ ..., url: $SINK, ... })"
+              - pattern: "axios({ ..., url: $SINK, ... })"
+              - pattern: "$AXIOS({ ..., url: $SINK, ... })"
               - pattern: fetch($SINK, ...)
               - pattern: http.get($SINK, ...)
               - pattern: https.get($SINK, ...)
               - pattern: request($SINK, ...)
+              - pattern: superagent.get($SINK, ...)
               - pattern: got($SINK, ...)
           - focus-metavariable: $SINK
     pattern-sanitizers:
@@ -215,13 +253,23 @@ rules:
     mode: taint
     pattern-sources:
       - pattern-either:
+          - pattern: $REQ.query
           - pattern: $REQ.query.$P
           - pattern: $REQ.query[$P]
+          - pattern: $REQ.body
           - pattern: $REQ.body.$P
           - pattern: $REQ.body[$P]
+          - pattern: $REQ.params
           - pattern: $REQ.params.$P
           - pattern: $REQ.params[$P]
+          - pattern: $REQ.headers
+          - pattern: $REQ.headers.$P
           - pattern: $REQ.headers[$P]
+          - pattern: $REQ.cookies
+          - pattern: $REQ.cookies.$P
+          - pattern: $REQ.cookies[$P]
+          - pattern: $REQ.files
+          - pattern: $REQ.files.$P
     pattern-sinks:
       - pattern-either:
           - pattern: $RES.send(...)
@@ -260,12 +308,23 @@ rules:
     mode: taint
     pattern-sources:
       - pattern-either:
+          - pattern: $REQ.query
           - pattern: $REQ.query.$P
           - pattern: $REQ.query[$P]
+          - pattern: $REQ.body
           - pattern: $REQ.body.$P
           - pattern: $REQ.body[$P]
+          - pattern: $REQ.params
           - pattern: $REQ.params.$P
           - pattern: $REQ.params[$P]
+          - pattern: $REQ.headers
+          - pattern: $REQ.headers.$P
+          - pattern: $REQ.headers[$P]
+          - pattern: $REQ.cookies
+          - pattern: $REQ.cookies.$P
+          - pattern: $REQ.cookies[$P]
+          - pattern: $REQ.files
+          - pattern: $REQ.files.$P
     pattern-sinks:
       - patterns:
           - pattern-either:
@@ -297,10 +356,22 @@ rules:
     pattern-sources:
       - pattern-either:
           - pattern: $REQ.query
-          - pattern: $REQ.body
-          - pattern: $REQ.params.$P
+          - pattern: $REQ.query.$P
           - pattern: $REQ.query[$P]
+          - pattern: $REQ.body
+          - pattern: $REQ.body.$P
           - pattern: $REQ.body[$P]
+          - pattern: $REQ.params
+          - pattern: $REQ.params.$P
+          - pattern: $REQ.params[$P]
+          - pattern: $REQ.headers
+          - pattern: $REQ.headers.$P
+          - pattern: $REQ.headers[$P]
+          - pattern: $REQ.cookies
+          - pattern: $REQ.cookies.$P
+          - pattern: $REQ.cookies[$P]
+          - pattern: $REQ.files
+          - pattern: $REQ.files.$P
     pattern-sinks:
       - patterns:
           - pattern-either:
@@ -338,10 +409,23 @@ rules:
     mode: taint
     pattern-sources:
       - pattern-either:
-          - pattern: $REQ.body
-          - pattern: $REQ.body.$P
           - pattern: $REQ.query
           - pattern: $REQ.query.$P
+          - pattern: $REQ.query[$P]
+          - pattern: $REQ.body
+          - pattern: $REQ.body.$P
+          - pattern: $REQ.body[$P]
+          - pattern: $REQ.params
+          - pattern: $REQ.params.$P
+          - pattern: $REQ.params[$P]
+          - pattern: $REQ.headers
+          - pattern: $REQ.headers.$P
+          - pattern: $REQ.headers[$P]
+          - pattern: $REQ.cookies
+          - pattern: $REQ.cookies.$P
+          - pattern: $REQ.cookies[$P]
+          - pattern: $REQ.files
+          - pattern: $REQ.files.$P
     pattern-sinks:
       - patterns:
           - pattern-either:
@@ -372,12 +456,23 @@ rules:
     mode: taint
     pattern-sources:
       - pattern-either:
+          - pattern: $REQ.query
           - pattern: $REQ.query.$P
           - pattern: $REQ.query[$P]
+          - pattern: $REQ.body
           - pattern: $REQ.body.$P
           - pattern: $REQ.body[$P]
+          - pattern: $REQ.params
           - pattern: $REQ.params.$P
           - pattern: $REQ.params[$P]
+          - pattern: $REQ.headers
+          - pattern: $REQ.headers.$P
+          - pattern: $REQ.headers[$P]
+          - pattern: $REQ.cookies
+          - pattern: $REQ.cookies.$P
+          - pattern: $REQ.cookies[$P]
+          - pattern: $REQ.files
+          - pattern: $REQ.files.$P
     pattern-sinks:
       - patterns:
           - pattern-either:

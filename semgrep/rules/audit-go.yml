@@ -45,6 +45,18 @@ rules:
           - pattern: $C.GetHeader(...)
           - pattern: $C.GetRawData()
           - pattern: chi.URLParam(...)
+      # gin 的 c.Query 是最常用入口，但不能写成无约束的 $C.Query(...)：那会连
+      # db.Query(sql) 一起当源，占位符安全写法也报。用 pattern-inside 把 $C 钉在
+      # gin.Context 形参上；函数与带接收者的方法两种写法都要。SQL 规则里
+      # c.Query("k") 与 sink 同形，靠 focus-metavariable 避免自命中。
+      - patterns:
+          - pattern-inside: |
+              func $F(..., $C *gin.Context, ...) { ... }
+          - pattern: $C.Query(...)
+      - patterns:
+          - pattern-inside: |
+              func ($RECV $RT) $F(..., $C *gin.Context, ...) { ... }
+          - pattern: $C.Query(...)
     pattern-sinks:
       - pattern-either:
           - pattern: exec.Command(...)
@@ -80,14 +92,34 @@ rules:
           - pattern: $R.PostFormValue(...)
           - pattern: $R.PostForm[$K]
           - pattern: $R.Form[$K]
+          - pattern: $R.MultipartForm
+          - pattern: $R.FormFile(...)
           - pattern: $R.URL.Path
+          - pattern: $R.URL.RawQuery
           - pattern: $R.Header.Get(...)
+          - pattern: $R.Cookie(...)
           - pattern: $C.Param(...)
           - pattern: $C.PostForm(...)
           - pattern: $C.DefaultQuery(...)
           - pattern: $C.GetQuery(...)
+          - pattern: $C.QueryArray(...)
+          - pattern: $C.QueryMap(...)
           - pattern: $C.QueryParam(...)
+          - pattern: $C.GetHeader(...)
+          - pattern: $C.GetRawData()
           - pattern: chi.URLParam(...)
+      # gin 的 c.Query 是最常用入口，但不能写成无约束的 $C.Query(...)：那会连
+      # db.Query(sql) 一起当源，占位符安全写法也报。用 pattern-inside 把 $C 钉在
+      # gin.Context 形参上；函数与带接收者的方法两种写法都要。SQL 规则里
+      # c.Query("k") 与 sink 同形，靠 focus-metavariable 避免自命中。
+      - patterns:
+          - pattern-inside: |
+              func $F(..., $C *gin.Context, ...) { ... }
+          - pattern: $C.Query(...)
+      - patterns:
+          - pattern-inside: |
+              func ($RECV $RT) $F(..., $C *gin.Context, ...) { ... }
+          - pattern: $C.Query(...)
     pattern-sinks:
       - patterns:
           - pattern-either:
@@ -95,10 +127,27 @@ rules:
               - pattern: $DB.QueryRow($SINK, ...)
               - pattern: $DB.Exec($SINK, ...)
               - pattern: $DB.QueryContext($CTX, $SINK, ...)
+              - pattern: $DB.QueryRowContext($CTX, $SINK, ...)
               - pattern: $DB.ExecContext($CTX, $SINK, ...)
+              - pattern: $DB.Queryx($SINK, ...)
+              - pattern: $DB.QueryRowx($SINK, ...)
+              - pattern: $DB.Select($DEST, $SINK, ...)
+              - pattern: $DB.Get($DEST, $SINK, ...)
               - pattern: $DB.Raw($SINK, ...)
+              - pattern: $GORM.Raw($SINK, ...)
+              - pattern: $GORM.Exec($SINK, ...)
               - pattern: $GORM.Where($SINK, ...)
               - pattern: $GORM.Order($SINK)
+          # gin 的 c.Query("k") 与 $DB.Query($SINK, ...) 同形，且它本身是源：
+          # 不排掉的话每一处 c.Query("k") 都会自命中成 SQL 注入。$DB 与正模式
+          # 绑定同一接收者，只排除"接收者相同且第一参是纯字面量"的调用；
+          # 语句是拼接表达式（真正要报的写法）不受影响。
+          - pattern-not:
+              patterns:
+                - pattern: $DB.Query($A)
+                - metavariable-regex:
+                    metavariable: $A
+                    regex: '^"[^"+]*"$'
           - focus-metavariable: $SINK
     pattern-sanitizers:
       - pattern-either:
@@ -134,12 +183,31 @@ rules:
           - pattern: $R.MultipartForm
           - pattern: $R.FormFile(...)
           - pattern: $R.URL.Path
+          - pattern: $R.URL.RawQuery
           - pattern: $R.Header.Get(...)
+          - pattern: $R.Cookie(...)
           - pattern: $C.Param(...)
           - pattern: $C.PostForm(...)
+          - pattern: $C.DefaultQuery(...)
           - pattern: $C.GetQuery(...)
+          - pattern: $C.QueryArray(...)
+          - pattern: $C.QueryMap(...)
           - pattern: $C.QueryParam(...)
+          - pattern: $C.GetHeader(...)
+          - pattern: $C.GetRawData()
           - pattern: chi.URLParam(...)
+      # gin 的 c.Query 是最常用入口，但不能写成无约束的 $C.Query(...)：那会连
+      # db.Query(sql) 一起当源，占位符安全写法也报。用 pattern-inside 把 $C 钉在
+      # gin.Context 形参上；函数与带接收者的方法两种写法都要。SQL 规则里
+      # c.Query("k") 与 sink 同形，靠 focus-metavariable 避免自命中。
+      - patterns:
+          - pattern-inside: |
+              func $F(..., $C *gin.Context, ...) { ... }
+          - pattern: $C.Query(...)
+      - patterns:
+          - pattern-inside: |
+              func ($RECV $RT) $F(..., $C *gin.Context, ...) { ... }
+          - pattern: $C.Query(...)
     pattern-sinks:
       - patterns:
           - pattern-either:
@@ -187,13 +255,34 @@ rules:
           - pattern: $R.PostFormValue(...)
           - pattern: $R.PostForm[$K]
           - pattern: $R.Form[$K]
+          - pattern: $R.MultipartForm
+          - pattern: $R.FormFile(...)
           - pattern: $R.URL.Path
+          - pattern: $R.URL.RawQuery
           - pattern: $R.Header.Get(...)
+          - pattern: $R.Cookie(...)
           - pattern: $C.Param(...)
           - pattern: $C.PostForm(...)
+          - pattern: $C.DefaultQuery(...)
           - pattern: $C.GetQuery(...)
+          - pattern: $C.QueryArray(...)
+          - pattern: $C.QueryMap(...)
           - pattern: $C.QueryParam(...)
+          - pattern: $C.GetHeader(...)
+          - pattern: $C.GetRawData()
           - pattern: chi.URLParam(...)
+      # gin 的 c.Query 是最常用入口，但不能写成无约束的 $C.Query(...)：那会连
+      # db.Query(sql) 一起当源，占位符安全写法也报。用 pattern-inside 把 $C 钉在
+      # gin.Context 形参上；函数与带接收者的方法两种写法都要。SQL 规则里
+      # c.Query("k") 与 sink 同形，靠 focus-metavariable 避免自命中。
+      - patterns:
+          - pattern-inside: |
+              func $F(..., $C *gin.Context, ...) { ... }
+          - pattern: $C.Query(...)
+      - patterns:
+          - pattern-inside: |
+              func ($RECV $RT) $F(..., $C *gin.Context, ...) { ... }
+          - pattern: $C.Query(...)
     pattern-sinks:
       - patterns:
           - pattern-either:
@@ -260,13 +349,34 @@ rules:
           - pattern: $R.PostFormValue(...)
           - pattern: $R.PostForm[$K]
           - pattern: $R.Form[$K]
+          - pattern: $R.MultipartForm
+          - pattern: $R.FormFile(...)
           - pattern: $R.URL.Path
+          - pattern: $R.URL.RawQuery
           - pattern: $R.Header.Get(...)
+          - pattern: $R.Cookie(...)
           - pattern: $C.Param(...)
           - pattern: $C.PostForm(...)
+          - pattern: $C.DefaultQuery(...)
           - pattern: $C.GetQuery(...)
+          - pattern: $C.QueryArray(...)
+          - pattern: $C.QueryMap(...)
           - pattern: $C.QueryParam(...)
+          - pattern: $C.GetHeader(...)
+          - pattern: $C.GetRawData()
           - pattern: chi.URLParam(...)
+      # gin 的 c.Query 是最常用入口，但不能写成无约束的 $C.Query(...)：那会连
+      # db.Query(sql) 一起当源，占位符安全写法也报。用 pattern-inside 把 $C 钉在
+      # gin.Context 形参上；函数与带接收者的方法两种写法都要。SQL 规则里
+      # c.Query("k") 与 sink 同形，靠 focus-metavariable 避免自命中。
+      - patterns:
+          - pattern-inside: |
+              func $F(..., $C *gin.Context, ...) { ... }
+          - pattern: $C.Query(...)
+      - patterns:
+          - pattern-inside: |
+              func ($RECV $RT) $F(..., $C *gin.Context, ...) { ... }
+          - pattern: $C.Query(...)
     pattern-sinks:
       - patterns:
           - pattern-either:
@@ -304,12 +414,34 @@ rules:
           - pattern: $R.PostFormValue(...)
           - pattern: $R.PostForm[$K]
           - pattern: $R.Form[$K]
+          - pattern: $R.MultipartForm
+          - pattern: $R.FormFile(...)
+          - pattern: $R.URL.Path
+          - pattern: $R.URL.RawQuery
           - pattern: $R.Header.Get(...)
+          - pattern: $R.Cookie(...)
           - pattern: $C.Param(...)
           - pattern: $C.PostForm(...)
+          - pattern: $C.DefaultQuery(...)
           - pattern: $C.GetQuery(...)
+          - pattern: $C.QueryArray(...)
+          - pattern: $C.QueryMap(...)
           - pattern: $C.QueryParam(...)
+          - pattern: $C.GetHeader(...)
+          - pattern: $C.GetRawData()
           - pattern: chi.URLParam(...)
+      # gin 的 c.Query 是最常用入口，但不能写成无约束的 $C.Query(...)：那会连
+      # db.Query(sql) 一起当源，占位符安全写法也报。用 pattern-inside 把 $C 钉在
+      # gin.Context 形参上；函数与带接收者的方法两种写法都要。SQL 规则里
+      # c.Query("k") 与 sink 同形，靠 focus-metavariable 避免自命中。
+      - patterns:
+          - pattern-inside: |
+              func $F(..., $C *gin.Context, ...) { ... }
+          - pattern: $C.Query(...)
+      - patterns:
+          - pattern-inside: |
+              func ($RECV $RT) $F(..., $C *gin.Context, ...) { ... }
+          - pattern: $C.Query(...)
     pattern-sinks:
       - patterns:
           - pattern: http.Redirect($W, $R, $SINK, ...)

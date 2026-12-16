@@ -141,3 +141,18 @@ class Demo
         move_uploaded_file($_FILES['f']['tmp_name'], "/var/www/up/" . $_FILES['f']['name']);
     }
 }
+
+class WpDemo
+{
+    public function wpdbReachable($wpdb)
+    {
+        // ruleid: audit.php.sql-taint
+        $wpdb->get_results("SELECT * FROM t WHERE id = " . $_GET['id']);
+    }
+
+    public function wpdbSafe($wpdb)
+    {
+        // ok: audit.php.sql-taint
+        $wpdb->get_results("SELECT * FROM t WHERE id = 1");
+    }
+}

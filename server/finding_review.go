@@ -280,6 +280,18 @@ const settingReviewerPromptHash = "finding_reviewer_prompt_hash"
 //     自上次系统写入后没人改过，可以安全升级；
 //   - 其余情况（用户编辑过）→ 一个字都不动。
 func ensureReviewPrompt(tx *sql.Tx, agentID int64, knownHash string) (string, error) {
+	return ensureBuiltinPrompt(tx, agentID, agent.FindingReviewerDefaultPrompt, knownHash)
+}
+
+// ensureBuiltinPrompt 是内置提示词的通用维护逻辑（finding_reviewer / interrogator 共用）：
+//   - 没有 current_prompt_id → 写入默认正文；
+//   - 正文已等于内置默认值 → 什么都不做；
+//   - updated_by='system' 且（没有记录过哈希，或当前正文的哈希与记录一致）→ 说明这行
+//     自上次系统写入后没人改过，可以安全升级；
+//   - 其余情况（用户编辑过）→ 一个字都不动。
+//
+// 返回本次应记录的系统正文哈希（调用方写回 settings）。
+func ensureBuiltinPrompt(tx *sql.Tx, agentID int64, tmpl, knownHash string) (string, error) {
 	if agentID <= 0 {
 		return knownHash, nil
 	}
@@ -291,13 +303,13 @@ func ensureReviewPrompt(tx *sql.Tx, agentID int64, knownHash string) (string, er
 VALUES ($1, COALESCE((SELECT max(version) FROM agent_prompts WHERE agent_id=$1), 0) + 1, $2, $3, 'system') RETURNING id`
 	if current == nil {
 		var pid int64
-		if err := tx.QueryRow(insert, agentID, agent.FindingReviewerDefaultPrompt, "内置默认").Scan(&pid); err != nil {
+		if err := tx.QueryRow(insert, agentID, tmpl, "内置默认").Scan(&pid); err != nil {
 			return knownHash, err
 		}
 		if _, err := tx.Exec(`UPDATE agents SET current_prompt_id=$1 WHERE id=$2`, pid, agentID); err != nil {
 			return knownHash, err
 		}
-		return reviewPromptHash(), nil
+		return hashPrompt(tmpl), nil
 	}
 	var text string
 	var by sql.NullString
@@ -308,8 +320,8 @@ VALUES ($1, COALESCE((SELECT max(version) FROM agent_prompts WHERE agent_id=$1),
 	if err != nil {
 		return knownHash, err
 	}
-	if text == agent.FindingReviewerDefaultPrompt {
-		return reviewPromptHash(), nil
+	if text == tmpl {
+		return hashPrompt(tmpl), nil
 	}
 	if by.String != "system" {
 		return knownHash, nil // 用户改过，保留
@@ -318,13 +330,13 @@ VALUES ($1, COALESCE((SELECT max(version) FROM agent_prompts WHERE agent_id=$1),
 		return knownHash, nil // 系统写过之后又被人改过，只是 updated_by 没跟着变
 	}
 	var pid int64
-	if err := tx.QueryRow(insert, agentID, agent.FindingReviewerDefaultPrompt, "升级为黑盒复核版").Scan(&pid); err != nil {
+	if err := tx.QueryRow(insert, agentID, tmpl, "升级为最新内置版").Scan(&pid); err != nil {
 		return knownHash, err
 	}
 	if _, err := tx.Exec(`UPDATE agents SET current_prompt_id=$1 WHERE id=$2`, pid, agentID); err != nil {
 		return knownHash, err
 	}
-	return reviewPromptHash(), nil
+	return hashPrompt(tmpl), nil
 }
 
 func hashPrompt(s string) string {

@@ -41,11 +41,63 @@ rules:
         - "*/test/*"
         - "*/tests/*"
         - "*/__tests__/*"
+        - "**/fixtures/**"
+        - "**/__mocks__/**"
+        - "**/mock/**"
+        - "**/mocks/**"
         - "*.min.js"
         - "*.lock"
     patterns:
-      - pattern-regex: (?i)(password|passwd|pwd|secret|access[_-]?key|private[_-]?key|api[_-]?key|app[_-]?secret|token)\s*[:=]\s*["'][^"'\s]{8,}["']
-      - pattern-not-regex: (?i)(password|passwd|pwd|secret|access[_-]?key|private[_-]?key|api[_-]?key|app[_-]?secret|token)\s*[:=]\s*["'](\$\{|\{\{|<|%|\*{3,}|x{3,}|changeme|placeholder|example|sample|dummy|fake|mock|test|your[_-]?|todo|none|null|true|false)
+      # 键名要求前面是行首/非字母（或 _ . - 分隔符）：DB_PASSWORD、spring.datasource.password、
+      # secret_key、client_secret 都要中，bypass / tokenizer / authorization 不能中。
+      # 旧正则漏掉 secret_key / DB_PASS / client_secret（secret 后面还必须紧跟 : 或 =）。
+      - pattern-regex: (?im)(?:^|[^A-Za-z\r\n])(?:password|passwd|pwd|pass|secret(?:[_-]?key)?|client[_-]?secret|access[_-]?key|private[_-]?key|api[_-]?key|auth[_-]?(?:key|token)|token|credential)s?\s*[:=]\s*["'][^"'\s]{8,}["']
+      - pattern-not-regex: (?im)(?:^|[^A-Za-z\r\n])(?:password|passwd|pwd|pass|secret(?:[_-]?key)?|client[_-]?secret|access[_-]?key|private[_-]?key|api[_-]?key|auth[_-]?(?:key|token)|token|credential)s?\s*[:=]\s*["'](\$\{|\{\{|<|%|\*{3,}|x{3,}|changeme|placeholder|example|sample|dummy|fake|mock|test|your[_-]?|todo|none|null|true|false)
+
+  # 配置文件里未加引号的值：application.yml / .properties / .ini / .conf 的真实写法
+  # 几乎都不带引号（password: hunter2、db.password=xxx），上面那条引号正则完全看不到。
+  # 单独的规则 + 只收配置扩展名：同样的裸值在代码里（password = get_pwd()）不是凭证。
+  - id: audit.generic.hardcoded-secret-config
+    languages: [generic]
+    severity: WARNING
+    message: 配置文件中出现未加引号的疑似硬编码凭证
+    metadata:
+      category: security
+      subcategory: secret
+      confidence: HIGH
+      impact: 凭证泄露，可直接接管外部服务
+      audit-hint: >-
+        先判真假：占位符（${VAR} / {{ }} / < > / %s）、changeme/example/your_ 等
+        一律误报，已排除。裸值里若是环境变量名、文件路径、布尔或数字开关也判误报。
+        确认为有效口令/密钥时按凭证泄露登记，写明它对应的服务与轮换方式。
+    paths:
+      include:
+        - "*.yml"
+        - "*.yaml"
+        - "*.properties"
+        - "*.ini"
+        - "*.conf"
+        - "*.cfg"
+        - "*.env"
+        - "*.toml"
+        - "*.tfvars"
+      exclude:
+        - "*/node_modules/*"
+        - "*/vendor/*"
+        - "*/test/*"
+        - "*/tests/*"
+        - "*/__tests__/*"
+        - "**/fixtures/**"
+        - "**/__mocks__/**"
+        - "**/mock/**"
+        - "**/mocks/**"
+        - "*.example"
+        - "*.sample"
+        - "*.template"
+        - "*.dist"
+    patterns:
+      - pattern-regex: (?im)^[ \t]*(?:[\w.-]*[_.-])?(?:password|passwd|pwd|pass|secret(?:[_-]?key)?|client[_-]?secret|access[_-]?key|private[_-]?key|api[_-]?key|auth[_-]?(?:key|token)|token|credential)s?[ \t]*[:=][ \t]*(?!["'])[^\s"'#]{8,}[ \t]*$
+      - pattern-not-regex: (?i)[:=][ \t]*(\$\{|\{\{|<|%|\*{3,}|x{3,}|changeme|placeholder|example|sample|dummy|fake|mock|test|your[_-]?|todo|none|null|true|false|\{\s*$) 
 
   # 私钥与 AWS 访问密钥：命中即几乎无争议，且当前 generic 规则抓不到（PEM 里没有
   # password= 这样的键值，AKIA... 也不带 token 字样）。两条都排除测试夹具目录。
@@ -69,6 +121,10 @@ rules:
         - "*/test/*"
         - "*/tests/*"
         - "*/__tests__/*"
+        - "**/fixtures/**"
+        - "**/__mocks__/**"
+        - "**/mock/**"
+        - "**/mocks/**"
         - "*_test.go"
         - "*_test.py"
     patterns:
@@ -138,6 +194,10 @@ rules:
         - "*/test/*"
         - "*/tests/*"
         - "*/__tests__/*"
+        - "**/fixtures/**"
+        - "**/__mocks__/**"
+        - "**/mock/**"
+        - "**/mocks/**"
         - "*.min.js"
         - "*.lock"
     patterns:
@@ -199,6 +259,10 @@ rules:
         - "*/test/*"
         - "*/tests/*"
         - "*/__tests__/*"
+        - "**/fixtures/**"
+        - "**/__mocks__/**"
+        - "**/mock/**"
+        - "**/mocks/**"
         - "*.min.js"
         - "*.lock"
         - "*.example"

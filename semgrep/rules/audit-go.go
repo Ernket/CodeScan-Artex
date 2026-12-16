@@ -11,6 +11,7 @@ package fixture
 import (
 	"archive/zip"
 	"database/sql"
+	"github.com/gin-gonic/gin"
 	"html/template"
 	"net/http"
 	"os"
@@ -106,4 +107,32 @@ func redirectTainted(w http.ResponseWriter, r *http.Request) {
 func redirectSafe(w http.ResponseWriter, r *http.Request) {
 	// ok: audit.go.open-redirect-taint
 	http.Redirect(w, r, "/dashboard", http.StatusFound)
+}
+
+func ginQueryTainted(c *gin.Context) {
+	q := c.Query("q")
+	// ruleid: audit.go.path-traversal-taint
+	os.ReadFile(q)
+}
+
+func ginQuerySQL(c *gin.Context, db *sql.DB) {
+	// ruleid: audit.go.sql-taint
+	db.Query("select * from t where name = '" + c.Query("q") + "'")
+}
+
+func ginQuerySQLSafe(c *gin.Context, db *sql.DB) {
+	// ok: audit.go.sql-taint
+	_, _ = db.Query("select * from t where name = ?", c.Query("q"))
+}
+
+func ginQueryCommand(c *gin.Context) {
+	// ruleid: audit.go.command-taint
+	exec.Command("sh", "-c", c.Query("c"))
+}
+
+type handler struct{}
+
+func (h *handler) ginMethodQuery(c *gin.Context) {
+	// ruleid: audit.go.ssrf-taint
+	http.Get(c.Query("u"))
 }

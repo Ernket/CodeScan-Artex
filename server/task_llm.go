@@ -27,6 +27,9 @@ type taskAgentBundle struct {
 	pl             *agent.Planner
 	wk             *agent.Worker
 	main           *agent.MainAgent
+	// itg 是「拷打者」：目标被标 met 后由后台队列驱动的一次对抗式验收（见
+	// server/interrogation.go）。与 planner 共用 provider/态势，但没有任何写图工具。
+	itg *agent.Interrogator
 }
 
 type llmAuditProfile struct {
@@ -616,9 +619,31 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	main.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	main.SetWebSearch(s.webSearchFor("mainagent"))
 	main.SetSteerWork(s.engine.SteerWork) // steer_work：人对运行中 work 实时纠偏
+	// 拷打者：与 planner 同 provider、同出口、同压缩口径（它读的是同一份态势）；
+	// 轮数/时长单独给（拷打只该抽检，不该长跑）。
+	itg := agent.NewInterrogator(plannerRuntime, "task-router", s.m.dir, tx, plannerRuntime.CompactionWindow(), s.agentMaxTurns(db.InterrogatorAgentKey))
+	itg.SetCompactionWindowResolver(plannerRuntime.CompactionWindow)
+	itg.SetNonStreaming(plannerRuntime.nonStreaming)
+	itg.SetMaxTokens(plannerRuntime.maxTokens)
+	itg.SetNoaEnabled(s.m.NoaCompactionEnabled)
+	itg.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
+	itg.SetWebSearch(s.webSearchFor(db.InterrogatorAgentKey))
+	itg.SetConstraintInject(s.constraintInjectPlanner)
+	itg.SetMaxDuration(s.agentRunSeconds(db.InterrogatorAgentKey))
+	// prove_goal 盖章 → 入队拷打。只闭包 taskID（不用 *Task 指针）：bundle 会被缓存，
+	// 与 notifyTaskByID 同一理由——缓存的句柄可能指向已被替换的 Task 实例。
+	// retry=true 是「目标已 met 但上一轮没出结论」的重试请求，交给 retryInterrogation
+	// 按预算判断是否真的再入队（预算用尽时静默跳过，避免反复 prove 空转）。
+	pl.SetInterrogateGoal(func(goalID int64, retry bool) {
+		if retry {
+			s.retryInterrogation(t.ID, goalID)
+			return
+		}
+		s.enqueueInterrogation(t.ID, goalID)
+	})
 	bundle := &taskAgentBundle{
 		runtime: goalRuntime, plannerRuntime: plannerRuntime, workerRuntime: workerRuntime,
-		mainRuntime: mainRuntime, pl: pl, wk: wk, main: main,
+		mainRuntime: mainRuntime, pl: pl, wk: wk, main: main, itg: itg,
 	}
 	s.taskAgents[t.ID] = bundle
 	return bundle

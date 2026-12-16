@@ -110,7 +110,6 @@ func (s *Server) beginTaskDelete(taskID string) bool {
 // safely recover it without allowing work to escape an uncertain delete.
 func (s *Server) abortTaskDelete(taskID string) {
 	s.concMu.Lock()
-	defer s.concMu.Unlock()
 	keepPaused := true
 	if id, err := strconv.ParseInt(taskID, 10, 64); err == nil && s.m != nil && s.m.pg != nil {
 		if persisted, getErr := s.m.pg.GetTask(id); getErr == nil && persisted != nil {
@@ -128,6 +127,19 @@ func (s *Server) abortTaskDelete(taskID string) {
 		}
 	}
 	s.engine.AbortDelete(taskID, keepPaused)
+	var t *Task
+	if !keepPaused && s.m != nil {
+		t, _ = s.m.Task(taskID)
+	}
+	s.concMu.Unlock()
+	if t != nil {
+		// 删除屏障期间定时像暂停：已入队的拷打在 runInterrogation 里被跳过并保留
+		// pending 标记（keepPending），内存计数却已归零。删除被中止后若不补排，
+		// 这一轮就变成「DB pending=true 但没有任何作业」——done 闸门与收尾等待会
+		// 永远等一个不会出结论的轮次（死锁），且恢复 running 的路径不会再走
+		// startAdmittedTask 的 requeue。这里按 (task,goal) 去重补排一次。
+		s.requeuePendingInterrogations(t)
+	}
 }
 
 func (s *Server) pgDeleteTask(w http.ResponseWriter, r *http.Request) {

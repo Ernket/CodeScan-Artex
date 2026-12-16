@@ -1616,6 +1616,22 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     sortMockTasks();
     return structuredClone(task);
   }
+  if (seg[0] === "tasks" && seg.length === 3 && seg[2] === "interrogation" && m === "PUT") {
+    const task = mockTasks.find((item) => item.id === seg[1]);
+    if (!task) throw new Error("任务不存在");
+    // null / 缺省 = 清除任务级覆盖、跟随系统配置；0 = 本任务关闭；1..5 = 轮数。
+    const raw = b.interrogation_rounds;
+    const rounds = raw === null || raw === undefined ? null : Number(raw);
+    if (rounds !== null && (!Number.isInteger(rounds) || rounds < 0 || rounds > 5)) {
+      throw new Error("拷打次数需在 0 到 5 之间（0=关闭）");
+    }
+    task.interrogation_rounds = rounds;
+    return {
+      id: task.id,
+      interrogation_rounds: rounds,
+      interrogation_rounds_effective: rounds ?? D.settings.interrogation_rounds ?? 1,
+    };
+  }
   if (seg[0] === "tasks" && seg.length === 2 && m === "DELETE") {
     const id = seg[1];
     const numericTaskID = mockTaskAssetID(id);

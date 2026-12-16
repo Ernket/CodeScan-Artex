@@ -75,6 +75,9 @@ export const tasks: Task[] = [
     active_llm_profile_id: 1,
     llm_failover_state: "ready",
     source_task_ids: [],
+    // 本任务覆盖的拷打次数（null/缺省=跟随系统配置）。demo 给它 2 轮，好让详情页
+    // 同时能展示「本任务覆盖」与其它任务的「跟随系统」两种形态。
+    interrogation_rounds: 2,
     tokens: { input_tokens: 1284500, output_tokens: 96320, cache_read_tokens: 890400, cache_write_tokens: 132000 },
   },
   {
@@ -2750,6 +2753,65 @@ export const activity: Activity[] = [
     summary:
       "确认拿下。攻击路径：shop Fastjson RCE → DMZ 提权 → 内网 Jenkins 导出域凭据 → svc_deploy 属 Domain Admins → psexec DC01 SYSTEM → secretsdump 全域哈希。四个目标全部达成或推进中。",
   },
+
+  // 目标拷打（worker="interrogator"，目标级复核会话；无 intent_id）
+  { seq: 9001, worker: "interrogator", ts: T("2026-07-26T03:58:20Z"), kind: "round", summary: "第 1/1 轮拷打 · 目标 #g1" },
+  {
+    seq: 9002,
+    worker: "interrogator",
+    ts: T("2026-07-26T03:58:26Z"),
+    kind: "tool_use",
+    tool: "node_detail",
+    tool_use_id: "itg1",
+    summary: "node_detail #214",
+  },
+  {
+    seq: 9003,
+    worker: "interrogator",
+    ts: T("2026-07-26T03:58:27Z"),
+    kind: "tool_result",
+    tool: "node_detail",
+    tool_use_id: "itg1",
+    summary: "事实 #214：默认口令登录后台，影响 3 个接口",
+    detail: "默认口令登录后台，影响 3 个接口；证据位置 src/main/java/com/acme/admin/LoginController.java:88。",
+  },
+  {
+    seq: 9004,
+    worker: "interrogator",
+    ts: T("2026-07-26T03:58:31Z"),
+    kind: "tool_use",
+    tool: "Read",
+    tool_use_id: "itg2",
+    summary: "Read src/main/java/com/acme/admin/LoginController.java",
+  },
+  {
+    seq: 9005,
+    worker: "interrogator",
+    ts: T("2026-07-26T03:58:32Z"),
+    kind: "tool_result",
+    tool: "Read",
+    tool_use_id: "itg2",
+    summary: "88\tif (\"admin\".equals(user) && \"admin\".equals(pass)) { return token; }",
+  },
+  {
+    seq: 9006,
+    worker: "interrogator",
+    ts: T("2026-07-26T03:58:40Z"),
+    kind: "text",
+    summary: "目标 #g1 的四项验收里，三项有源码位置支撑；「无验证码」一项只有摘要、缺响应对比，按缺口处理。",
+  },
+  {
+    seq: 9007,
+    worker: "interrogator",
+    ts: T("2026-07-26T03:58:44Z"),
+    kind: "result",
+    summary: "拷打结论 · 目标 #g1：pass（完成度 100%）",
+    detail: "{\n  \"goal_id\": \"g1\",\n  \"verdict\": \"pass\",\n  \"completion\": 100,\n  \"runs\": 1\n}",
+    input_tokens: 42000,
+    output_tokens: 1800,
+    cache_read_tokens: 31000,
+    cache_write_tokens: 6000,
+  },
 ];
 
 export function activityForTask(): Activity[] {
@@ -2806,6 +2868,7 @@ export const tokenSessions: SessionTokenUsage[] = (() => {
     let session = "";
     if (item.worker === "mainagent") session = "main";
     else if (item.worker === "planner") session = "plan";
+    else if (item.worker === "interrogator") session = "interrogator";
     else if (item.intent_id) session = `intent:${item.intent_id}`;
     if (!session) continue;
     const current = totals.get(session) ?? {
@@ -3342,6 +3405,8 @@ export const settings: Settings = {
   llm_pool_enabled: true,
   llm_pool_bind_fallback: false,
   noa_compaction: false,
+  // 目标被标完成后的自动「拷打」轮数（0=关闭，1..5）。任务可用同名字段覆盖。
+  interrogation_rounds: 1,
 };
 
 // ── LLM 轮询（故障转移）──────────────────────────────────────────────────────

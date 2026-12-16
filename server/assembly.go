@@ -190,6 +190,14 @@ func seedPrompts(pg *db.DB) {
 	for key, tmpl := range seeds {
 		a, err := pg.GetAgentByKey(key)
 		if err != nil || a == nil {
+			// interrogator 的 agent 行由 seedInterrogator 建（它必须在 wireTools/
+			// seedOrchestrationTools 之后才能绑定工具），所以这一轮"查不到 agent"是
+			// 预期顺序，不是问题——它的提示词由那个 seeder 自己的 SeedPromptIfEmpty 播种。
+			// 之前这里打成 warning，每次启动都留一行"seed interrogator 跳过"，读起来像
+			// 拷打没有提示词。
+			if key == db.InterrogatorAgentKey {
+				continue
+			}
 			log.Printf("[prompts] seed %s 跳过: agent 不存在 (%v)", key, err)
 			continue
 		}

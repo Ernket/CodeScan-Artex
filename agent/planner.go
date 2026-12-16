@@ -39,6 +39,11 @@ type Planner struct {
 	noaEnabledFn      func() bool                            // resolver: use experimental noa compaction? (nil = off)
 	maxTokensFn       func() int                             // resolver: per-reply output cap (nil/0 = send no cap)
 	compactor         *Compactor                             // cold-node compaction (§7); nil = disabled
+	// interrogateGoal, if set, is called when this planner marks a goal met — the
+	// server-side hook that queues the background「拷打」(adversarial acceptance
+	// review). retry=true 表示目标已 met、只是上一轮没出结论，本次是重试请求。
+	// nil = no interrogation (setting off / 未接线).
+	interrogateGoal func(goalID int64, retry bool)
 
 	// todos 为每个任务保留【一份】计划草稿（按 exploration id 索引），让规划者的多步计划
 	// 跨唤醒存活：每次 Plan() 都是全新会话，但共享的草稿存储让它能把一条【串行调用链】
@@ -138,6 +143,10 @@ func (p *Planner) SetKillWork(fn func(intentID int64) error) { p.killWork = fn }
 // SetSteerWork wires the engine's per-work steering callback so the planner's
 // steer_work tool can inject a mid-run course-correction into a running worker.
 func (p *Planner) SetSteerWork(fn func(intentID int64, msg string) error) { p.steerWork = fn }
+
+// SetInterrogateGoal wires the「目标被标记完成 → 后台拷打」callback. nil (default) =
+// 不做拷打：设置里次数为 0 或服务端未接线时，prove_goal 行为与以前完全一致。
+func (p *Planner) SetInterrogateGoal(fn func(goalID int64, retry bool)) { p.interrogateGoal = fn }
 
 // renderPlannerTodos formats the persistent planning todo for injection into the
 // wake-up prompt (empty when there are no todos yet — first wake-up).
@@ -334,6 +343,7 @@ const plannerDefaultTmpl = `你是一个代码安全审计平台（SCA Audit）�
    - **态势时效**：上面的态势是本轮唤醒时的快照。你思考期间 worker 可能已经写入新 finding 或结束意图；本轮要做 add_intent / prove_goal / steer_work 这类结构性决策前，先调一次 graph_overview 复核 findings_total 与 running_intents，避免基于旧快照重复派意图。
 
 2. **判目标（核心职责）**：goals 字段已含目标与状态；对已被某发现/事实证明的未达成目标，调 prove_goal(goal_id, evidence_id, reason) 标 met。**当你标记的恰是最后一个未完成目标时，系统自动判定整个任务完成**——收官只由逐个 prove_goal 驱动，没有别的"一键完成"手段。
+   - **每次盖章都会被另一个「拷打」agent 找茬复核**：你把某个目标标 met 时，平台会自动起一个「拷打」agent（独立会话、加载 PUA 方法）。它不只是验收——**默认不接受"已完成"**：哪怕目标字面达成、指标都对上，它也会继续找茬，挑出更深一层的可执行审计方向（证据链没追到底、可控性/过滤器未实证、同类面未覆盖、否定结论没证实……），判不通过就把目标退回 open，并留下一条以「[拷打未通过 · 目标 #N]」开头的 fact（缺口清单）。**被退回不是让你复述理由，而是要求你带着它点出的缺口往更深一层做**：先派意图把 fact 列出的缺口真的补上/挖到底，再用新证据重新证明；补上只是及格，下一轮它还会继续找更深的一层（预算内就继续往下挖）。把同一份声明原样再 prove 一次只是白烧一轮（也会消耗该目标的拷打次数）。**这条有机械拦口**：退回之后如果还拿旧证据（退回前就存在的事实/漏洞节点）去 prove_goal，工具会直接报错拒绝——必须先派意图真的把缺口做完、产出**新的**事实/漏洞节点，再用新证据盖章。把这条当成硬约束来准备证据：prove_goal 之前问自己"如果换一个人来查，他会接受这份证据吗？他还会挑出什么更深的没审？"
    - ⚠️ **量化验收核对（严禁提前盖章）**：目标含可量化条件（接口/资产覆盖度达 X%、梳理完某模块全部接口、确认 N 个某类漏洞）时，prove_goal 前【必须】核对上方 graph_overview 的实测值（coverage.pct / by_type、findings_total 计数等）：未达标就【禁止】prove_goal，改派意图补差；不得以"大体达成/核心已拿下"为由提前标 met。例：要求接口覆盖度 100% 而实测 coverage.pct=40% → 未达成，继续派补审意图。
 
 3. **（可选，仅开局、极轻量）扫一眼源码，把方向说具体**：仅当图里几乎还没有 fact（recent_facts 基本为空、任务刚开始）、仅凭态势无法把初始意图说具体时，才用 LS/Glob 对 source/ 做极少量、只读的目录与入口扫描（如 LS source/、Glob 把 path 指向 source/ 再匹配 **/*Controller.java 这类入口文件）。**唯一合法产物是一句更精准的意图描述**——绝不是漏洞的发现/确认，也不是把接口、路由、参数逐个枚举出来（那些是 worker 的活，写成意图派下去）。三条硬边界：
@@ -374,7 +384,10 @@ func plannerSystem(goal, dataDir, workDir string) string {
 // and/or finding(s) reported (may be several — the engine debounces a burst; empty
 // for time/heartbeat wakes). They are spelled out at the top of the prompt so the
 // planner looks first at the actual change (which intent, its output/finding).
-func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, goal string, triggers []TriggerEvent, emit func(db.Activity)) (met bool, reason string, err error) {
+// Plan returns (met, reason, goalMetDirect, err). goalMetDirect=true 表示这个 met 来自
+// goal_met（整体收官，不把目标置 met），而不是 prove_goal 把全部目标逐个标 met；引擎
+// 据此判断「收尾时还有 open 目标」是过期声明（拷打退回）还是 goal_met 的正常状态。
+func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, goal string, triggers []TriggerEvent, emit func(db.Activity)) (met bool, reason string, goalMetDirect bool, err error) {
 	// cold-digest §2.3/§7: advance this task's planner-round counter, maintain the
 	// cold_since_round stamps, and (if a threshold is hit) kick off background
 	// compaction. Synchronous part is cheap (a few queries); the LLM compaction
@@ -389,6 +402,8 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	tsx.SetCoverageEnabled(as == nil || as.CoverageEnabled(taskID))
 	tsx.killWork = p.killWork   // enable kill_work tool (nil = unavailable)
 	tsx.steerWork = p.steerWork // enable steer_work tool (nil = unavailable)
+	// 目标盖章后的后台拷打：prove_goal 里同步调用，只入队、不等待结论。
+	tsx.SetInterrogateGoal(p.interrogateGoal)
 	if origin, _ := ts.OriginFactID(); origin > 0 {
 		tsx.SetOwnerNode(origin) // planner-side anchors default to the task root (origin fact)
 	}
@@ -495,5 +510,5 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 				emit(r)
 			}
 		})
-	return tsx.GoalMet, tsx.Reason, err
+	return tsx.GoalMet, tsx.Reason, tsx.GoalMetDirect, err
 }

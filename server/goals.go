@@ -202,14 +202,19 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 	if err := s.m.ApplyTaskAdmission(t.ID, lifecycle.Status, status, shouldQueue, mode, wasQueued); err != nil {
 		if !engineWasPaused && !wasPaused && !wasQueued {
 			s.engine.Resume(t)
+			// Pause 到失败之间可能有拷打被当作暂停跳过（keepPending 只留 DB 标记）；
+			// 这里撤掉临时暂停时补排一次，避免留下永远等不到结论的 pending。
+			s.requeuePendingInterrogations(t)
 		}
 		return false, err
 	}
-	if lifecycle.Status == "timeout" && status == "running" {
-		// ApplyTaskAdmission reset this timed-out run's persisted clock. Clear the
+	if wasTerminal && status == "running" {
+		// ApplyTaskAdmission reset this revived run's persisted clock. Clear the
 		// matching Engine gates before either parking it in FIFO or starting work;
-		// otherwise the old settling flag would make every worker skip forever.
-		s.engine.resetTimeoutRevival(t.ID)
+		// otherwise an old settling flag (e.g. a done task settled by the timeout
+		// coordinator, then revived by an interrogation reject) would make the
+		// planner and every worker skip forever while the task shows running.
+		s.engine.resetTerminalRevival(t.ID)
 	}
 	if shouldQueue {
 		if !wasQueued {
@@ -258,6 +263,10 @@ func (s *Server) startAdmittedTask(t *Task, mode string) {
 	}
 	s.engine.Run(s.ctx, t)
 	s.engine.Resume(t)
+	// 暂停期间「已盖章但还没结论」的拷打是跳过的（pending 标记留着）。恢复路径不只
+	// 有人工点「继续」，还有并发队列/LLM 恢复后的自动出队——两条路都在这里补排一次，
+	// 用 (task,goal) 去重，重复调用不会多跑一轮。漏了它，这次盖章就永远没有验收。
+	s.requeuePendingInterrogations(t)
 	// Run returns early for an already-started task. Explicitly ensure a timeout
 	// coordinator exists after resume; resetTimeoutRevival cleared the completed
 	// coordinator's marker and the next real call will stamp a fresh deadline.
@@ -284,6 +293,9 @@ func (s *Server) reconcileConcurrency() {
 				"任务当前无法解析可运行的 Planner/Worker LLM，已释放并发槽；配置恢复后按队列顺序继续"))
 			if err := s.m.EnqueueTask(task.ID, mode); err != nil {
 				s.engine.Resume(task)
+				// 上面 Pause 到入队失败之间被跳过的拷打（keepPending）要补排，
+				// 否则只剩 DB pending 标记、没有作业，done 闸门会永久拦住这个任务。
+				s.requeuePendingInterrogations(task)
 				log.Printf("[concurrency] task %s 因 LLM 不可用入队失败: %v", task.ID, err)
 				continue
 			}

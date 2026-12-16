@@ -82,6 +82,8 @@ rules:
           - pattern: $_REQUEST[...]
           - pattern: $_COOKIE
           - pattern: $_COOKIE[...]
+          - pattern: $_FILES
+          - pattern: $_FILES[...]
           - pattern: $_SERVER
           - pattern: $_SERVER[...]
     pattern-sinks:
@@ -89,11 +91,19 @@ rules:
           - pattern-either:
               - pattern: mysqli_query($C, $SINK, ...)
               - pattern: mysqli_multi_query($C, $SINK)
+              - pattern: mysqli_real_query($C, $SINK)
               - pattern: mysql_query($SINK, ...)
               - pattern: $X->query($SINK, ...)
+              - pattern: $X->multi_query($SINK)
               - pattern: $X->exec($SINK)
               - pattern: $X->prepare($SINK, ...)
               - pattern: mysqli_prepare($C, $SINK)
+              # WordPress 插件/主题是 PHP 审计的大头，wpdb 的四个取数方法
+              # 直接收整条 SQL 字符串，不走 $wpdb->query 的命名。
+              - pattern: $WP->get_results($SINK, ...)
+              - pattern: $WP->get_row($SINK, ...)
+              - pattern: $WP->get_var($SINK, ...)
+              - pattern: $WP->get_col($SINK, ...)
           - focus-metavariable: $SINK
     pattern-sanitizers:
       - pattern-either:
@@ -125,6 +135,10 @@ rules:
           - pattern: $_REQUEST[...]
           - pattern: $_COOKIE
           - pattern: $_COOKIE[...]
+          - pattern: $_FILES
+          - pattern: $_FILES[...]
+          - pattern: $_SERVER
+          - pattern: $_SERVER[...]
     pattern-sinks:
       - pattern-either:
           - pattern: include($X)
@@ -164,6 +178,8 @@ rules:
           - pattern: $_COOKIE[...]
           - pattern: $_FILES
           - pattern: $_FILES[...]
+          - pattern: $_SERVER
+          - pattern: $_SERVER[...]
     pattern-sinks:
       - patterns:
           - pattern-either:
@@ -211,6 +227,8 @@ rules:
           - pattern: $_REQUEST[...]
           - pattern: $_COOKIE
           - pattern: $_COOKIE[...]
+          - pattern: $_FILES
+          - pattern: $_FILES[...]
           - pattern: $_SERVER
           - pattern: $_SERVER[...]
     pattern-sinks:
@@ -255,6 +273,8 @@ rules:
           - pattern: $_COOKIE[...]
           - pattern: $_FILES
           - pattern: $_FILES[...]
+          - pattern: $_SERVER
+          - pattern: $_SERVER[...]
     pattern-sinks:
       - pattern-either:
           - pattern: unserialize(...)
@@ -303,6 +323,10 @@ rules:
           - pattern: $_POST[...]
           - pattern: $_REQUEST
           - pattern: $_REQUEST[...]
+          - pattern: $_COOKIE
+          - pattern: $_COOKIE[...]
+          - pattern: $_FILES
+          - pattern: $_FILES[...]
           - pattern: $_SERVER
           - pattern: $_SERVER[...]
     pattern-sinks:
@@ -338,6 +362,10 @@ rules:
           - pattern: $_REQUEST[...]
           - pattern: $_COOKIE
           - pattern: $_COOKIE[...]
+          - pattern: $_FILES
+          - pattern: $_FILES[...]
+          - pattern: $_SERVER
+          - pattern: $_SERVER[...]
     pattern-sinks:
       - patterns:
           - pattern-either:
@@ -371,6 +399,12 @@ rules:
           - pattern: $_POST[...]
           - pattern: $_REQUEST
           - pattern: $_REQUEST[...]
+          - pattern: $_COOKIE
+          - pattern: $_COOKIE[...]
+          - pattern: $_FILES
+          - pattern: $_FILES[...]
+          - pattern: $_SERVER
+          - pattern: $_SERVER[...]
     pattern-sinks:
       - patterns:
           - pattern-either:

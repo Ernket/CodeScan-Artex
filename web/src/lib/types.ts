@@ -50,6 +50,9 @@ export interface Task {
   source_commit?: string;
   source_history?: SourceHistory;
   can_write?: boolean; // 当前账号对该任务是否有写权限（部门访客=false，前端据此只读）
+  // 本任务「拷打次数」覆盖值：null/缺省=跟随系统配置(settings.interrogation_rounds)，
+  // 0=本任务关闭「目标盖章后自动拷打」，1..5=每个目标最多被拷打几轮。
+  interrogation_rounds?: number | null;
 }
 
 export interface TaskCategory {
@@ -861,7 +864,7 @@ export interface LogLine {
   text: string;
 }
 
-export type SessionRole = "mainagent" | "planner" | "worker" | "system";
+export type SessionRole = "mainagent" | "planner" | "worker" | "system" | "interrogator";
 export type SessionStatus = "running" | "paused" | "done" | "blocked" | "exhausted" | "pending" | "stopped" | "deleted";
 
 // Daily token aggregate bucket (GET /api/tokens/daily).
@@ -1053,6 +1056,9 @@ export interface Settings {
   // worker/主 agent/对话)由 noa 接管上下文压缩,取代内置 compaction;每 run 读一次,对
   // 之后启动的 run 生效。
   noa_compaction?: boolean;
+  // 拷打次数（全局默认）：目标被规划者标记完成后，后台拷打 agent 复核几轮。
+  // 0=关闭，1..5；任务详情页可对单个任务覆盖（tasks.interrogation_rounds）。
+  interrogation_rounds?: number;
   // ---- 漏洞 IM 推送（渠道本身是独立资源，见 /api/notify/*，这里只有三项全局配置）----
   notify_enabled?: boolean; // 推送总开关，默认开；用于维护期一键止血
   notify_public_base_url?: string; // 漏洞详情回链的外部访问地址；空=消息不带回链

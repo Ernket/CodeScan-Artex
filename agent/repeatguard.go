@@ -61,6 +61,8 @@ var writeBackTools = map[string]bool{
 	"add_intent":                   true,
 	"attach_retest_packet":         true,
 	"record_finding_retest_result": true,
+	// 拷打者的唯一产物：反复读证据却始终不交结论时，守卫生成的"写回"提示要指向它。
+	"record_interrogation_result": true,
 	"save_finding_packet":          true,
 	"set_goals":                    true,
 	"set_constraints":              true,

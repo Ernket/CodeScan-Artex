@@ -495,3 +495,37 @@ func mustRead(t *testing.T, p string) []byte {
 	}
 	return b
 }
+
+func TestHiddenEnvTargets(t *testing.T) {
+	root := t.TempDir()
+	mk := func(rel string) {
+		p := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("X=1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mk(".env")
+	mk(".env.production")
+	mk("backend/.env.local")
+	mk(".env.example")
+	mk(".env.template")
+	mk("node_modules/pkg/.env")
+	mk("src/app.py")
+
+	got := hiddenEnvTargets(root)
+	var rel []string
+	for _, p := range got {
+		r, err := filepath.Rel(root, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rel = append(rel, filepath.ToSlash(r))
+	}
+	want := []string{".env", ".env.production", "backend/.env.local"}
+	if strings.Join(rel, ",") != strings.Join(want, ",") {
+		t.Fatalf("hiddenEnvTargets = %v, want %v", rel, want)
+	}
+}

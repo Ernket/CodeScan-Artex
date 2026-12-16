@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/internal/sourcehistory"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -31,11 +32,34 @@ var rangePlannerTools = map[string]struct{}{
 	"steer_work": {}, "kill_work": {},
 }
 
-func rangeWorkflowTools(agentKey string, base []actool.CoreTool) []actool.CoreTool {
-	allowed := rangePlannerTools
-	if agentKey == "worker" {
-		allowed = rangeWorkerTools
+// rangeInterrogatorTools 是区间模式给拷打者的白名单：它不需要调度/写回工具，但必须
+// 能提交结论并回到补丁原文核对（record_interrogation_result + 只读文件工具）。
+// 少了结论工具，拷打每轮都会以「没有调用 record_interrogation_result」收场——目标永远
+// 标成未经复核，还白烧一次会话。覆盖度相关的读工具由 InterrogatorTools 内部按开关裁剪。
+var rangeInterrogatorTools = map[string]struct{}{}
+
+func init() {
+	for name := range rangePlannerTools {
+		rangeInterrogatorTools[name] = struct{}{}
 	}
+	for _, name := range []string{"record_interrogation_result", "Read", "LS", "Glob", "Grep"} {
+		rangeInterrogatorTools[name] = struct{}{}
+	}
+}
+
+func rangeToolWhitelist(agentKey string) map[string]struct{} {
+	switch agentKey {
+	case "worker":
+		return rangeWorkerTools
+	case db.InterrogatorAgentKey:
+		return rangeInterrogatorTools
+	default:
+		return rangePlannerTools
+	}
+}
+
+func rangeWorkflowTools(agentKey string, base []actool.CoreTool) []actool.CoreTool {
+	allowed := rangeToolWhitelist(agentKey)
 	tools := make([]actool.CoreTool, 0, len(base))
 	for _, tool := range base {
 		if tool.Name() == "report_finding" {

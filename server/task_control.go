@@ -142,6 +142,8 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 		}
 		out.Queued = queued
 		out.Status = map[bool]string{true: "queued", false: "running"}[queued]
+		// 暂停期间跳过的拷打由 startAdmittedTask 统一重排（真正获得运行权时再排）；
+		// 在这里排会让排队的任务在暂停态下空转一轮。
 	default:
 		return out, fmt.Errorf("action must be pause|resume")
 	}

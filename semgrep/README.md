@@ -195,7 +195,7 @@ semgrep/
 - 离线打包：`ARTEX_SEMGREP_BUNDLE=0`，包会退回「宿主机自己装 semgrep」的行为。
 - 引擎版本是 1.157.0 而不是最新的 1.189.0：1.189 不再发布 macOS x86_64 wheel，
   且 Linux wheel 要求 glibc ≥ 2.34。1.157.0 覆盖全部 5 个发布目标（glibc 2.17+），
-  6 套规则 `semgrep --test` 57/57 通过。
+  6 套规则 `semgrep --test` 60/60 通过。
 
 **接入点与 `srcindex` 完全一致**：源码上传完成时（`task_upload.go`）与任务启动时
 （`goals.go` 的 `launchTask`）各触发一次，异步、幂等（`semgrepInflight` 单飞）。启动那次
@@ -253,6 +253,7 @@ API：`GET /api/tasks/{id}/leads`（状态 + 线索，线索以磁盘为准）�
 | 超时用 `cmd.Cancel` 杀进程组（Windows 走 `taskkill /T`）+ `cmd.WaitDelay` | 扫描是 `python -c` 起的 pysemgrep，它会再 fork `semgrep-core`。`exec.CommandContext` 默认只 kill 直接子进程，孤儿 `semgrep-core` 会继续烧 CPU，并在 Windows 上一直持有源码目录句柄，让任务删除/归档的 `RemoveAll` 报"being used by another process" |
 | `childEnv` 先**删掉**继承来的同名变量再追加 | `execve` 的 envp 是数组，追加不会覆盖；glibc 的 `getenv` 返回**第一个**。宿主机自己设了 `SEMGREP_SEND_METRICS=1` 时，我们的 `off` 会静默失效 |
 | `INDEX.md` 不存在时 `PatchIndexMD` 返回 `ErrNoIndex` 并记日志 | 线索在盘上、但没人指路 = 没人读。静默跳过会让「srcindex 建索引失败」变成看不见的降级 |
+| `.env` / `.env.*` 作为额外 target 显式传给 CLI（`hiddenEnvTargets`） | Semgrep 跳过所有点文件且 1.189 没有 `--hidden`，只扫目录时 `.env` 里的明文口令永远是 `0 findings`；模板文件（`.env.example` 等）不传，规则路径过滤也排除它们。测试：`TestRunScansHiddenEnv` |
 | 提示词里 leads.txt 是**条件式**提到的 | 扫描是任务启动后异步跑的。`INDEX.md` 里有「静态扫描线索」一节 ⟺ leads.txt 已生成；没有就别去读它。该节写着「本次扫描未成功」时，leads.txt 是上一次的结果 —— 仍可参考，但不代表当前代码 |
 
 ---
@@ -284,7 +285,7 @@ semgrep --test semgrep/rules      # 规则自测，进构建前检查
 - 1500 条 → 大概率整场审计变成"验证扫描器"，而不是"理解系统"
 
 所以规则集的目标不是"多覆盖几个 CWE"，是**每一条都值得 agent 花一次 Read**。
-这也是为什么本目录只有 57 条规则而不是 300 条。
+这也是为什么本目录只有 60 条规则而不是 300 条。
 
 ---
 
@@ -292,20 +293,27 @@ semgrep --test semgrep/rules      # 规则自测，进构建前检查
 
 | 文件 | 规则 | 覆盖 |
 | --- | --- | --- |
-| `audit-java.yml` | 16 | SQL 拼接、命令执行、反序列化（ObjectInputStream / XStream / fastjson）、Jackson 多态、XMLDecoder、SnakeYAML、XXE、SpEL/OGNL、SSRF、路径穿越、JNDI、模板注入、LDAP 注入、开放重定向、Spring permitAll、CORS 通配 |
+| `audit-java.yml` | 18 | SQL 拼接（JDBC / JdbcTemplate）、MyBatis `${}`（XML 与注解）、命令执行、反序列化（ObjectInputStream / XStream / fastjson）、Jackson 多态、XMLDecoder、SnakeYAML、XXE、SpEL/OGNL、SSRF、路径穿越、JNDI、模板注入、LDAP 注入、开放重定向、Spring permitAll、CORS 通配 |
 | `audit-python.yml` | 9 | 命令执行（含 shell=True 收紧）、反序列化（pickle / dill / marshal / yaml）、SQL、SSRF、路径穿越、SSTI、XXE、开放重定向、调试模式 |
 | `audit-php.yml` | 11 | 命令执行、SQL、文件包含、路径穿越、SSRF、反序列化、上传未校验、XXE、模板注入、开放重定向、变量覆盖 |
 | `audit-go.yml` | 7 | 命令执行、SQL 语句文本、路径穿越、SSRF、zip-slip、`template.HTML` XSS、开放重定向 |
 | `audit-js.yml` | 9 | 命令执行与 `eval`、SQL 语句文本、路径穿越、SSRF、XSS、开放重定向、NoSQL 注入、原型链污染、SSTI |
-| `audit-generic.yml` | 5 | 硬编码凭证、私钥块、AWS Access Key ID、厂商前缀令牌（ghp_ / glpat- / xox / sk_live_ / AIza 等）、带凭据的连接串 |
+| `audit-generic.yml` | 6 | 硬编码凭证（引号值）、配置文件未加引号凭证（.yml/.properties/.ini/.conf/.env）、私钥块、AWS Access Key ID、厂商前缀令牌（ghp_ / glpat- / xox / sk_live_ / AIza 等）、带凭据的连接串 |
 
 请求源的覆盖是召回的下限：Python 同时覆盖 Flask（`args/form/json/headers/cookies/files`）
 与 Django/DRF（`GET/POST/META/body/data/query_params`）；Java 覆盖 `getParameter/
 getHeader/getQueryString/getInputStream/getReader` 与 `@RequestParam/@PathVariable/
 @RequestHeader/@CookieValue/@RequestBody` 以及 `MultipartFile#getOriginalFilename`；
 Go 覆盖 `r.URL.Query()` / `r.PostForm` / `r.MultipartForm` / `r.FormFile` 与 gin 的
-`GetQuery/QueryParam/QueryArray/GetRawData`；PHP 覆盖 `$_GET/$_POST/$_REQUEST/$_COOKIE/
-$_FILES/$_SERVER`。
+`c.Query/GetQuery/QueryParam/QueryArray/GetRawData`；PHP 覆盖 `$_GET/$_POST/$_REQUEST/
+$_COOKIE/$_FILES/$_SERVER`；JS 同时取属性（`req.query.x`）与整个请求对象（`req.query`，
+解构 `const { x } = req.query` 靠后者）。
+
+Java 注解参数必须写成 `pattern-inside` 落在方法签名 + `pattern: $V` 的形式：单独把
+`@RequestParam $T $V` 当 pattern 永远匹配不到（2026-12-16 实测 0 命中，见 §8）。
+gin 的 `c.Query(...)` 用 `pattern-inside` 把 `$C` 绑定在 `*gin.Context` 形参上，否则
+无约束的 `$C.Query(...)` 会把 `db.Query(sql)` 一起当源。Kotlin 的注解形参（`fun f(@RequestParam x: String)`）
+目前仍不覆盖——同一个 rule 里塞 Kotlin 语法会让 Java 侧整条规则解析失败，只能拆独立规则再做。
 
 **有意不做的**（会稀释 lead 预算，交给 agent 或其它层）：
 
@@ -419,3 +427,37 @@ for f in semgrep/rules/*.yml; do semgrep --test "$f"; done
 > semgrep 上——内置运行时那条分支只有 `TestBundledRunnerAt` 与
 > `TestAvailableSeesBundledRuntime` 在布局层面覆盖。发布前请在**没有 PATH semgrep**
 > 的机器上跑一次真实任务，否则「包内运行时能跑」仍然只是推理。
+
+### 2026-12-16 规则体检：用样本证伪后修的 7 处（Semgrep 1.189.0，Windows）
+
+先写探针仓库（16 个真实写法文件）跑旧规则，26 条命中里漏掉的面暴露得很直接；修完再跑是 36 条：
+
+| 缺陷 | 证据 | 修法 |
+| --- | --- | --- |
+| Java 五类 Spring 注解源全部失效 | `@RequestParam String x` / `@RequestParam("x")` / `@RequestParam(value="x")` / `@RequestHeader` / `@CookieValue` / `@RequestBody` 全部 0 命中——`@RequestParam $T $V` 当 pattern 永远匹配不到参数 | 改成 `pattern-inside: $RET $M(..., @RequestParam(...) $T $V, ...) { ... }` + `pattern: $V`；probe 9 处新增 6 处命中（`@RequestBody Map` 取 getter 也能穿透） |
+| JS 解构源漏报 | `const { id } = req.query; db.query(...)` 0 命中 | 每条 JS 规则补整个请求对象源（`$REQ.query` 等）；`$REQ.query.$P` 只认属性访问，解构走不到 |
+| Go gin `c.Query` 缺位 | 无约束 `$C.Query(...)` 会把 `db.Query(sql)` 当源，README 旧实现因此直接放弃 | `pattern-inside: func $F(..., $C *gin.Context, ...) { ... }` 绑定 `$C`（含带接收者方法）；SQL 规则靠 `focus-metavariable` + 绑定 `$DB` 的 `pattern-not` 避免 `c.Query("k")` 自命中 |
+| PHP `$wpdb->get_results/get_var/get_row/get_col` 不在 SQL sink | WordPress 插件/主题的 SQL 基本全走这四个方法 | 补进 `audit.php.sql-taint` sink |
+| Java JdbcTemplate 只认 `query`/`queryForObject` | `jdbc.queryForList(...)` 漏报；且 sink 没 focus 时第二参 tainted 也可能报 | 补 `queryForList/update/batchUpdate`，整组统一 `focus-metavariable: $SQL` |
+| MyBatis `${}` 完全空白 | 企业 Java 的 SQL 注入口语不在 JDBC 字符串拼接，在映射 XML / `@Select` 的 `${}` | 新增 `audit.java.mybatis-dollar-xml`（限定 `<mapper>` 块）与 `-annotation`（只认四个 MyBatis 注解，不碰 `@Value("${...}")`） |
+| 通用凭证只认带引号的值和窄键名 | `secret_key = "..."`、`client_secret`、`DB_PASS` 漏报；`.properties`/`.yml`/`.env` 里 `password: hunter2` 这种未加引号写法全部漏报；`.env` 隐藏文件根本不进扫描面 | 键名正则加 `secret_key|client_secret|pass|auth_token` 等并排除 `bypass`/`tokenizer`；新增 `audit.generic.hardcoded-secret-config`（只收配置扩展名，裸值）；runner 把 `.env`/`.env.*` 作为额外 target 显式传入 |
+| 顺带发现 | `paths.exclude` 的 `*/mock/*` 不匹配嵌套路径，`**/mock/*` 才匹配；未给 mock 目录排除时自扫命中 `web/src/lib/mock/data.ts` 的模拟数据 | 新加排除统一用 `**/fixtures/**`、`**/mock/**` 等写法 |
+
+复验（本次）：
+
+```
+semgrep --test --config semgrep/rules semgrep/rules   → 60/60 通过（新增 3 条规则 + 各处 fixture）
+go test ./semgrep/                                    → ok（含 TestRunScansHiddenEnv / TestHiddenEnvTargets）
+semgrep scan --config semgrep/rules .semgrep-tmp/probe → 26 → 36 条，errors: []
+semgrep scan --config semgrep/rules server agent srcindex web/src
+                                                      → 331 文件 14 条（13 条 go.path-traversal + 1 条 mock 数据；
+                                                        mock 排除后 generic 规则在 web/src 为 0），errors: 2（既有 TS PartialParsing）
+```
+
+仍然已知不覆盖（都是 semgrep CE 能力边界，不是规则写漏）：
+
+- Kotlin 注解形参：`fun f(@RequestParam x: String)` 需要单独的 Kotlin pattern，同一条 rule 里放会被 Java 解析器拒绝（`Invalid pattern for Java`，整条规则连带失效），要补就得拆独立规则。
+- Go `c.ShouldBindJSON(&in)` / `json.NewDecoder(r.Body).Decode(&in)`：污点不随指针写入传播到字段，gin/Echo 的结构体绑定是当前 Go 最大盲区。
+- Java `StringBuilder.append` 链：`String.format` 能穿透，`sb.append(x).toString()` 不能。
+- Python FastAPI：入参是函数签名而非 `request` 对象，现有源没有对应形状。
+- Java 注解源码里同时写 `events = [...]` 之类且标注在高阶场景时，`@RequestParam(...) $T $V` 只匹配普通形参位置；record / 构造器注入未验证。

@@ -26,8 +26,10 @@ rules:
           - pattern: flask.request.$ANY
           - pattern: request.args
           - pattern: request.args.get(...)
+          - pattern: request.args.getlist(...)
           - pattern: request.args[...]
           - pattern: request.form.get(...)
+          - pattern: request.form.getlist(...)
           - pattern: request.form[...]
           - pattern: request.json[...]
           - pattern: request.get_json(...)
@@ -38,7 +40,8 @@ rules:
           - pattern: request.cookies[...]
           - pattern: request.files.get(...)
           - pattern: request.files[...]
-          # Django / DRF：企业项目里 Flask 只是少数，源必须覆盖 request.GET/POST。
+          - pattern: request.FILES.get(...)
+          - pattern: request.FILES[...]
           - pattern: request.GET.get(...)
           - pattern: request.GET[...]
           - pattern: request.POST.get(...)
@@ -96,20 +99,35 @@ rules:
     pattern-sources:
       - pattern-either:
           - pattern: flask.request.$ANY
+          - pattern: request.args
           - pattern: request.args.get(...)
+          - pattern: request.args.getlist(...)
           - pattern: request.args[...]
           - pattern: request.form.get(...)
+          - pattern: request.form.getlist(...)
           - pattern: request.form[...]
+          - pattern: request.json[...]
           - pattern: request.get_json(...)
           - pattern: request.values.get(...)
+          - pattern: request.headers.get(...)
           - pattern: request.headers[...]
+          - pattern: request.cookies.get(...)
           - pattern: request.cookies[...]
+          - pattern: request.files.get(...)
+          - pattern: request.files[...]
+          - pattern: request.FILES.get(...)
+          - pattern: request.FILES[...]
+          - pattern: request.GET.get(...)
+          - pattern: request.GET[...]
+          - pattern: request.POST.get(...)
+          - pattern: request.POST[...]
+          - pattern: request.META[...]
+          - pattern: request.body
           - pattern: request.data
           - pattern: request.data.get(...)
           - pattern: request.data[...]
-          - pattern: request.body
-          - pattern: request.POST[...]
-          - pattern: request.FILES[...]
+          - pattern: request.query_params.get(...)
+          - pattern: request.query_params[...]
     pattern-sinks:
       - patterns:
           - pattern-either:
@@ -163,19 +181,30 @@ rules:
     pattern-sources:
       - pattern-either:
           - pattern: flask.request.$ANY
+          - pattern: request.args
           - pattern: request.args.get(...)
+          - pattern: request.args.getlist(...)
           - pattern: request.args[...]
           - pattern: request.form.get(...)
+          - pattern: request.form.getlist(...)
           - pattern: request.form[...]
           - pattern: request.json[...]
           - pattern: request.get_json(...)
           - pattern: request.values.get(...)
+          - pattern: request.headers.get(...)
           - pattern: request.headers[...]
+          - pattern: request.cookies.get(...)
           - pattern: request.cookies[...]
+          - pattern: request.files.get(...)
+          - pattern: request.files[...]
+          - pattern: request.FILES.get(...)
+          - pattern: request.FILES[...]
           - pattern: request.GET.get(...)
           - pattern: request.GET[...]
           - pattern: request.POST.get(...)
           - pattern: request.POST[...]
+          - pattern: request.META[...]
+          - pattern: request.body
           - pattern: request.data
           - pattern: request.data.get(...)
           - pattern: request.data[...]
@@ -217,17 +246,33 @@ rules:
     pattern-sources:
       - pattern-either:
           - pattern: flask.request.$ANY
+          - pattern: request.args
           - pattern: request.args.get(...)
+          - pattern: request.args.getlist(...)
           - pattern: request.args[...]
           - pattern: request.form.get(...)
+          - pattern: request.form.getlist(...)
           - pattern: request.form[...]
+          - pattern: request.json[...]
           - pattern: request.get_json(...)
           - pattern: request.values.get(...)
+          - pattern: request.headers.get(...)
           - pattern: request.headers[...]
+          - pattern: request.cookies.get(...)
+          - pattern: request.cookies[...]
+          - pattern: request.files.get(...)
+          - pattern: request.files[...]
+          - pattern: request.FILES.get(...)
+          - pattern: request.FILES[...]
           - pattern: request.GET.get(...)
+          - pattern: request.GET[...]
           - pattern: request.POST.get(...)
+          - pattern: request.POST[...]
+          - pattern: request.META[...]
+          - pattern: request.body
           - pattern: request.data
           - pattern: request.data.get(...)
+          - pattern: request.data[...]
           - pattern: request.query_params.get(...)
           - pattern: request.query_params[...]
     pattern-sinks:
@@ -239,12 +284,41 @@ rules:
               - pattern: requests.delete($SINK, ...)
               - pattern: requests.request($M, $SINK, ...)
               - pattern: requests.Session().send($SINK, ...)
+              # Session / Client 先赋给变量再调用是主流写法（requests.Session()、
+              # httpx.Client()）。$S.get 会与源同形（request.args.get 等），必须
+              # 用 pattern-not 把请求对象上的 .get 摘掉，否则每个取值语句都自命中。
+              - pattern: $S.send($SINK, ...)
+              - pattern: $S.request($M, $SINK, ...)
+              - pattern: $S.get($SINK, ...)
+              - pattern: $S.post($SINK, ...)
+              - pattern: $S.put($SINK, ...)
+              - pattern: $S.delete($SINK, ...)
               - pattern: urllib.request.urlopen($SINK, ...)
               - pattern: urllib.request.urlretrieve($SINK, ...)
               - pattern: urllib2.urlopen($SINK, ...)
               - pattern: httpx.get($SINK, ...)
               - pattern: httpx.post($SINK, ...)
               - pattern: aiohttp.ClientSession().get($SINK, ...)
+          # 源对象上的取值调用不是出站请求：$S.get 必须排除这些形状。
+          - pattern-not: request.args.get(...)
+          - pattern-not: request.args.getlist(...)
+          - pattern-not: request.form.get(...)
+          - pattern-not: request.form.getlist(...)
+          - pattern-not: request.values.get(...)
+          - pattern-not: request.headers.get(...)
+          - pattern-not: request.cookies.get(...)
+          - pattern-not: request.files.get(...)
+          - pattern-not: request.FILES.get(...)
+          - pattern-not: request.GET.get(...)
+          - pattern-not: request.POST.get(...)
+          - pattern-not: request.data.get(...)
+          - pattern-not: request.query_params.get(...)
+          - pattern-not: flask.request.args.get(...)
+          - pattern-not: flask.request.form.get(...)
+          - pattern-not: flask.request.values.get(...)
+          - pattern-not: flask.request.headers.get(...)
+          - pattern-not: flask.request.cookies.get(...)
+          - pattern-not: flask.request.files.get(...)
           - focus-metavariable: $SINK
     pattern-sanitizers:
       - pattern-either:
@@ -269,20 +343,35 @@ rules:
     pattern-sources:
       - pattern-either:
           - pattern: flask.request.$ANY
+          - pattern: request.args
           - pattern: request.args.get(...)
+          - pattern: request.args.getlist(...)
           - pattern: request.args[...]
           - pattern: request.form.get(...)
+          - pattern: request.form.getlist(...)
           - pattern: request.form[...]
+          - pattern: request.json[...]
           - pattern: request.get_json(...)
           - pattern: request.values.get(...)
+          - pattern: request.headers.get(...)
           - pattern: request.headers[...]
+          - pattern: request.cookies.get(...)
           - pattern: request.cookies[...]
+          - pattern: request.files.get(...)
           - pattern: request.files[...]
+          - pattern: request.FILES.get(...)
+          - pattern: request.FILES[...]
           - pattern: request.GET.get(...)
+          - pattern: request.GET[...]
           - pattern: request.POST.get(...)
+          - pattern: request.POST[...]
+          - pattern: request.META[...]
+          - pattern: request.body
           - pattern: request.data
           - pattern: request.data.get(...)
+          - pattern: request.data[...]
           - pattern: request.query_params.get(...)
+          - pattern: request.query_params[...]
     pattern-sinks:
       - patterns:
           - pattern-either:
@@ -322,15 +411,35 @@ rules:
     pattern-sources:
       - pattern-either:
           - pattern: flask.request.$ANY
+          - pattern: request.args
           - pattern: request.args.get(...)
+          - pattern: request.args.getlist(...)
           - pattern: request.args[...]
           - pattern: request.form.get(...)
+          - pattern: request.form.getlist(...)
           - pattern: request.form[...]
+          - pattern: request.json[...]
           - pattern: request.get_json(...)
+          - pattern: request.values.get(...)
+          - pattern: request.headers.get(...)
+          - pattern: request.headers[...]
+          - pattern: request.cookies.get(...)
+          - pattern: request.cookies[...]
+          - pattern: request.files.get(...)
+          - pattern: request.files[...]
+          - pattern: request.FILES.get(...)
+          - pattern: request.FILES[...]
           - pattern: request.GET.get(...)
+          - pattern: request.GET[...]
           - pattern: request.POST.get(...)
+          - pattern: request.POST[...]
+          - pattern: request.META[...]
+          - pattern: request.body
           - pattern: request.data
+          - pattern: request.data.get(...)
           - pattern: request.data[...]
+          - pattern: request.query_params.get(...)
+          - pattern: request.query_params[...]
     pattern-sinks:
       - pattern-either:
           - pattern: render_template_string(...)
@@ -363,13 +472,35 @@ rules:
     pattern-sources:
       - pattern-either:
           - pattern: flask.request.$ANY
+          - pattern: request.args
           - pattern: request.args.get(...)
+          - pattern: request.args.getlist(...)
+          - pattern: request.args[...]
           - pattern: request.form.get(...)
+          - pattern: request.form.getlist(...)
+          - pattern: request.form[...]
+          - pattern: request.json[...]
           - pattern: request.get_json(...)
-          - pattern: request.data
-          - pattern: request.body
-          - pattern: request.POST[...]
+          - pattern: request.values.get(...)
+          - pattern: request.headers.get(...)
+          - pattern: request.headers[...]
+          - pattern: request.cookies.get(...)
+          - pattern: request.cookies[...]
+          - pattern: request.files.get(...)
+          - pattern: request.files[...]
+          - pattern: request.FILES.get(...)
           - pattern: request.FILES[...]
+          - pattern: request.GET.get(...)
+          - pattern: request.GET[...]
+          - pattern: request.POST.get(...)
+          - pattern: request.POST[...]
+          - pattern: request.META[...]
+          - pattern: request.body
+          - pattern: request.data
+          - pattern: request.data.get(...)
+          - pattern: request.data[...]
+          - pattern: request.query_params.get(...)
+          - pattern: request.query_params[...]
     pattern-sinks:
       - patterns:
           - pattern-either:
@@ -403,13 +534,35 @@ rules:
     pattern-sources:
       - pattern-either:
           - pattern: flask.request.$ANY
+          - pattern: request.args
           - pattern: request.args.get(...)
+          - pattern: request.args.getlist(...)
           - pattern: request.args[...]
           - pattern: request.form.get(...)
+          - pattern: request.form.getlist(...)
+          - pattern: request.form[...]
+          - pattern: request.json[...]
+          - pattern: request.get_json(...)
+          - pattern: request.values.get(...)
+          - pattern: request.headers.get(...)
+          - pattern: request.headers[...]
+          - pattern: request.cookies.get(...)
+          - pattern: request.cookies[...]
+          - pattern: request.files.get(...)
+          - pattern: request.files[...]
+          - pattern: request.FILES.get(...)
+          - pattern: request.FILES[...]
           - pattern: request.GET.get(...)
           - pattern: request.GET[...]
           - pattern: request.POST.get(...)
+          - pattern: request.POST[...]
+          - pattern: request.META[...]
+          - pattern: request.body
+          - pattern: request.data
+          - pattern: request.data.get(...)
+          - pattern: request.data[...]
           - pattern: request.query_params.get(...)
+          - pattern: request.query_params[...]
     pattern-sinks:
       - patterns:
           - pattern-either:

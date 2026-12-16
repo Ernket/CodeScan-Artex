@@ -26,10 +26,18 @@ var WrapupMaxTurnsOverride func(agentKey string) (int, bool)
 // 内置默认收尾提示词,按 agent key 索引。worker 复用历史上硬编码的 settleWrapUpPrompt
 // (定义在 worker.go),planner/mainagent 各有一版;未命中的(自定义 agent)走通用兜底。
 var wrapupDefaults = map[string]string{
-	"worker":    settleWrapUpPrompt,
-	"planner":   plannerWrapUpDefault,
-	"mainagent": mainAgentWrapUpDefault,
+	"worker":       settleWrapUpPrompt,
+	"planner":      plannerWrapUpDefault,
+	"mainagent":    mainAgentWrapUpDefault,
+	"interrogator": interrogatorWrapUpDefault,
 }
+
+// interrogatorWrapUpDefault 是拷打者的收尾词。
+//
+// 它的产物不是"顺手记下来的东西"，而是**唯一的一次交卷机会**：步数用尽就终止，
+// 没有结论等于这轮拷打白花钱，且目标会被当作"已验收"（服务端不能因为拷打失败就
+// 无限重跑）。所以收尾词只说一件事：拿现有证据交结论，证据不够就交 insufficient。
+const interrogatorWrapUpDefault = "本轮拷打的步数即将用尽（不是任务结束，也不是你这轮判定通过）。**立刻停止新的抽检**，用已经查到的证据调用 record_interrogation_result 交结论：先看有没有可执行的更深缺口——有就交 reject 并把缺口写进 gaps（哪怕目标字面已达成、指标对得上）；确实逐维找过、没有任何更深方向且证据过硬才交 pass 并写明依据；查不到源码或证据不可读就交 insufficient 并写清缺什么。**不交结论 = 这轮拷打作废**，目标会按规划者的说法放行。"
 
 // wrapupTurnDefaults: 各 agent 收尾阶段【自身】的轮数预算内置默认(可被后台 >0 覆盖)。
 //
@@ -39,9 +47,12 @@ var wrapupDefaults = map[string]string{
 // 少而准。planner/mainagent 仍给 10：planner 要在收尾里批量 add_intent + prove_goal，
 // mainagent 要走的是给用户的总结，都不是"一次写回"能覆盖的。
 var wrapupTurnDefaults = map[string]int{
-	"worker":    4,
-	"planner":   10,
-	"mainagent": 10,
+	"worker":       4,
+	"planner":      10,
+	"mainagent":    10,
+	// 拷打者的收尾只做一件事：把判定写进去（一次工具调用）。给 3 轮是给"参数写错重试"
+	// 留余量，不是给"再抽检一处"留口子。
+	"interrogator": 3,
 }
 
 const genericWrapupTurns = 10
@@ -76,7 +87,9 @@ func WrapupDisabledTools(agentKey string) []string {
 	switch agentKey {
 	case "worker":
 		return append([]string(nil), wrapupWorkerTools...)
-	case "planner", "mainagent":
+	case "planner", "mainagent", "interrogator":
+		// 拷打者也要收起读工具：它的收尾只该交卷。留着 Read，模型就会用剩下 3 轮继续
+		// 抽检，然后空手结束——而结论才是它唯一的产物。
 		return append([]string(nil), wrapupReadTools...)
 	}
 	return nil

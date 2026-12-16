@@ -463,6 +463,12 @@ export const api = {
       llm_profile_ids: llmProfileIds,
       active_llm_profile_id: activeLLMProfileId ?? null,
     }),
+  // 任务级「拷打次数」覆盖：null=跟随系统配置，0=关闭，1..5=每个目标最多拷打几轮。
+  setTaskInterrogation: (id: string, interrogationRounds: number | null) =>
+    put<{ id: string; interrogation_rounds: number | null; interrogation_rounds_effective: number }>(
+      `/tasks/${id}/interrogation`,
+      { interrogation_rounds: interrogationRounds },
+    ),
   deleteTask: (id: string, options: DeleteTaskOptions) => del<DeleteTaskResult>(`/tasks/${id}`, options),
   controlTask: (id: string, action: "pause" | "resume") =>
     post<{ id: string; paused: boolean; queued: boolean; status: string }>(`/tasks/${id}/control`, { action }),

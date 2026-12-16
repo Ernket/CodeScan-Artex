@@ -243,3 +243,35 @@ func TestRunIgnoresNosemgrepComment(t *testing.T) {
 		t.Fatal("一行 nosemgrep 注释把命中压掉了（--disable-nosem 没生效）")
 	}
 }
+
+// TestRunScansHiddenEnv pins that dotfiles are part of the scan surface.
+//
+// Semgrep skips hidden files and has no --hidden flag, so a repository whose only
+// credential is in `.env` used to scan clean: files=1 / leads=0 / exit 0. Run now names
+// .env targets explicitly; without that, the generic secret rules never see the single
+// most likely place a leaked password lives.
+func TestRunScansHiddenEnv(t *testing.T) {
+	if err := Available(""); err != nil {
+		t.Skip("semgrep 未安装，跳过")
+	}
+
+	src := t.TempDir()
+	if err := os.WriteFile(filepath.Join(src, ".env"),
+		[]byte("DB_PASSWORD=\"Sup3rS3cretEnv99\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rules, _, err := PrepareRules(filepath.Join(t.TempDir(), "cache"))
+	if err != nil {
+		t.Fatalf("PrepareRules: %v", err)
+	}
+	res, err := Run(context.Background(), src, Options{Rules: rules, Timeout: 4 * time.Minute})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(res.Leads) == 0 {
+		t.Fatal(".env 里的明文口令没有被扫描（隐藏文件不在扫描面内）")
+	}
+	if res.Leads[0].RelPath != ".env" {
+		t.Fatalf("线索路径应为 .env，实际 %q", res.Leads[0].RelPath)
+	}
+}

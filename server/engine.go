@@ -99,6 +99,11 @@ type Engine struct {
 	started  sync.Map // taskID -> bool, so Run is idempotent per task
 	lastAct  sync.Map // taskID -> int64 unix, last planner/worker activity (heartbeat)
 	llmCalls sync.Map // taskID -> *int64, actual planner/worker/main-agent LLM calls
+	// interroPending: taskID -> *int64，本任务还有几轮「目标盖章后的拷打」没出结论
+	// （排队中 + 运行中）。它是 done 闸门的依据：拷打是异步的，规划者判 met 的那一刻
+	// 结论还在路上，直接落 done 会让「完成」这个状态在结论出来前就对外生效（UI 先显示
+	// 已完成、几分钟后又翻回 running；这中间导出的报告未经复核）。
+	interroPending sync.Map
 	paused   sync.Map // taskID -> bool, user-paused (planner + workers idle but loops alive)
 	deleting sync.Map // taskID -> bool, delete barrier (no new task-owned writes)
 	dropCnt  sync.Map // taskID -> *int64, running count of dropped (unpersistable) activity records
@@ -277,6 +282,7 @@ func (e *Engine) StopTask(taskID string) {
 	e.started.Delete(taskID)
 	e.lastAct.Delete(taskID)
 	e.llmCalls.Delete(taskID)
+	e.interroPending.Delete(taskID)
 	e.paused.Delete(taskID)
 	e.dropCnt.Delete(taskID)
 	e.plannerRound.Delete(taskID)
@@ -382,6 +388,103 @@ func (e *Engine) ActiveLLMCalls(taskID string) int64 {
 		return atomic.LoadInt64(v.(*int64))
 	}
 	return 0
+}
+
+// beginInterrogation / endInterrogation 维护「本任务还有几轮拷打没出结论」（见
+// interroPending）。拷打队列是串行的，所以对某个任务来说通常只有 0 或 1，
+// 但队列里可能同时排着同一任务下多个目标的轮次，按计数而不是布尔值记。
+func (e *Engine) beginInterrogation(taskID string) {
+	v, _ := e.interroPending.LoadOrStore(taskID, new(int64))
+	atomic.AddInt64(v.(*int64), 1)
+}
+
+// endInterrogation 返回扣减之后还剩几轮（<0 归零）。调用方据此判断"是否已清空"，
+// 清空时才需要唤醒规划者重新评估 done。
+func (e *Engine) endInterrogation(taskID string) int {
+	v, ok := e.interroPending.Load(taskID)
+	if !ok {
+		return 0
+	}
+	p := v.(*int64)
+	// CAS 循环而不是 Add 后超零再 Store(0)：end 把计数减到 0 的瞬间若并发 begin 已 +1，
+	// 随后的 Store(0) 会把那次入队吞掉，后续 done 闸门/收尾等待就会把它当成已出结论。
+	for {
+		cur := atomic.LoadInt64(p)
+		if cur <= 0 {
+			return 0
+		}
+		if atomic.CompareAndSwapInt64(p, cur, cur-1) {
+			if cur-1 > 0 {
+				return int(cur - 1)
+			}
+			return 0
+		}
+	}
+}
+
+// pendingInterrogations 返回本任务还没出结论的拷打轮数。
+func (e *Engine) pendingInterrogations(taskID string) int {
+	if v, ok := e.interroPending.Load(taskID); ok {
+		if n := atomic.LoadInt64(v.(*int64)); n > 0 {
+			return int(n)
+		}
+	}
+	return 0
+}
+
+// interrogationsBlockDone 是「done 等拷打」的闸门：为 true 时调用方必须推迟收尾。
+//
+// 为什么闸门放在这里而不是让拷打去 cancel 已落的 done：落 done 之后要撤销，得靠
+// reviveTask 把终态拉回 running，中间那段时间对外就是一个假的"已完成"（列表、报告、
+// IM 推送都可能已经拿它当结论）。等一两分钟再落终态，比落错了再撤回便宜。
+func (e *Engine) interrogationsBlockDone(t *Task) bool {
+	if t == nil {
+		return false
+	}
+	n := e.pendingInterrogationTotal(t)
+	if n <= 0 {
+		return false
+	}
+	e.emitActivity(t, db.Activity{Worker: "interrogator", Kind: "text",
+		Summary: fmt.Sprintf("目标已全部标记完成，但还有 %d 轮拷打未出结论：暂不收尾，等验收结果（可能打回）", n)})
+	return true
+}
+
+// completionClaimStale 判断规划者这一轮的 met 声明是否已过期：prove_goal 逐个盖章
+// 后仍有 open 目标，只可能是盖章之后被拷打 reject 退回了（或有人重开了目标），此时
+// 不能再落 done。goal_met 整体收官（goalMetDirect=true）时目标保持 open 是正常态，
+// 不算过期。
+func completionClaimStale(goalMetDirect bool, t *Task) bool {
+	if goalMetDirect || t == nil || t.Store == nil {
+		return false
+	}
+	open, err := t.Store.HasOpenGoal()
+	return err == nil && open
+}
+
+// pendingInterrogationTotal 返回本任务未出结论的拷打轮数：优先内存计数；为 0 时再
+// 核对 DB 的 pending 标记。
+//
+// 不能只信内存计数：任务暂停时被跳过的拷打轮次（keepPending）只把标记留在 DB，
+// finishInterrogationJob 已把内存计数减到 0（见 interrogation.go）；重启恢复前内存
+// 计数同样是 0。只信内存会让这些轮次在收尾/落 done 时被当成"已出结论"。
+// 读库失败返回 1（fail-closed）：宁可推迟收尾，也不把未验收的完成当通过。
+func (e *Engine) pendingInterrogationTotal(t *Task) int {
+	if t == nil {
+		return 0
+	}
+	if n := e.pendingInterrogations(t.ID); n > 0 {
+		return n
+	}
+	if t.Store == nil {
+		return 0
+	}
+	ids, err := t.Store.PendingInterrogationGoalIDs()
+	if err != nil {
+		log.Printf("[拷打] 任务 %s 核对 pending 标记失败：%v（按仍有未出结论的拷打处理，推迟收尾）", t.ID, err)
+		return 1
+	}
+	return len(ids)
 }
 
 func (e *Engine) touch(taskID string) { e.lastAct.Store(taskID, time.Now().Unix()) }
@@ -858,6 +961,12 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		if open, err := t.Store.HasOpenGoal(); err == nil && !open {
 			t.drainTriggers() // 丢弃累积的 done/finding 触发，避免 goalless 长会话里无界增长
 			if active, err := t.Store.HasActiveIntent(); err == nil && !active {
+				// 目标全 met、意图也跑干了，但盖章后的拷打还可能有结论在路上。等它
+				// （见 interrogationsBlockDone）：拷打可能把目标退回，先把 done 落了
+				// 就是先对外宣布"完成"、随后又翻回 running。
+				if e.interrogationsBlockDone(t) {
+					return 0
+				}
 				// frontier 抽干且无在跑意图 → 收尾。用 Guarded 版做 CAS，避免踩到并发的
 				// pause/delete/超时收尾的状态转换。
 				if won, err := e.m.SetTaskStatusGuarded(t.ID, "done"); err != nil {
@@ -865,6 +974,7 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 				} else if won {
 					e.emitActivity(t, db.Activity{Worker: "system", Kind: "text",
 						Summary: "目标已全部达成，直投意图已执行完毕，任务结束"})
+					emitVerificationSummary(e, t)
 				}
 			}
 			return 0 // goalless 分支永不进入 planner.Plan
@@ -890,14 +1000,30 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		triggers := t.drainTriggers()
 		taskIDInt, _ := strconv.ParseInt(t.ID, 10, 64)
 		e.BeginLLMCall(t.ID)
-		met, reason, err := planner.Plan(ectx, taskIDInt, e.m.assets, t.Store, t.Goal, triggers, emit)
+		met, reason, goalMetDirect, err := planner.Plan(ectx, taskIDInt, e.m.assets, t.Store, t.Goal, triggers, emit)
 		e.EndLLMCall(t.ID)
 		switch {
 		case err != nil && ectx.Err() == nil:
 			log.Printf("[planner] task %s 规划出错: %v", t.ID, err)
 		case met:
 			log.Printf("[planner] task %s 判定目标达成: %s", t.ID, reason)
+			// 先确认这个 met 没过期：prove_goal 逐个盖章后立刻起的拷打可能已经把它打回
+			// open（reject 是异步落地的），此时 Plan 手里的 met 是旧快照，落 done 会把
+			// 刚退回的目标关回去。
+			//
+			// goal_met 直接整体收官时不适用：它本来就不把目标置 met（目标保持 open 是
+			// 正常状态），拿 HasOpenGoal 判「过期」会让绑回 goal_met 的任务永远收不了尾。
+			if completionClaimStale(goalMetDirect, t) {
+				log.Printf("[planner] task %s 声明完成但仍有目标 open（拷打退回/目标被重开），不收尾", t.ID)
+				e.emitActivity(t, db.Activity{Worker: "system", Kind: "text",
+					Summary: "规划者声明任务完成，但仍有目标处于 open（多为拷打退回）：本次不收尾，按缺口继续"})
+				return 0
+			}
 			// 所有目标达成 → 持久化任务状态为 done（前端 DTO 会优先展示该终态）。
+			// 但盖章触发的拷打还没出结论时必须等（见 interrogationsBlockDone）。
+			if e.interrogationsBlockDone(t) {
+				return 0
+			}
 			if err := e.m.SetTaskStatus(t.ID, "done"); err != nil {
 				log.Printf("[planner] task %s 标记完成落库失败: %v", t.ID, err)
 			}
@@ -905,6 +1031,7 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 			// 下一轮 worker 循环撞终态门就不再领新意图;被取消的这批走下方"任务已完成"分支
 			// 归为 stopped(而非 blocked)。
 			e.cancelExec(t.ID, agent.AbortGoalMet)
+			emitVerificationSummary(e, t)
 			stallRetries = 0
 			return 0
 		default:

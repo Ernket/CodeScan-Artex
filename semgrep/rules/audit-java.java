@@ -2,7 +2,10 @@ import java.io.File;
 import java.io.InputStream;
 import java.io.ObjectInputStream;
 import java.net.URL;
+import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.List;
+import java.util.Map;
 
 import javax.naming.Context;
 import javax.naming.directory.DirContext;
@@ -10,6 +13,10 @@ import javax.naming.directory.SearchControls;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
 import javax.xml.parsers.DocumentBuilder;
+import org.apache.ibatis.annotations.Select;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestParam;
 
 class Demo {
     void sqliReachable(HttpServletRequest req, Statement st) throws Exception {
@@ -135,4 +142,40 @@ class Demo {
         // ok: audit.java.open-redirect-taint
         resp.sendRedirect("/dashboard");
     }
+
+    void annotatedParam(@RequestParam("name") String q, Statement st) throws Exception {
+        // ruleid: audit.java.sql-concat-taint
+        st.executeQuery("select * from t where name='" + q + "'");
+    }
+
+    void annotatedParamSanitized(@RequestParam String q, Statement st) throws Exception {
+        int n = Integer.parseInt(q);
+        // ok: audit.java.sql-concat-taint
+        st.executeQuery("select * from t where n=" + n);
+    }
+
+    void requestBodyGetter(@RequestBody Map<String, Object> body, Statement st) throws SQLException {
+        // ruleid: audit.java.sql-concat-taint
+        st.executeQuery("select * from t where name='" + body.get("name") + "'");
+    }
+
+    void jdbcTemplateList(HttpServletRequest req, JdbcTemplate jdbc) {
+        // ruleid: audit.java.sql-concat-taint
+        jdbc.queryForList("select * from t where name='" + req.getParameter("name") + "'");
+    }
+
+    void annotatedCommand(@RequestParam("c") String c) throws Exception {
+        // ruleid: audit.java.command-taint
+        Runtime.getRuntime().exec("ping -c 1 " + c);
+    }
+}
+
+interface Mapper {
+    // ruleid: audit.java.mybatis-dollar-annotation
+    @Select("select * from t where name = '${name}'")
+    List<User> byName(String name);
+
+    // ok: audit.java.mybatis-dollar-annotation
+    @Select("select * from t where id = #{id}")
+    List<User> byId(String id);
 }

@@ -88,3 +88,32 @@ export function sstiTainted(req: any) {
   // ok: audit.js.template-injection-taint
   ejs.render("<h1>hi</h1>", {});
 }
+
+export function destructuredSql(req: any, db: any) {
+  const { id } = req.query;
+  // ruleid: audit.js.sql-taint
+  db.query(`select * from t where id = '${id}'`);
+}
+
+export function destructuredCommand(req: any) {
+  const { cmd } = req.body;
+  // ruleid: audit.js.command-taint
+  exec(cmd);
+}
+
+export function destructuredPath(req: any) {
+  const { file } = req.params;
+  // ruleid: audit.js.path-traversal-taint
+  fs.readFileSync(path.join("/srv/files", file));
+}
+
+export function destructuredXss(req: any, res: any) {
+  const { name } = req.query;
+  // ruleid: audit.js.xss-taint
+  res.send("<h1>" + name + "</h1>");
+}
+
+export function axiosObjectConfig(req: any) {
+  // ruleid: audit.js.ssrf-taint
+  axios({ url: req.query.url });
+}

@@ -359,13 +359,19 @@ func (s *ExplorationStore) SetNodeState(id int64, state string) error {
 // UpdateGoalPayload rewrites a goal node's payload text (and optional vulnclass);
 // scoped to kind='goal' so it can never mutate an intent/fact by id. Returns an
 // error if no such goal exists in this exploration.
+//
+// 只改 text/vulnclass 两个键，不能整份覆盖 payload：payload 里还挂着拷打状态
+// （interrogations，见 db/interrogation.go）等由其它路径维护的字段，整份重写会把
+// 次数预算/GapFactID/未验收标记/ pending 一起静默抹掉。vulnclass 为空时移除该键，
+// 保持与旧行为一致（旧实现整份重写本来就不含空 vulnclass）。
 func (s *ExplorationStore) UpdateGoalPayload(id int64, text, vulnclass string) error {
-	payload := map[string]any{"text": text}
-	if vulnclass != "" {
-		payload["vulnclass"] = vulnclass
-	}
-	raw, _ := json.Marshal(payload)
-	res, err := s.db.Exec(`UPDATE exploration_nodes SET payload=$1 WHERE id=$2 AND exploration_id=$3 AND kind='goal'`, string(raw), id, s.expID)
+	res, err := s.db.Exec(`
+UPDATE exploration_nodes
+SET payload = CASE
+        WHEN $2::text = '' THEN jsonb_set(payload - 'vulnclass', '{text}', to_jsonb($1::text), true)
+        ELSE jsonb_set(jsonb_set(payload, '{text}', to_jsonb($1::text), true), '{vulnclass}', to_jsonb($2::text), true)
+    END
+WHERE id=$3 AND exploration_id=$4 AND kind='goal'`, text, vulnclass, id, s.expID)
 	if err != nil {
 		return err
 	}
@@ -1057,6 +1063,32 @@ WHERE exploration_id=$1 AND (src_id IN (`+list+`) OR dst_id IN (`+list+`))`, arg
 	return out, rows.Err()
 }
 
+// ProvesSources lists the evidence node ids that prove goalID (src --proves--> goal),
+// oldest first. Queried directly instead of scanning Edges(5000): that scan has no
+// WHERE/ORDER BY, so on a large graph the newest rows (the proves edges added at
+// prove_goal time) are exactly the ones truncated away — making the interrogator
+// believe a goal was stamped with no evidence at all.
+func (s *ExplorationStore) ProvesSources(goalID int64) ([]int64, error) {
+	if s == nil || goalID <= 0 {
+		return nil, nil
+	}
+	rows, err := s.db.Query(`SELECT src_id FROM exploration_edges
+WHERE exploration_id=$1 AND rel=$2 AND dst_id=$3 ORDER BY src_id`, s.expID, RelProves, goalID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
 // Edge is one row from exploration_edges.
 type Edge struct {
 	From int64
@@ -1533,6 +1565,7 @@ func (s *ExplorationStore) TokenStatsBySession() ([]SessionTokenUsage, error) {
 		CASE
 			WHEN COALESCE(a.worker,'')='mainagent' THEN 'main:' || COALESCE(a.main_seg,0)::text
 			WHEN COALESCE(a.worker,'')='planner' THEN 'plan'
+			WHEN COALESCE(a.worker,'')='interrogator' THEN 'interrogator'
 			WHEN n.id IS NOT NULL THEN 'intent:' || n.id::text
 			ELSE ''
 		END AS session_key,
@@ -1542,7 +1575,7 @@ func (s *ExplorationStore) TokenStatsBySession() ([]SessionTokenUsage, error) {
 	LEFT JOIN exploration_nodes n
 	  ON n.id=a.node_id AND n.exploration_id=a.exploration_id AND n.kind='intent'
 	WHERE a.exploration_id=$1 AND a.kind='result'
-	  AND (COALESCE(a.worker,'') IN ('mainagent','planner') OR n.id IS NOT NULL)
+	  AND (COALESCE(a.worker,'') IN ('mainagent','planner','interrogator') OR n.id IS NOT NULL)
 	GROUP BY session_key
 	ORDER BY session_key`, s.expID)
 	if err != nil {

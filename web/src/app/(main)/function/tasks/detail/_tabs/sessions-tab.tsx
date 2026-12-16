@@ -10,6 +10,7 @@ import {
   CircleSlashIcon,
   CircleXIcon,
   ClockIcon,
+  GavelIcon,
   HistoryIcon,
   Loader2Icon,
   PaperclipIcon,
@@ -152,6 +153,7 @@ function sessionKeyOf(a: Activity): string {
   if (a.worker === "system" || a.kind === "llm_switch" || a.kind === "llm_failover") return "system";
   if (a.worker === "mainagent") return `main:${a.main_seg ?? 0}`; // one key per conversation segment
   if (a.worker === "planner") return "plan";
+  if (a.worker === "interrogator") return "interrogator"; // 目标拷打（目标级复核，无 intent_id）
   if (a.intent_id) return `intent:${a.intent_id}`;
   return "unknown";
 }
@@ -241,6 +243,7 @@ function fmtDuration(ms: number): string {
 const roleMeta = {
   mainagent: { label: "主 Agent", icon: UserIcon },
   planner: { label: "规划 Planner", icon: BrainIcon },
+  interrogator: { label: "目标拷打", icon: GavelIcon },
   worker: { label: "Workers", icon: RadioIcon },
   system: { label: "系统审计", icon: HistoryIcon },
 } as const;
@@ -280,6 +283,20 @@ const PLANNER_SESSION: Session = {
   last_activity: "",
 };
 
+// The interrogator session is the task-level acceptance track: every activity the
+// 「目标拷打」agent emits after a goal is stamped met (worker === "interrogator",
+// no intent_id). It is a fixed UI affordance like the planner session; history and
+// live frames both key off "interrogator".
+const INTERROGATOR_ID = "s-interrogator";
+const INTERROGATOR_SESSION: Session = {
+  id: INTERROGATOR_ID,
+  role: "interrogator",
+  title: "目标拷打 · 完成验收",
+  status: "done",
+  live: false,
+  last_activity: "",
+};
+
 // LLM provider switches are task-level audit events rather than agent output. The
 // history endpoint has no "system" filter, so this fixed session is populated by
 // scanning the generic incremental activity endpoint and then tailed by task SSE.
@@ -297,6 +314,7 @@ const SYSTEM_SESSION: Session = {
 function keyForSession(s: Session): string {
   if (s.role === "mainagent") return `main:${s.seg ?? 0}`;
   if (s.role === "planner") return "plan";
+  if (s.role === "interrogator") return "interrogator";
   if (s.role === "system") return "system";
   return `intent:${s.intent_id}`;
 }
@@ -1239,6 +1257,7 @@ export function SessionsTab({ taskId, canWrite = true }: { taskId: string; canWr
   );
   const currentMainKey = mainSessionKey(currentSeg);
   const plannerLive = recentLive("plan");
+  const interrogatorLive = recentLive("interrogator");
 
   // Which main segment is streaming RIGHT NOW. A main turn is serialized per task, so at
   // most one segment is live. Gate on the real running flag (sending / mainChatRunning)
@@ -1281,15 +1300,22 @@ export function SessionsTab({ taskId, canWrite = true }: { taskId: string; canWr
   );
 
   const sessions = React.useMemo(() => {
-    const items = [...mainSessions, { ...PLANNER_SESSION, live: plannerLive }, ...workerSessions, SYSTEM_SESSION];
+    const items = [
+      ...mainSessions,
+      { ...PLANNER_SESSION, live: plannerLive },
+      { ...INTERROGATOR_SESSION, live: interrogatorLive },
+      ...workerSessions,
+      SYSTEM_SESSION,
+    ];
     const located = focusSession ?? retainedSession;
     if (located && !items.some((s) => s.id === located.id)) items.push(located);
     return items;
-  }, [mainSessions, workerSessions, plannerLive, focusSession, retainedSession]);
+  }, [mainSessions, workerSessions, plannerLive, interrogatorLive, focusSession, retainedSession]);
 
   const grouped = {
     mainagent: sessions.filter((s) => s.role === "mainagent"),
     planner: sessions.filter((s) => s.role === "planner"),
+    interrogator: sessions.filter((s) => s.role === "interrogator"),
     worker: sessions.filter((s) => s.role === "worker"),
     system: sessions.filter((s) => s.role === "system"),
   };
@@ -1304,6 +1330,7 @@ export function SessionsTab({ taskId, canWrite = true }: { taskId: string; canWr
   );
   const isMain = active.role === "mainagent";
   const isPlanner = active.role === "planner";
+  const isInterrogator = active.role === "interrogator";
   const isSystem = active.role === "system";
   const activeKey = keyForSession(active);
   const activeState = store[activeKey];
@@ -1373,7 +1400,7 @@ export function SessionsTab({ taskId, canWrite = true }: { taskId: string; canWr
     // same SSE stream (worker="mainagent") as every agent step — no client-side
     // optimistic echo, hence no fabricated seq that could collide with real DB ids.
     if (isMain) return items;
-    if (isPlanner || isSystem) return items;
+    if (isPlanner || isInterrogator || isSystem) return items;
     // Worker session: the intent leads the transcript as a right-aligned "user"-style
     // message (the task handed to this worker), followed by its execution steps.
     const intentTitle = sessionMeta.get(active.id)?.title ?? active.title;
@@ -1390,6 +1417,7 @@ export function SessionsTab({ taskId, canWrite = true }: { taskId: string; canWr
   }, [
     isMain,
     isPlanner,
+    isInterrogator,
     isSystem,
     activeState,
     active.id,
@@ -1592,7 +1620,8 @@ export function SessionsTab({ taskId, canWrite = true }: { taskId: string; canWr
   const resolutionForSession = (session: Session): TaskLLMResolution | undefined => {
     if (!llmResolutions || session.inherited || session.role === "system") return undefined;
     if (session.role === "mainagent") return llmResolutions.mainagent;
-    if (session.role === "planner") return llmResolutions.planner;
+    // 拷打者与 planner 共用同一 runtime/provider。
+    if (session.role === "planner" || session.role === "interrogator") return llmResolutions.planner;
     return llmResolutions.worker;
   };
   const activeResolution = resolutionForSession(active);
@@ -1691,7 +1720,7 @@ export function SessionsTab({ taskId, canWrite = true }: { taskId: string; canWr
             )}
           >
             <div className="flex w-full flex-col gap-3 p-2">
-              {(["mainagent", "planner", "system", "worker"] as const).map((role) => {
+              {(["mainagent", "planner", "interrogator", "system", "worker"] as const).map((role) => {
                 const items = grouped[role];
                 if (!items.length) return null;
                 const Meta = roleMeta[role];

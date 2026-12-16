@@ -124,3 +124,12 @@ def redirect_fixed():
 def debug_on(app):
     # ruleid: audit.python.debug-enabled
     app.run(host="0.0.0.0", debug=True)
+
+
+def ssrf_session():
+    import requests
+
+    s = requests.Session()
+    u = request.args.get("u")
+    # ruleid: audit.python.ssrf-taint
+    s.get(u)

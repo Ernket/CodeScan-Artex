@@ -63,12 +63,18 @@ type Task struct {
 	DepartmentName string `json:"department_name,omitempty"`
 	CreatedBy      *int64 `json:"created_by,omitempty"`
 	// SourcePath 是任务源码目录（相对 data 根），来自上传的源码包；空=未上传源码。
-	SourcePath  string                 `json:"source_path,omitempty"`
+	SourcePath string `json:"source_path,omitempty"`
+	// InterrogationRounds 是本任务「拷打次数」的覆盖值：nil=跟随系统配置、0=关闭、
+	// 1..5=每个目标最多被拷打几轮（见 server/interrogation.go）。
+	InterrogationRounds *int `json:"interrogation_rounds,omitempty"`
 	FirstRunAt  int64                  `json:"first_run_at,omitempty"`
 	DeadlineAt  int64                  `json:"deadline_at,omitempty"`
 	Store       *pgdb.ExplorationStore `json:"-"`
 	Guard       *guard.Guard           `json:"-"`
 	notify      chan struct{}
+	// interroMu 保护 InterrogationRounds：它会被 HTTP 线程改、被拷打队列读，而
+	// lifecycleMu 保护的是另一组字段（状态机），混用会让两边的锁语义都变糊。
+	interroMu   sync.RWMutex
 	lifecycleMu sync.RWMutex
 	llmMu       sync.RWMutex
 
@@ -159,6 +165,26 @@ type taskLLMState struct {
 	ChainRevision  int64
 	FailoverState  string
 	FailoverReason string
+}
+
+// interrogationRoundsOverride 读本任务的拷打次数覆盖值（nil=跟随系统配置）。
+func (t *Task) interrogationRoundsOverride() *int {
+	if t == nil {
+		return nil
+	}
+	t.interroMu.RLock()
+	defer t.interroMu.RUnlock()
+	return cloneIntPtr(t.InterrogationRounds)
+}
+
+// setInterrogationRoundsOverride 写入覆盖值（nil=清除覆盖，回到系统配置）。
+func (t *Task) setInterrogationRoundsOverride(v *int) {
+	if t == nil {
+		return
+	}
+	t.interroMu.Lock()
+	t.InterrogationRounds = cloneIntPtr(v)
+	t.interroMu.Unlock()
 }
 
 func cloneInt64Ptr(value *int64) *int64 {
@@ -840,6 +866,16 @@ func unixNanoOrZero(t *time.Time) int64 {
 	return t.UnixNano()
 }
 
+// cloneIntPtr copies an optional int (server.Task holds its own copy so a later DB
+// update can't mutate the in-memory task behind its back).
+func cloneIntPtr(v *int) *int {
+	if v == nil {
+		return nil
+	}
+	out := *v
+	return &out
+}
+
 func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Interceptor) *Task {
 	return &Task{
 		ID: strconv.FormatInt(pt.ID, 10), ExpID: pt.ExplorationID,
@@ -859,6 +895,7 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 		CoverageEnabled: pt.CoverageEnabled,
 		DepartmentID:    cloneInt64Ptr(pt.DepartmentID), DepartmentName: pt.DepartmentName,
 		CreatedBy: cloneInt64Ptr(pt.CreatedBy), SourcePath: pt.SourcePath,
+		InterrogationRounds: cloneIntPtr(pt.InterrogationRounds),
 		FirstRunAt: unixOrZero(pt.FirstRunAt), DeadlineAt: unixOrZero(pt.DeadlineAt),
 		Store: store, Guard: guard.NewWithInterceptor(ic), notify: make(chan struct{}, 1),
 	}
@@ -1231,11 +1268,11 @@ func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued b
 	        ELSE 'resume'
 	    END,
 	    first_run_at=CASE
-	        WHEN $6='timeout' AND $2 NOT IN ('done','failed','timeout') THEN NULL
+	        WHEN $6 IN ('done','failed','timeout') AND $2 NOT IN ('done','failed','timeout') THEN NULL
 	        ELSE first_run_at
 	    END,
 	    deadline_at=CASE
-	        WHEN $6='timeout' AND $2 NOT IN ('done','failed','timeout') THEN NULL
+	        WHEN $6 IN ('done','failed','timeout') AND $2 NOT IN ('done','failed','timeout') THEN NULL
 	        ELSE deadline_at
 	    END
 	WHERE id=$1 AND deleted_at IS NULL AND status=$6

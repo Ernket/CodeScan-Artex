@@ -71,3 +71,14 @@ DSN = "postgres://app:S3cretPwd9@db.internal:5432/app"
 
 # ok: audit.generic.db-uri-credentials
 DSN_DOC = "postgres://user:password@localhost:5432/db"
+
+# 新增键名形态：secret_key / client_secret / DB_PASS 都带引号命中；
+# bypass 这类包含 pass 子串的键名不算凭证。
+# ruleid: audit.generic.hardcoded-secret
+secret_key = "7f3a9c2e8b1d4f6a"
+
+# ruleid: audit.generic.hardcoded-secret
+client_secret = "a9b8c7d6e5f4a3b2"
+
+# ok: audit.generic.hardcoded-secret
+bypass = "this_is_not_a_secret_value"

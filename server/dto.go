@@ -68,6 +68,11 @@ type TaskDTO struct {
 	DepartmentName string `json:"department_name,omitempty"`
 	CreatedBy      *int64 `json:"created_by,omitempty"`
 	SourcePath     string `json:"source_path,omitempty"`
+	// InterrogationRounds 是本任务覆盖的「拷打次数」：nil=跟随系统配置(interrogation_rounds
+	// 走 /api/settings)，0=本任务关闭，1..5=每个目标最多被拷打几轮。
+	// 只回传覆盖值、不回传"最终生效值"：后者由系统配置决定，界面自己合并即可，
+	// 后端不该在两个地方各算一遍（两处一旦不同步就是最难查的那种 bug）。
+	InterrogationRounds *int `json:"interrogation_rounds,omitempty"`
 	// 源码来源（仅 GitHub 导入时填充）。审计结论要能回溯到「哪次提交」，
 	// 这些字段从消费掉的那行 task_uploads 读出，不额外存一份。
 	SourceOrigin  string                  `json:"source_origin,omitempty"`
@@ -153,6 +158,7 @@ func taskDTO(t *Task, status string) TaskDTO {
 		DepartmentName:     t.DepartmentName,
 		CreatedBy:          t.CreatedBy,
 		SourcePath:         t.SourcePath,
+		InterrogationRounds: t.interrogationRoundsOverride(),
 	}
 }
 

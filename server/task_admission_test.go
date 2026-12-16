@@ -823,3 +823,79 @@ func TestPauseTaskToolUsesOrchestratorCancellationCause(t *testing.T) {
 		t.Fatalf("pause_task cancellation code=%q ok=%v, want paused_by_orchestrator", code, ok)
 	}
 }
+
+// TestDoneRevivalClearsSettlingAndResetsClock 钉住「经超时收尾落成 done 的任务被复活后
+// 不能残留 settling 闸门、也不能沿用过期截止时间」。
+//
+// 修复前：admitTaskWhen 只在 timeout→running 时清 settling，ApplyTaskAdmission 也只在
+// expectedStatus=timeout 时清 first_run_at/deadline_at。经 settleTask 落成 done 的任务
+// 仍带 settling=true，被拷打 reject（或人工加目标）复活为 running 后 plannerLoop 与
+// workerLoop 永远在 isSettling 处跳过——任务显示 running 实际冻死。
+func TestDoneRevivalClearsSettlingAndResetsClock(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) - skipping", err)
+	}
+	defer m.Close()
+	defer restoreConcurrencySetting(t, m)()
+	if err := m.SetConcurrency(true, 1); err != nil {
+		t.Fatal(err)
+	}
+
+	holder, err := m.CreateTask("done revival holder", "occupy slot", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := m.CreateTask("done revived task", "revive after timeout settle", nil, 120, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_, _ = m.DeleteTask(holder.ID, DeleteTaskOptions{})
+		_, _ = m.DeleteTask(task.ID, DeleteTaskOptions{})
+	}()
+	if _, err := m.StampTaskFirstRun(task.ID); err != nil {
+		t.Fatal(err)
+	}
+	oldClock := task.lifecycleSnapshot()
+	if oldClock.FirstRunAt == 0 || oldClock.DeadlineAt == 0 {
+		t.Fatalf("test setup did not stamp the original clock: %+v", oldClock)
+	}
+	if err := m.SetTaskStatus(task.ID, "done"); err != nil {
+		t.Fatal(err)
+	}
+
+	s := newAdmissionTestServer(m, nil)
+	s.engine.settling.Store(task.ID, true)
+	s.engine.deadline.Store(task.ID, oldClock.DeadlineAt)
+	s.engine.stamped.Store(task.ID, true)
+	s.engine.coordStarted.Store(task.ID, true)
+
+	queued, err := s.admitTask(task, "resume")
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := task.lifecycleSnapshot()
+	if !queued || state.Status != "running" || state.FirstRunAt != 0 || state.DeadlineAt != 0 {
+		t.Fatalf("done 复活未重置时钟或状态: queued=%v state=%+v", queued, state)
+	}
+	if s.engine.isSettling(task.ID) {
+		t.Fatal("done 复活后仍残留 settling 闸门，planner/worker 会永远跳过")
+	}
+	if _, ok := s.engine.deadline.Load(task.ID); ok {
+		t.Fatal("done 复活后残留旧 in-memory deadline")
+	}
+	if _, ok := s.engine.stamped.Load(task.ID); ok {
+		t.Fatal("done 复活后残留旧 first-run stamp")
+	}
+	if _, ok := s.engine.coordStarted.Load(task.ID); ok {
+		t.Fatal("done 复活后残留旧 coordinator 标记")
+	}
+	stored, err := m.pg.GetTask(mustTaskID(t, task.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored == nil || stored.FirstRunAt != nil || stored.DeadlineAt != nil {
+		t.Fatalf("done 复活未清空持久化时钟: %+v", stored)
+	}
+}

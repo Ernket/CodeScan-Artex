@@ -59,6 +59,9 @@ type Task struct {
 	CreatedBy *int64 `json:"created_by,omitempty"`
 	// SourcePath 是任务源码目录（相对 data 根的路径），上传源码包创建任务后写入。
 	SourcePath string `json:"source_path,omitempty"`
+	// InterrogationRounds 是本任务「拷打次数」的覆盖值：nil=跟随系统配置；0=本任务关闭
+	// 拷打；1..5=本任务每个目标最多被拷打几轮。见 server/interrogation.go。
+	InterrogationRounds *int `json:"interrogation_rounds,omitempty"`
 }
 
 // TaskDeleteResult reports optional related-data cleanup performed in the same
@@ -374,16 +377,48 @@ func insertTaskLLMProfiles(tx *sql.Tx, taskID int64, profileIDs []int64) error {
 const taskCols = `id, COALESCE(name,''), category_id,
 COALESCE((SELECT category.name FROM task_categories category WHERE category.id=tasks.category_id),''),
 description, goal, exploration_id, status, paused, queued, queued_at, COALESCE(queue_mode,''), llm_profile_id, active_llm_profile_id, COALESCE(parent_ref,''), pinned_at, created_at, completed_at, COALESCE(timeout_seconds,0), COALESCE(plan_heartbeat_seconds,300), COALESCE(coverage_enabled,true), first_run_at, deadline_at, department_id,
-COALESCE((SELECT dep.name FROM departments dep WHERE dep.id=tasks.department_id),''), created_by, COALESCE(source_path,'')`
+COALESCE((SELECT dep.name FROM departments dep WHERE dep.id=tasks.department_id),''), created_by, COALESCE(source_path,''), interrogation_rounds`
 
 func scanTask(sc interface{ Scan(...any) error }) (*Task, error) {
 	var t Task
-	if err := sc.Scan(&t.ID, &t.Name, &t.CategoryID, &t.CategoryName, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.Queued, &t.QueuedAt, &t.QueueMode, &t.LLMProfileID, &t.ActiveLLMProfileID, &t.ParentRef, &t.PinnedAt, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.PlanHeartbeatSeconds, &t.CoverageEnabled, &t.FirstRunAt, &t.DeadlineAt, &t.DepartmentID, &t.DepartmentName, &t.CreatedBy, &t.SourcePath); err != nil {
+	if err := sc.Scan(&t.ID, &t.Name, &t.CategoryID, &t.CategoryName, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.Queued, &t.QueuedAt, &t.QueueMode, &t.LLMProfileID, &t.ActiveLLMProfileID, &t.ParentRef, &t.PinnedAt, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.PlanHeartbeatSeconds, &t.CoverageEnabled, &t.FirstRunAt, &t.DeadlineAt, &t.DepartmentID, &t.DepartmentName, &t.CreatedBy, &t.SourcePath, &t.InterrogationRounds); err != nil {
 		return nil, err
 	}
 	t.Pinned = t.PinnedAt != nil
 	return &t, nil
 }
+
+// SetTaskInterrogationRounds 写入本任务的「拷打次数」覆盖值（nil=跟随系统配置）。
+// 只影响**之后**发生的目标盖章，不改动已经在跑的拷打队列。
+func (d *DB) SetTaskInterrogationRounds(id int64, rounds *int) (*Task, error) {
+	if rounds != nil {
+		v := *rounds
+		if v < 0 {
+			v = 0
+		}
+		if v > MaxInterrogationRounds {
+			v = MaxInterrogationRounds
+		}
+		rounds = &v
+	}
+	if rounds == nil {
+		if _, err := d.Exec(`UPDATE tasks SET interrogation_rounds=NULL WHERE id=$1`, id); err != nil {
+			return nil, err
+		}
+	} else {
+		if _, err := d.Exec(`UPDATE tasks SET interrogation_rounds=$2 WHERE id=$1`, id, *rounds); err != nil {
+			return nil, err
+		}
+	}
+	return d.GetTask(id)
+}
+
+// MaxInterrogationRounds 是「拷打次数」的硬上限（系统配置与任务覆盖共用）。
+//
+// 为什么有上限：每轮拷打都是一次完整 LLM 会话（读态势 + 抽检源码）。开放到两位数，
+// 一个把目标反复盖章的规划者就能把 token 预算烧在互相拉扯上；5 轮已经足够把
+// "到底做完没"问清楚，再多不是更严格，只是更贵。
+const MaxInterrogationRounds = 5
 
 // SetTaskSourcePath records where the task's audited source tree lives
 // (relative to the data root; "" clears it).

@@ -12,6 +12,7 @@ import {
   Building2Icon,
   CheckIcon,
   CircleAlertIcon,
+  GavelIcon,
   GitBranchIcon,
   PauseIcon,
   PlayIcon,
@@ -45,6 +46,7 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Label } from "@/components/ui/label";
 import { Separator } from "@/components/ui/separator";
 import { SidebarTrigger } from "@/components/ui/sidebar";
 import { Spinner } from "@/components/ui/spinner";
@@ -72,6 +74,10 @@ import { SessionsTab } from "./_tabs/sessions-tab";
 // 归属部门下拉里「不指定」的哨兵值：Radix Select 的 value 只能是字符串，
 // 而 api.setTaskDepartment(id, null) 才是移出部门的语义。
 const NO_DEPARTMENT = "__none__";
+
+// 拷打次数下拉里「跟随系统配置」的哨兵值：Radix Select 的 value 只能是字符串，
+// 而 api.setTaskInterrogation(id, null) 才是"清除本任务覆盖"的语义。
+const FOLLOW_SYSTEM = "__follow__";
 
 const TABS = [
   { value: "sessions", label: "会话" },
@@ -244,6 +250,127 @@ function TaskLLMControl({
           >
             {saving && <Spinner data-icon="inline-start" />}
             {saveLabel}
+          </Button>
+        </div>
+      </PopoverContent>
+    </Popover>
+  );
+}
+
+function TaskInterrogationControl({
+  task,
+  canWrite,
+  onUpdated,
+}: {
+  task: Task;
+  canWrite: boolean;
+  onUpdated: () => void;
+}) {
+  const [open, setOpen] = React.useState(false);
+  const [globalRounds, setGlobalRounds] = React.useState<number | null>(null);
+  const [draft, setDraft] = React.useState<string>(FOLLOW_SYSTEM);
+  const [saving, setSaving] = React.useState(false);
+
+  const override = task.interrogation_rounds;
+  // globalRounds 未拉回时不能假装 "生效值 = 0"：那会显示成"不拷打"，是一句错的断言
+  // （实际只是还没读到）。未知名就明说未知名。
+  const effective = override ?? globalRounds;
+
+  // 系统配置只在打开时才拉：详情页的主要请求已经够多，这一项是低频的二级信息。
+  const handleOpenChange = (next: boolean) => {
+    setOpen(next);
+    if (!next) return;
+    setDraft(override == null ? FOLLOW_SYSTEM : String(override));
+    api
+      .settings()
+      .then((s) => setGlobalRounds(typeof s.interrogation_rounds === "number" ? s.interrogation_rounds : 0))
+      .catch(() => undefined);
+  };
+
+  let label = "拷打 跟随";
+  if (override === 0) label = "拷打 关闭";
+  else if (override != null) label = `拷打 ×${override}`;
+  const title = override == null
+    ? `拷打次数跟随系统配置（当前 ${globalRounds ?? "?"} 轮）`
+    : `本任务拷打次数：${override === 0 ? "已关闭" : `${override} 轮`}`;
+
+  const save = async () => {
+    if (!canWrite) return;
+    const value = draft === FOLLOW_SYSTEM ? null : Number(draft);
+    setSaving(true);
+    try {
+      await api.setTaskInterrogation(task.id, value);
+      toast.success(value == null ? "已改为跟随系统配置" : value === 0 ? "已关闭本任务的拷打" : `已设为每个目标最多拷打 ${value} 轮`);
+      setOpen(false);
+      onUpdated();
+    } catch (error) {
+      toast.error("保存失败：" + (error as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Popover open={open} onOpenChange={handleOpenChange}>
+      <PopoverTrigger asChild>
+        <Button size="sm" variant="outline" aria-label="查看或修改本任务拷打次数" title={title}>
+          <GavelIcon data-icon="inline-start" />
+          <span className="hidden max-w-32 truncate lg:inline">{label}</span>
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent align="start" className="w-[min(26rem,calc(100vw-2rem))] gap-4 p-4">
+        <PopoverHeader>
+          <PopoverTitle>任务拷打次数</PopoverTitle>
+          <PopoverDescription>
+            规划者把某个目标标记为完成时，平台会另起一个「拷打」agent 加载 PUA
+            方法找茬：不只核对完成度与证据，哪怕目标已完成、指标都对得上，也会继续挑更深一层的审计方向，
+            判不通过就把目标退回逼规划者往深里挖；次数用完后若仍未通过，会给一轮不计次数的补验，
+            仍未通过则放行但标注「未经复审」。
+          </PopoverDescription>
+        </PopoverHeader>
+
+        <div className="flex items-center justify-between gap-3">
+          <Label htmlFor="task-interrogation-rounds" className="text-sm font-normal text-muted-foreground">
+            每个目标最多拷打
+          </Label>
+          <Select value={draft} onValueChange={setDraft} disabled={saving || !canWrite}>
+            <SelectTrigger id="task-interrogation-rounds" className="w-44">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value={FOLLOW_SYSTEM}>
+                跟随系统配置{globalRounds != null ? `（${globalRounds} 轮）` : ""}
+              </SelectItem>
+              <SelectItem value="0">关闭（本任务不拷打）</SelectItem>
+              {[1, 2, 3, 4, 5].map((n) => (
+                <SelectItem key={n} value={String(n)}>
+                  {n} 轮
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+
+        <p className="text-muted-foreground text-xs">
+          当前生效：
+          {effective == null ? "读取中…" : effective === 0 ? "不拷打" : `${effective} 轮`}
+          {override == null ? "（继承系统配置）" : "（本任务覆盖）"}
+          。每轮拷打都是一次完整 LLM 会话；改动只影响之后的目标盖章。
+        </p>
+
+        <div className="flex justify-end gap-2">
+          <Button type="button" variant="outline" size="sm" onClick={() => setOpen(false)}>
+            关闭
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            onClick={save}
+            disabled={saving || !canWrite}
+            title={writeTitle(canWrite, "保存本任务拷打次数")}
+          >
+            {saving && <Spinner data-icon="inline-start" />}
+            {saving ? "保存中" : "保存"}
           </Button>
         </div>
       </PopoverContent>
@@ -502,6 +629,7 @@ function TaskDetailInner() {
             </Button>
           )}
           <TaskLLMControl task={task} profiles={profiles} canWrite={canWrite} onUpdated={load} />
+          <TaskInterrogationControl task={task} canWrite={canWrite} onUpdated={load} />
           <StatusBadge domain={terminal ? "task" : "engine"} value={terminal ? task.status : engineMode} dot />
           {canArchive && canWrite ? (
             <AlertDialog>
