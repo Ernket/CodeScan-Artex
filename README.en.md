@@ -12,10 +12,10 @@ An LLM multi-agent **static code audit platform** (Go backend + Next.js frontend
 
 <div align="center">
 
-| WeChat group | Official account |
-| :---: | :---: |
-| <img src="screenshots/wx.jpg" width="240" alt="WeChat group" /> | <img src="screenshots/gzh.jpg" width="240" alt="Official account" /> |
-| Scan to join the group (valid for 7 days) | Scan to follow "E条咸鱼" |
+| Official account |
+| :---: |
+| <img src="screenshots/gzh.jpg" width="240" alt="Official account" /> |
+| Scan to follow "E条咸鱼" and get in touch to join the group |
 
 </div>
 

@@ -12,10 +12,10 @@ LLM 多 Agent 驱动的 **静态代码审计平台**（Go 后端 + Next.js 前�
 
 <div align="center">
 
-| 微信交流群 | 公众号 |
-| :---: | :---: |
-| <img src="screenshots/wx.jpg" width="240" alt="微信交流群" /> | <img src="screenshots/gzh.jpg" width="240" alt="公众号" /> |
-| 扫码进群交流（7 天内有效） | 扫码关注「E条咸鱼」 |
+| 公众号 |
+| :---: |
+| <img src="screenshots/gzh.jpg" width="240" alt="公众号" /> |
+| 扫码关注「E条咸鱼」，联系入群 |
 
 </div>
 
