@@ -6,6 +6,45 @@ Important changes to this project are documented in this file. The format is bas
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-18
+
+### Static Scan Leads (Semgrep)
+
+- **Semgrep is no longer bundled and is now opt-in like Noir**: `build.sh` and the release workflow no longer download or package a CPython + semgrep runtime; the bundle dependency manifest/license copy and the built-in runtime resolution/bootstrap code are removed. The release archive keeps only the artex binary and the existing built-in assets, while the rule packs remain embedded via `go:embed`. Users who want the feature install Semgrep themselves (e.g. `pip install semgrep`) and point `semgrep.bin` in `config.json`, `ARTEX_SEMGREP_BIN`, or the new "System Settings → Static scan leads · Semgrep" card at the executable; a directory containing `semgrep(.exe)` or a virtual-environment root also works, and an explicitly entered `semgrep` command name is resolved through PATH.
+- **An empty `semgrep.bin` means disabled; the engine is never discovered implicitly**: `ResolveRunner` no longer falls back to a `semgrep/` runtime next to the binary or to PATH. Without configuration no scan is scheduled and no run-status row is written; the task detail "Scan leads" tab says the feature is not enabled and shows how to configure it, and a manual rescan returns 409. The settings-page `semgrep_bin` is stored in the DB and overrides env/`config.json` (mirroring `noir_bin`), and is validated when saved; `disabled: true` / `ARTEX_SEMGREP=off` remains the highest-precedence off switch. A configured but unavailable path is still recorded as `unavailable` with the reason shown in the UI and never affects the audit task.
+- **Rules can now be customized at runtime without rebuilding**: `config.json` gains `semgrep.rules_dir` (environment variable `ARTEX_SEMGREP_RULES_DIR`; the settings-page `semgrep_rules_dir` is stored in the DB and falls back when cleared). Empty = use the built-in packs embedded via `go:embed`; non-empty = use only the `.yml` / `.yaml` rule files under that directory (subdirectories included). The directory is re-read in place and re-hashed on every scan, so editing/adding/removing rules takes effect on the next upload, task start or manual rescan without a rebuild or restart. `semgrepLeadsReusable` compares the hash of the currently effective rule set; a configured custom directory that is missing, not a directory, or contains no rule files records a `failed` scan with the reason instead of silently falling back to built-ins. Saving from the settings page validates the directory, and `Run` absolutizes the `--config` path so it resolves correctly with the source root as cwd.
+- **Release and test alignment**: release CI drops the bundled-runtime verification, asserts that the release zip contains no `semgrep/` runtime directory, and keeps validating rules/fixtures with a separately installed semgrep. Live `semgrep/` integration tests now run only when `SEMGREP_BIN` is explicitly set; new tests cover the explicitly configured end-to-end path and the "empty bin does not auto-enable" contract.
+
+### Task Memory Consolidation (Dreamer)
+
+A **task-level, background memory consolidation** feature, off by default. It condenses task activities and facts into reviewable candidates in batches; every candidate keeps its exact source excerpt, origin and confidence qualifiers instead of a model-written summary, and candidates are **read-only** — never persisted, never executed, never able to bypass approval. Writing them back requires operator confirmation and produces ordinary exploration nodes.
+
+- Enablement, lease, usage and the read cursor are persisted per task; a candidate batch is an independent display snapshot, so later edits or deletions of the original records do not rewrite older references
+- Consumed activities are tracked by ID, so activities committed later with smaller IDs are not skipped by a sequence cursor
+- The task detail page gains a candidates panel and a settings panel; settings use revision-based optimistic concurrency
+- Text is passed through outbound redaction (below) before it becomes candidate text
+
+### Knowledge Base / Weapon Library
+
+New `kb/` package and a read-only browser at `/system/kb`:
+
+- Talks to an external `knowledge.db` (DSH's `poc` table) and **never ALTERs its schema**; supports keyword/category search, attachment preview and feeding an entry to the current task
+- The platform's own polarity/category overrides live in the PostgreSQL side table `kb_entry_meta`, linked by stable code; browsing never counts as "reuse" — only the agent's `kb_get` does
+- New `kb_curator` agent: verified findings are turned into knowledge-base entries automatically; dispatch state lives in `settings` rather than memory, so a restart does not re-dispatch the same findings
+- Import / export and backfill for knowledge-base entries
+
+### Chat Bridge Outbound Redaction
+
+New `chatbridge` package that treats anything sent to a chat app as an **external data surface**:
+
+- By default only fixed wording, titles, statuses, counts and links are sent; free-form text (e.g. a main-agent answer excerpt) requires an explicit opt-in and must pass through `SafeText`
+- `SafeText` drops fenced and indented code blocks, replaces caller-supplied task credentials, masks private-key blocks, credentials in URLs, `Authorization` / `Cookie` headers, bearer tokens and JWTs, and truncates to a length bound
+
+### Other
+
+- Task archive/restore now covers the Dreamer tables (`task_dreamer_state` / `task_dreamer_activity` / `task_dreamer_batches`)
+- The settings page gains a "Static scan leads · Semgrep" card (engine path / custom rules directory) sharing the same precedence chain as `config.json` and environment variables
+
 ## [0.4.1] - 2026-12-17
 
 ### Goal Interrogation (post-completion acceptance)

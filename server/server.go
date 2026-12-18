@@ -23,6 +23,7 @@ import (
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/githubsrc"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/kb"
 	"github.com/Autumn-27/artex/llmpool"
 	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/artex/report"
@@ -36,14 +37,15 @@ import (
 // startup (which in turn gets it from -ldflags "-X main.version=<tag>").
 // Defaults to the current release so a plain `go build` still reports a
 // comparable version. Exposed to the frontend via GET /api/health.
-var BuildVersion = "0.4.1"
+var BuildVersion = "0.4.2"
 
 // Server exposes the ARTEX backend over a JSON HTTP API for the shadcn/ui
 // frontend.
 type Server struct {
-	m      *Manager
-	engine *Engine
-	ctx    context.Context
+	dreamer *dreamerService
+	m       *Manager
+	engine  *Engine
+	ctx     context.Context
 
 	// GitHub 源码导入（见 task_source_github.go）。client 懒初始化，测试可注入。
 	githubMu   sync.Mutex
@@ -142,6 +144,13 @@ type Server struct {
 	archiveWake chan struct{}
 	archiveWG   sync.WaitGroup
 	side        *sideQuestionState
+
+	// kb 是跨靶标知识库（武器库）客户端，nil = 未配置/停用。由 main 通过
+	// SetKnowledge 注入，agent 侧通过 agent.KB 使用同一实例。
+	kb *kb.Client
+	// 入库员自动派发的去重状态（见 kb_curator_auto.go）。懒加载自 settings。
+	kbCuratorMu    sync.Mutex
+	kbCuratorFired map[int64]bool
 }
 
 // provEntry is a cached provider + its config for one LLM profile id.
@@ -271,6 +280,10 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		if err := s.seedInterrogator(); err != nil {
 			log.Printf("[拷打] 拷打 Agent 种子化: %v", err)
 		}
+		// 入库员 Agent（kb_curator）：把投喂材料整理成知识库条目并落库。
+		// 必须在 seedOrchestrationTools / wireTools 之后（kb_* 工具行已存在才能追加绑定）。
+		s.seedKBCuratorAgent()
+		s.fixKBCuratorToolBinding()
 		go s.evidenceStore().RunGC(s.ctx)
 		s.seedPythonInterpreter()     // 自定义脚本工具:开机检测 python 解释器入库(仅空时)
 		go newScheduler(s).Run(s.ctx) // P3 触发器调度(定时/finding/目标事件),仅自定义 agent
@@ -300,6 +313,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	s.restoreTaskRuntimes()
 	go s.reconcileConcurrency()
 	s.startTaskArchiveWorker()
+	s.startDreamer()
 	s.wireInterceptReviewer() // LLM 兜底审批:未命中拦截规则的命令交给模型判定
 	return s
 }
@@ -545,6 +559,18 @@ func (s *Server) loadProfileConfig(id int64) (agent.Config, bool) {
 	if err != nil || p == nil {
 		return agent.Config{}, false
 	}
+	cfg, ok := configFromProfile(p)
+	if !ok {
+		return agent.Config{}, false
+	}
+	s.applyProfileRetry(&cfg, p)
+	return cfg, true
+}
+
+// configFromProfile maps a stored LLM profile to the runtime provider config.
+// Optional background work must use only stored task/global profiles, never an
+// environment-only provider that task execution does not use.
+func configFromProfile(p *db.LLMProfile) (agent.Config, bool) {
 	cfg := agent.ConfigFrom(p.Format, p.Model, p.BaseURL, p.APIKey, p.Proxy)
 	cfg.RatePerSecond, cfg.RatePerMinute = p.RatePerSecond, p.RatePerMinute
 	cfg.ContextWindowK = p.ContextWindowK
@@ -553,7 +579,6 @@ func (s *Server) loadProfileConfig(id int64) (agent.Config, bool) {
 	cfg.Stream = p.Streaming
 	cfg.MaxTokens, cfg.MaxTokensField = p.MaxTokens, p.MaxTokensField
 	cfg.SessionHeaderKey = p.SessionHeaderKey
-	s.applyProfileRetry(&cfg, p)
 	if cfg.APIKey == "" {
 		return cfg, false
 	}
@@ -759,6 +784,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/task-templates/{id}", s.pgDeleteTaskTemplate)
 	mux.HandleFunc("GET /api/tasks/{id}", s.getTask)
 	mux.HandleFunc("PATCH /api/tasks/{id}", s.updateTaskMetadata)
+	// Dreamer：默认关闭的任务级记忆整理。候选只读；设置按修订号做乐观并发。
+	mux.HandleFunc("GET /api/tasks/{id}/dreamer/candidates", s.taskDreamerCandidates)
+	mux.HandleFunc("GET /api/tasks/{id}/dreamer/settings", s.taskDreamerSettings)
+	mux.HandleFunc("PUT /api/tasks/{id}/dreamer/settings", s.taskDreamerSettings)
 	mux.HandleFunc("PATCH /api/tasks/{id}/category", s.updateTaskCategory)
 	// 任务级资产拦截/允许规则
 	mux.HandleFunc("GET /api/tasks/{id}/intercept-rules", s.taskInterceptListRules)
@@ -971,6 +1000,15 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/sync/scopesentry/projects", s.syncSSProjects)
 	mux.HandleFunc("GET /api/sync/scopesentry/tasks", s.syncSSTasks)
 	mux.HandleFunc("POST /api/sync/scopesentry/sync", s.syncSSRun)
+	// 知识库/武器库（只读浏览页 /system/kb；浏览不记复用，复用只属于 agent 的 kb_get）
+	mux.HandleFunc("GET /api/kb/status", s.kbStatus)
+	// 知识库外部交换：导出成可移植 JSON / 从别人的 JSON 合并进来
+	mux.HandleFunc("GET /api/kb/export", s.kbExport)
+	mux.HandleFunc("POST /api/kb/import", s.kbImport)
+	mux.HandleFunc("GET /api/kb/search", s.kbSearch)
+	mux.HandleFunc("GET /api/kb/entry", s.kbEntry)
+	mux.HandleFunc("GET /api/tasks/{id}/kb-candidates", s.kbTaskCandidates)
+	mux.HandleFunc("POST /api/kb/entry", s.kbCreateEntry)
 	// Skill CRUD (文件系统)
 	mux.HandleFunc("GET /api/skills", s.fsListSkills)
 	mux.HandleFunc("POST /api/skills", s.fsCreateSkill)
@@ -2537,6 +2575,11 @@ func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
 		if !notified && from != *body.Status {
 			log.Printf("[notify] 状态变更事件未登记 finding=%d %s→%s（状态已更新）", id, from, *body.Status)
 		}
+		// 漏洞置为「已确认」= verified 那一刻 → 异步回填跨靶标知识库
+		// （失败只告警；三件套不满足时跳过，见 server/kb_backfill.go）。
+		if *body.Status == db.FindingConfirmed && from != db.FindingConfirmed {
+			s.scheduleKBBackfill(id)
+		}
 	}
 	if body.Severity != nil {
 		if !db.ValidSeverity(*body.Severity) {
@@ -3555,6 +3598,7 @@ func (s *Server) settingsPayload() map[string]any {
 		concLimit = defaultConcurrencyLimit // 关闭时也回显一个合理默认值给 UI
 	}
 	noirView := s.noirSettingsView()
+	semgrepView := s.semgrepSettingsView()
 	return map[string]any{
 		"traffic_capture":          s.m.TrafficEnabled(),
 		"agent_traffic_binding":    s.m.pg.GetBool(settingAgentTrafficBinding, false),
@@ -3594,6 +3638,19 @@ func (s *Server) settingsPayload() map[string]any {
 		"noir_config_bin":      noirView.Config,
 		"noir_effective_bin":   noirView.Effective,
 		"noir_timeout_seconds": noirView.Timeout,
+		// 可选静态扫描引擎（Semgrep）。同样不随包分发：只有用户显式配置才启用。
+		// semgrep_bin 是系统设置里的覆盖值（空=未覆盖）；semgrep_config_bin 是
+		// config.json/env 的值；semgrep_effective_bin 是当前生效的可执行文件。
+		// semgrep_rules_dir 是自定义规则目录的覆盖值，留空回落到 config.json/env；
+		// 两者都空 = semgrep_effective_rules_dir 为空 = 使用二进制内置规则包。
+		"semgrep_bin":                 semgrepView.Stored,
+		"semgrep_config_bin":          semgrepView.Config,
+		"semgrep_effective_bin":       semgrepView.Effective,
+		"semgrep_timeout_seconds":     semgrepView.Timeout,
+		"semgrep_disabled":            semgrepView.Disabled,
+		"semgrep_rules_dir":           semgrepView.RulesStored,
+		"semgrep_config_rules_dir":    semgrepView.RulesConfig,
+		"semgrep_effective_rules_dir": semgrepView.RulesEffective,
 	}
 }
 
@@ -3652,7 +3709,15 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		// 回落到 config.json / 环境变量；null 表示本次不改。改了之后下一次建索引会因外部
 		// 指纹变化而重建。
 		NoirBin *string `json:"noir_bin"`
-		Workers *int    `json:"workers"` // 并发工作 agent 数(>0)；对之后启动的任务生效
+		// SemgrepBin 是可选静态扫描引擎的可执行文件（或所在目录，或已安装到 PATH 的
+		// 命令名）。"" 表示清除系统设置覆盖，回落到 config.json / 环境变量；null 表示
+		// 本次不改。未配置时静态扫描不启用，下一次上传/启动/重扫时按新值决定。
+		SemgrepBin *string `json:"semgrep_bin"`
+		// SemgrepRulesDir 是可选的自定义规则目录（.yml / .yaml，可含子目录）。"" 表示
+		// 清除系统设置覆盖，回落到 config.json / 环境变量；两边都没配则使用内置规则。
+		// 非空时在服务端校验目录存在且至少含一个规则文件，保存的是规范化绝对路径。
+		SemgrepRulesDir *string `json:"semgrep_rules_dir"`
+		Workers         *int    `json:"workers"` // 并发工作 agent 数(>0)；对之后启动的任务生效
 		// 任务并发上限:同时「运行中」的任务数上限。关闭=不限;开启后新建任务超限则排队,有空位自动启动。
 		ConcurrencyEnabled *bool `json:"task_concurrency_enabled"`
 		ConcurrencyLimit   *int  `json:"task_concurrency_limit"`
@@ -3798,6 +3863,33 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if err := s.m.pg.SetSetting(settingNoirBin, v); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.SemgrepBin != nil {
+		// Validate on the server, same as Noir: the value is handed to exec, and a typo
+		// should surface here instead of silently leaving every later scan unavailable.
+		v := strings.TrimSpace(*req.SemgrepBin)
+		if err := validateSemgrepBin(v); err != nil {
+			writeErr(w, 400, "Semgrep 可执行文件不可用："+err.Error())
+			return
+		}
+		if err := s.m.pg.SetSetting(settingSemgrepBin, v); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.SemgrepRulesDir != nil {
+		// Validate on the server: an unreadable/empty rule directory would make every
+		// later scan fail, so a typo should be rejected when it is saved. "" clears the
+		// override and falls back to config.json/env or the built-in packs.
+		v, err := normalizeSemgrepRulesDir(*req.SemgrepRulesDir)
+		if err != nil {
+			writeErr(w, 400, "Semgrep 规则目录不可用："+err.Error())
+			return
+		}
+		if err := s.m.pg.SetSetting(settingSemgrepRulesDir, v); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}

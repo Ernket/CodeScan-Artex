@@ -2,8 +2,7 @@
 // 未命中的一律返回安全默认（[] / {} / {ok:true}），保证任何页面都不崩。
 // 只在 NEXT_PUBLIC_MOCK=1 时经由 api.ts 的 http() 短路进入这里。
 
-import { demoHistoryCommitPage, demoRangeHistory, demoRangeImpact, demoRangePreview, demoSelectedHistory, demoSourceHistory, demoVersionImpact } from "./source-history";
-
+import { ApiError } from "../api-error";
 import {
   classifyCompanyScopeLine,
   companyScopeRuleError,
@@ -41,6 +40,7 @@ import type {
   UserAccount,
 } from "../types";
 import * as D from "./data";
+import { demoHistoryCommitPage, demoRangeHistory, demoRangeImpact, demoRangePreview, demoSelectedHistory, demoSourceHistory, demoVersionImpact } from "./source-history";
 
 const delay = (ms = 120) => new Promise((r) => setTimeout(r, ms));
 
@@ -73,6 +73,7 @@ const mockFindings = structuredClone(D.findings);
 const mockLLMRecords = structuredClone(D.llmRecords);
 const mockTaskTemplates = structuredClone(D.taskTemplates);
 const mockTaskCategories = structuredClone(D.taskCategories);
+const mockDreamerSettings = new Map<string, { enabled: boolean; revision: string }>();
 const mockConversations = structuredClone(D.conversations);
 const mockRetests: FindingRetest[] = [];
 const mockRetestMessages: Record<number, Activity[]> = {};
@@ -1616,6 +1617,30 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     sortMockTasks();
     return structuredClone(task);
   }
+  if (
+    seg[0] === "tasks" &&
+    seg.length === 4 &&
+    seg[2] === "dreamer" &&
+    seg[3] === "settings" &&
+    (m === "GET" || m === "PUT")
+  ) {
+    if (!mockTasks.some((item) => item.id === seg[1])) throw new Error("任务不存在");
+    let current = mockDreamerSettings.get(seg[1]) ?? { enabled: false, revision: "0" };
+    if (m === "PUT") {
+      if (typeof b.enabled !== "boolean" || typeof b.revision !== "string") {
+        throw new ApiError("Invalid settings", 400);
+      }
+      if (current.enabled !== b.enabled) {
+        if (current.revision !== b.revision) throw new ApiError("Dreamer settings changed", 409);
+        current = { enabled: b.enabled, revision: String(Number(current.revision) + 1) };
+        mockDreamerSettings.set(seg[1], current);
+      }
+    }
+    return { ...current, passes_today: 0, input_tokens: 0, output_tokens: 0 };
+  }
+  if (seg[0] === "tasks" && seg.length === 4 && seg[2] === "dreamer" && seg[3] === "candidates" && m === "GET") {
+    return { items: [], next_before: "" };
+  }
   if (seg[0] === "tasks" && seg.length === 3 && seg[2] === "interrogation" && m === "PUT") {
     const task = mockTasks.find((item) => item.id === seg[1]);
     if (!task) throw new Error("任务不存在");
@@ -2597,6 +2622,10 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (path === "/settings" && m === "PUT") {
     const next = { ...D.settings, ...b };
     next.noir_effective_bin = next.noir_bin || next.noir_config_bin || "";
+    next.semgrep_effective_bin = next.semgrep_disabled ? "" : next.semgrep_bin || next.semgrep_config_bin || "";
+    next.semgrep_effective_rules_dir = next.semgrep_disabled
+      ? ""
+      : next.semgrep_rules_dir || next.semgrep_config_rules_dir || "";
     return next;
   }
   if (path === "/settings/web-search/test") return { ok: true, count: 5, backend: D.settings.web_search_backend };
@@ -3016,6 +3045,7 @@ function demoTaskLeads(taskId: string) {
     leads_path: "sourceref/index/leads.txt",
     engine: "semgrep",
     available: true,
+    configured: true,
     bin: "/usr/local/bin/semgrep",
   };
 }

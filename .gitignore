@@ -69,6 +69,5 @@ artex-dev.exe
 # WorkBuddy 本地记忆/会话数据（含本机信息，不提交）
 .workbuddy/
 
-# 打包时下载/解包的内置 semgrep 运行时（见 build.sh 与 semgrep/bundle/）
-/.semgrep-bundle-cache/
+# 本地打包 / 构建产物（不提交）
 /build/

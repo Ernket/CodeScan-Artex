@@ -19,6 +19,7 @@ import {
   ShieldAlert,
   ShieldBan,
   Sparkles,
+  Swords,
   Target,
   Terminal,
   Users,
@@ -88,6 +89,14 @@ export const sidebarItems: NavGroup[] = [
       { id: "workspace", title: "工作空间", url: "/function/workspace", icon: FolderOpen, adminOnly: true },
       { id: "traffic", title: "流量", url: "/function/traffic", icon: Activity, adminOnly: true },
       { id: "commands", title: "工具调用记录", url: "/function/commands", icon: Terminal, adminOnly: true },
+    ],
+  },
+  {
+    id: 3,
+    label: "知识库",
+    items: [
+      // 只移植武器库；CVE 语料库不在本平台分发。
+      { id: "kb", title: "武器库（知识库）", url: "/system/kb", icon: Swords, adminOnly: true },
     ],
   },
   {

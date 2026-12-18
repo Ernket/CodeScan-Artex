@@ -55,6 +55,9 @@ var adminOnlyAreas = []string{
 	// 工作空间：所有任务源码与 agent 产物的共享工作目录
 	"/api/workspace",
 
+	// 知识库（武器库）：内容包含跨靶标攻击沉淀与会话/导出入
+	"/api/kb",
+
 	// 资产同步（ScopeSentry 数据源与导入）
 	"/api/sync",
 

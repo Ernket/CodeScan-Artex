@@ -32,7 +32,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -106,12 +105,10 @@ type Result struct {
 // Options bounds one scan. Every zero value falls back to Defaults(), so a caller can
 // pass Options{} and still get the production behaviour.
 type Options struct {
-	// Bin is the CONFIGURED engine selector (semgrep.bin / ARTEX_SEMGREP_BIN), passed
-	// through verbatim: "" means "pretend the caller set nothing", so ResolveRunner
-	// still gets to try the bundled runtime and then PATH.
-	//
-	// Never pass a path that ResolveRunner already produced — that skips the bundled
-	// runtime's Args/Env (see Available).
+	// Bin is the configured engine selector (semgrep.bin / ARTEX_SEMGREP_BIN / the
+	// settings-page override): an executable path, a directory containing semgrep(.exe),
+	// or a bare command name such as "semgrep" resolved through PATH. Empty means no
+	// engine is configured; Run fails with ErrNotAvailable instead of auto-detecting one.
 	Bin   string
 	Rules string // directory holding the .yml rule packs (see PrepareRules)
 	// RulesHash is the digest reported with the scan. PrepareRules returns it next to
@@ -189,149 +186,109 @@ func (o Options) withDefaults() Options {
 	return o
 }
 
-// ErrNotAvailable means no semgrep engine was found. Callers treat it as
-// "feature off", never as a task failure.
-var ErrNotAvailable = errors.New("semgrep: 未找到可执行文件")
+// ErrNotAvailable means no semgrep engine is configured, or the configured executable
+// cannot be found. Callers treat it as a configuration state, never as a task failure.
+var ErrNotAvailable = errors.New("semgrep: 未配置或找不到可执行文件")
 
-// Runner is one fully-resolved way to invoke the engine: the executable, plus the
-// fixed arguments and environment it needs.
+// Runner is one resolved way to invoke the engine.
 //
-// It exists because a release package can ship its own CPython + semgrep runtime
-// (see semgrep/bundle/), and that interpreter cannot be started the way a normal
-// `semgrep` binary is: `python -m semgrep` prints a deprecation notice and exits 2,
-// so the entry point has to be reached through `-c`. Keeping the distinction in a
-// struct means Run/Version stay one code path for all three shapes.
+// Semgrep is an external tool the user installs and configures explicitly (like OWASP
+// Noir): nothing is bundled, so there is no interpreter/bootstrap to carry around. The
+// struct keeps Run and Version on one code path and leaves room for future launcher
+// shapes, but today it only names the executable.
 type Runner struct {
-	Bin  string   // executable to start
-	Args []string // arguments that must precede the scan flags
-	Env  []string // extra environment for this runner (KEY=VALUE)
+	Bin string // executable to start
 }
 
-// bundledRoot is the directory a release package puts the runtime in, next to the
-// executable. build.sh --release fills it; a plain `go build` never has it.
-const bundledRoot = "semgrep"
+// executableInDir looks for the semgrep launcher inside a user-configured directory.
+// Besides the directory itself, the common Python environment layouts are accepted:
+// a venv root ("<venv>/Scripts/semgrep.exe" on Windows, "<venv>/bin/semgrep" on Unix)
+// and the pip console-script directory itself.
+func executableInDir(dir string) (string, bool) {
+	dirs := []string{dir}
+	if filepath.Base(dir) != "Scripts" && filepath.Base(dir) != "bin" {
+		dirs = append(dirs, filepath.Join(dir, "Scripts"), filepath.Join(dir, "bin"))
+	}
+	for _, d := range dirs {
+		for _, name := range []string{"semgrep.exe", "semgrep"} {
+			p := filepath.Join(d, name)
+			if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
+				return p, true
+			}
+		}
+	}
+	return "", false
+}
 
-// pyBootstrap starts pysemgrep from the bundled runtime.
+// ResolveBinary turns a configured selector into an executable path:
 //
-// sys.path.insert covers the case where the wheels were extracted outside the
-// interpreter's own site-packages, and the win32 branches cover pywin32: its
-// layout (win32/, win32/lib, pywin32_system32/) is normally wired up by a .pth
-// file, which is only processed for real site directories. Adding the DLL
-// directory is what makes `import win32api` resolve pywintypes3xx.dll — without
-// it semgrep fails to import its own cli module on Windows.
+//   - an existing file is used as-is;
+//   - a directory is searched for semgrep.exe / semgrep (and the venv Scripts/ or bin/
+//     layouts), mirroring how Noir accepts either the binary or its directory;
+//   - a bare command name ("semgrep") is looked up on PATH — only because the user
+//     configured it explicitly.
 //
-// The `-P` flag that precedes `-c` in Runner.Args is a security boundary, not a
-// style choice: CPython puts the CURRENT WORKING DIRECTORY at sys.path[0] for `-c`,
-// and Run sets that working directory to the audited source root. Without -P, a
-// `json.py` / `subprocess.py` / `tempfile.py` shipped in the uploaded archive wins
-// over the stdlib and executes inside the scan process (which inherits the
-// platform's environment, DB DSN included). -P (3.11+) omits the unsafe path;
-// PYTHONSAFEPATH=1 in childEnv is the same declaration for the PATH-installed CLI.
-const pyBootstrap = `import os, sys
-root = os.environ.get("ARTEX_SEMGREP_SITE", "")
-if root:
-    sys.path.insert(0, root)
-    if os.name == "nt":
-        for sub in ("win32", os.path.join("win32", "lib")):
-            p = os.path.join(root, sub)
-            if os.path.isdir(p):
-                sys.path.insert(0, p)
-        dll = os.path.join(root, "pywin32_system32")
-        if os.path.isdir(dll):
-            try:
-                os.add_dll_directory(dll)
-            except (AttributeError, OSError):
-                pass
-from semgrep.console_scripts.pysemgrep import main
-sys.exit(main())`
-
-// executablePath is a seam for tests: they point it at a staged package tree
-// instead of the real test binary, which lives in a temp dir.
-var executablePath = os.Executable
+// Empty stays empty (disabled). A value that resolves to nothing is returned unchanged,
+// so callers can report the exact path/name that failed instead of "not found".
+func ResolveBinary(bin string) string {
+	b := strings.TrimSpace(bin)
+	if b == "" {
+		return ""
+	}
+	// A bare command name ("semgrep") is checked against PATH first. This matters when
+	// the working directory happens to contain a directory with the same name (the
+	// source checkout has semgrep/ at its root): Stat would otherwise mistake that
+	// directory for the configured selector and never consult PATH.
+	bare := filepath.VolumeName(b) == "" && filepath.Base(b) == b &&
+		!strings.ContainsAny(b, `/\`)
+	if bare {
+		if p, err := exec.LookPath(b); err == nil {
+			return p
+		}
+	}
+	if fi, err := os.Stat(b); err == nil {
+		if !fi.IsDir() {
+			return b
+		}
+		if p, ok := executableInDir(b); ok {
+			return p
+		}
+		return b
+	}
+	if !bare {
+		if p, err := exec.LookPath(b); err == nil {
+			return p
+		}
+	}
+	return b
+}
 
 // ResolveRunner picks the engine to use.
 //
-// Precedence: explicit Bin (config / ARTEX_SEMGREP_BIN) > the runtime shipped in
-// the package next to the executable > "semgrep" on PATH. An explicit Bin that
-// does not exist is an error rather than a silent fallback: someone who configured
-// a path wants to know it is wrong.
+// There is deliberately NO fallback: semgrep is not bundled and is never auto-detected
+// on PATH. Only an explicitly configured Bin (config.json / ARTEX_SEMGREP_BIN / the
+// system-settings override) enables the feature. Empty Bin or a configured value that
+// cannot be resolved is an error — callers skip the scan and report the configuration
+// state instead of silently running an engine the user never asked for.
 func ResolveRunner(bin string) (Runner, error) {
-	if b := strings.TrimSpace(bin); b != "" {
-		if p, err := exec.LookPath(b); err == nil {
-			return Runner{Bin: p}, nil
-		}
-		if fi, err := os.Stat(b); err == nil && !fi.IsDir() {
-			return Runner{Bin: b}, nil
-		}
+	b := strings.TrimSpace(bin)
+	if b == "" {
+		return Runner{}, fmt.Errorf("%w：未配置（请安装 Semgrep 后在系统设置或 semgrep.bin / ARTEX_SEMGREP_BIN 中指定）", ErrNotAvailable)
+	}
+	resolved := ResolveBinary(b)
+	fi, err := os.Stat(resolved)
+	if err != nil || fi.IsDir() {
 		return Runner{}, fmt.Errorf("%w: %s", ErrNotAvailable, b)
 	}
-	if exe, err := executablePath(); err == nil {
-		if r, ok := bundledRunnerAt(filepath.Dir(exe)); ok {
-			return r, nil
-		}
-	}
-	p, err := exec.LookPath("semgrep")
-	if err != nil {
-		return Runner{}, ErrNotAvailable
-	}
-	return Runner{Bin: p}, nil
+	return Runner{Bin: resolved}, nil
 }
 
-// Available reports whether an engine can be resolved, and hands back nothing else.
-//
-// It deliberately returns no path. This used to be Resolve() and returned the
-// executable; the scan path then passed that value straight back into Run's
-// Options.Bin, which re-resolved it with ResolveRunner and therefore dropped the
-// bundled runtime's `-P -c <bootstrap>` and ARTEX_SEMGREP_SITE. The bundled CPython
-// was left to start as `python.exe scan ...`, exited 2 on every task, and the release
-// package (the shape build.sh ships by default) produced zero leads forever. Nothing
-// failed loudly because the integration tests pass no Bin at all and land on the PATH
-// install. Returning only an error removes the value a caller could feed back.
+// Available reports whether the configured engine resolves to an executable, and hands
+// back nothing else. The server only calls it with a non-empty configured value: an
+// empty value means the feature is not enabled, not that the host forgot to install it.
 func Available(bin string) error {
 	_, err := ResolveRunner(bin)
 	return err
-}
-
-// bundledRunnerAt reports whether exeDir holds a complete bundled runtime.
-//
-// Layout written by build.sh (per target platform):
-//
-//	<exeDir>/semgrep/python/            CPython (python-build-standalone)
-//	<exeDir>/semgrep/python/bin|Lib/    interpreter + site-packages
-//
-// The site-packages directory is globbed instead of hardcoded so bumping the
-// bundled Python minor version does not require a code change.
-func bundledRunnerAt(exeDir string) (Runner, bool) {
-	root := filepath.Join(exeDir, bundledRoot)
-	interp := filepath.Join(root, "python", "bin", "python3")
-
-	var sites []string
-	if runtime.GOOS == "windows" {
-		interp = filepath.Join(root, "python", "python.exe")
-		sites = []string{filepath.Join(root, "python", "Lib", "site-packages")}
-	} else {
-		matches, _ := filepath.Glob(filepath.Join(root, "python", "lib", "python3.*", "site-packages"))
-		sites = matches
-	}
-
-	if fi, err := os.Stat(interp); err != nil || fi.IsDir() {
-		return Runner{}, false
-	}
-	site := ""
-	for _, s := range sites {
-		if fi, err := os.Stat(s); err == nil && fi.IsDir() {
-			site = s
-			break
-		}
-	}
-	if site == "" {
-		return Runner{}, false
-	}
-	return Runner{
-		Bin:  interp,
-		Args: []string{"-P", "-c", pyBootstrap},
-		Env:  []string{"ARTEX_SEMGREP_SITE=" + site},
-	}, true
 }
 
 // Version asks the engine for its version. Best effort: an unparseable version is
@@ -340,9 +297,8 @@ func bundledRunnerAt(exeDir string) (Runner, bool) {
 func Version(ctx context.Context, r Runner) string {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	args := append(append([]string{}, r.Args...), "--version")
-	cmd := exec.CommandContext(ctx, r.Bin, args...)
-	cmd.Env = childEnv("", r.Env)
+	cmd := exec.CommandContext(ctx, r.Bin, "--version")
+	cmd.Env = childEnv("")
 	out, err := cmd.Output()
 	if err != nil {
 		return ""
@@ -412,32 +368,91 @@ func hasRuleFiles(dir string) (bool, error) {
 	return n > 0, nil
 }
 
-// hashDir digests the .yml files of an arbitrary rules directory. Used when a caller
-// mounts its own rule pack instead of using the embedded one, so the scan still records
-// which rule contents produced the lead set.
+// InspectRulesDir validates a user-maintained rule directory and returns its absolute
+// path plus a digest of every rule file under it.
+//
+// A user rules directory replaces the embedded rule packs when semgrep.rules_dir /
+// ARTEX_SEMGREP_RULES_DIR / the system-settings override is configured. The directory
+// is read in place on every scan (never copied into the binary), so editing, adding or
+// removing .yml / .yaml files takes effect on the next scan without a rebuild. Nested
+// subdirectories are included; other files are ignored.
+//
+// Validation is strict: a missing path, a non-directory, or a directory without any
+// .yml/.yaml file is an error. The server records that as a failed scan instead of
+// silently falling back to the built-in rules the user asked to replace.
+func InspectRulesDir(dir string) (absDir, hash string, err error) {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return "", "", errors.New("semgrep: 未指定规则目录")
+	}
+	abs, aerr := filepath.Abs(dir)
+	if aerr != nil {
+		return "", "", fmt.Errorf("semgrep: 无法解析规则目录 %q: %w", dir, aerr)
+	}
+	// Resolve a symlinked root so filepath.WalkDir (which does not follow symlinks)
+	// still descends into it; nested symlink directories are left alone.
+	if real, rerr := filepath.EvalSymlinks(abs); rerr == nil {
+		abs = real
+	}
+	fi, serr := os.Stat(abs)
+	if serr != nil {
+		if os.IsNotExist(serr) {
+			return "", "", fmt.Errorf("semgrep: 规则目录不存在：%s", abs)
+		}
+		return "", "", fmt.Errorf("semgrep: 无法读取规则目录 %s: %w", abs, serr)
+	}
+	if !fi.IsDir() {
+		return "", "", fmt.Errorf("semgrep: 配置的规则路径不是目录：%s", abs)
+	}
+
+	files := map[string][]byte{}
+	var names []string
+	walkErr := filepath.WalkDir(abs, func(p string, d os.DirEntry, werr error) error {
+		if werr != nil {
+			return werr
+		}
+		if d.IsDir() {
+			if p != abs && d.Name() == ".git" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		ext := strings.ToLower(filepath.Ext(d.Name()))
+		if ext != ".yml" && ext != ".yaml" {
+			return nil
+		}
+		rel, rerr := filepath.Rel(abs, p)
+		if rerr != nil {
+			return rerr
+		}
+		b, rerr := os.ReadFile(p)
+		if rerr != nil {
+			return rerr
+		}
+		name := filepath.ToSlash(rel)
+		files[name] = b
+		names = append(names, name)
+		return nil
+	})
+	if walkErr != nil {
+		return "", "", fmt.Errorf("semgrep: 读取规则目录 %s 失败: %w", abs, walkErr)
+	}
+	if len(names) == 0 {
+		return "", "", fmt.Errorf("semgrep: 规则目录中没有 .yml / .yaml 规则文件：%s", abs)
+	}
+	sort.Strings(names)
+	return abs, hashFiles(files, names), nil
+}
+
+// hashDir digests the rule files of an arbitrary rules directory. Used when a caller
+// supplies its own rule pack instead of using the embedded one, so the scan still
+// records which rule contents produced the lead set.
 func hashDir(dir string) string {
-	ents, err := os.ReadDir(dir)
+	_, hash, err := InspectRulesDir(dir)
 	if err != nil {
 		return ""
 	}
-	files := map[string][]byte{}
-	names := make([]string, 0, len(ents))
-	for _, e := range ents {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".yml") {
-			continue
-		}
-		b, rerr := os.ReadFile(filepath.Join(dir, e.Name()))
-		if rerr != nil {
-			continue
-		}
-		files[e.Name()] = b
-		names = append(names, e.Name())
-	}
-	if len(names) == 0 {
-		return ""
-	}
-	sort.Strings(names)
-	return hashFiles(files, names)
+	return hash
 }
 
 // RulesHash returns the digest of the embedded rule packs without touching disk.

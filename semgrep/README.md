@@ -152,50 +152,68 @@ semgrep scan \
 ## 4.1 平台内怎么接的（已落地）
 
 这个目录同时是一个 Go 包（`github.com/Autumn-27/artex/semgrep`），`//go:embed rules/*.yml`
-把规则打进二进制，保证单文件分发（`artex.exe`）不需要额外带目录。
+把默认规则打进二进制，单文件分发（`artex.exe`）开箱即有内置规则；同时支持在配置里指向用户自己的规则目录，运行时直接读取、不用重新编译。
 
 | 位置 | 作用 |
 | --- | --- |
-| `semgrep/semgrep.go` | 类型、`Options`、可执行文件解析、规则释放到 `<data>/cache/semgrep/<hash>/` |
+| `semgrep/semgrep.go` | 类型、`Options`、显式配置的可执行文件解析（不自动发现引擎）、内置规则释放到 `<data>/cache/semgrep/<hash>/`、自定义规则目录校验与 hash（`InspectRulesDir`） |
 | `semgrep/run.go` | 调 CLI + 解析 JSON + 排序去重 + 截断 |
 | `semgrep/write.go` | 写 `sourceref/index/leads.txt`、给 `INDEX.md` 打标记块、回读 |
-| `server/semgrep_leads.go` | 异步调度（单飞锁 / 超时 / 失败降级）、扫描状态落库、两个 API |
+| `server/semgrep_leads.go` | 系统设置页的 `semgrep_bin` / `semgrep_rules_dir` 覆盖、规则来源选择（自定义目录优先，否则内置）、异步调度（单飞锁 / 超时 / 失败降级）、扫描状态落库、两个 API |
 | `db/semgrep.go` + `task_semgrep_runs` | 只存「状态与规模」，线索本身留在文件里 |
 | 前端 `扫描线索` Tab | 状态条 + 严重度筛选 + 逐条展开「怎么否掉它」 |
 
-### 发布包内置运行时（免安装）
+### 引擎不随包分发（需自行安装并显式配置）
 
-`build.sh` 打的 zip 会把运行时一起带进去，目标机器不需要 Python、也不需要装 semgrep：
+Semgrep 引擎**不随发行包分发**（与 OWASP Noir 一致）：发布 zip 里只有 artex 本体等原有资源，
+没有 CPython / semgrep；规则包仍 `go:embed` 在二进制里。用户需要这项能力时自行安装 Semgrep，例如：
 
-```
-codescan-artex(.exe)
-semgrep/
-  python/                CPython 3.12（python-build-standalone，install_only）
-  python/.../site-packages/   semgrep 1.157.0 + 依赖（清单见 bundle/requirements.txt）
-  VERSION / LICENSE.semgrep / LICENSE.python
+```bash
+pip install semgrep      # 或 pipx install semgrep
+semgrep --version
 ```
 
-- 解析顺序：`semgrep.bin` / `ARTEX_SEMGREP_BIN` > 可执行文件同级的 `semgrep/` > PATH。
-  `ResolveRunner` 返回的不是「一个 semgrep 可执行文件」而是「解释器 + 固定参数」，
-  因为 `python -m semgrep` 会打一行弃用提示并以 exit 2 退出，必须走
-  `-P -c "from semgrep.console_scripts.pysemgrep import main"`。
-  **`-P` 是安全边界，不是风格选择**：`python -c` 默认把 cwd 放在 `sys.path[0]`，而扫描的
-  cwd 就是被审计源码根——没有 `-P`，上传包里的 `json.py` / `subprocess.py` 会顶替标准库
-  并在扫描进程里执行（该进程继承平台环境，含 DB DSN）。`childEnv` 同时强制
-  `PYTHONSAFEPATH=1`，覆盖 PATH 安装的 `semgrep` 控制台脚本那一路；两条一起做，任何一条
-  单独失效都还有另一条挡着。
-- 依赖版本钉死在 `semgrep/bundle/requirements.txt`，打包时用 `--no-deps` 下载：
-  pip 解析依赖会按**打包机**评估环境标记（pywin32 的 `sys_platform == "win32"`
-  在 ubuntu 上为 false），交叉打 Windows 包会静默漏掉那两个 DLL。
-- Windows 上 pywin32 的 `win32/`、`win32/lib` 与 `pywin32_system32` 由启动引导
-  注册（`.pth` 只在真正的 site 目录里生效），所以 wheel 必须解进解释器自己的
-  `site-packages`，不能解到并列目录再靠 `PYTHONPATH`。
-- 体积：每个平台解压后约 360MB（其中 `semgrep-core` 约 220MB），zip 增量约 80–90MB。
-  `.pdb` 调试符号与 pip 在打包时删掉。
-- 离线打包：`ARTEX_SEMGREP_BUNDLE=0`，包会退回「宿主机自己装 semgrep」的行为。
-- 引擎版本是 1.157.0 而不是最新的 1.189.0：1.189 不再发布 macOS x86_64 wheel，
-  且 Linux wheel 要求 glibc ≥ 2.34。1.157.0 覆盖全部 5 个发布目标（glibc 2.17+），
-  6 套规则 `semgrep --test` 60/60 通过。
+然后必须**显式配置**才会启用，三处任选其一（后者可被前者覆盖）：
+
+- 「系统设置 → 静态扫描线索 · Semgrep」填写可执行文件（存 DB 的 `semgrep_bin`，留空则回落到下面两项）；
+- `config.json` 的 `semgrep.bin`；
+- 环境变量 `ARTEX_SEMGREP_BIN`。
+
+可填：可执行文件本身、包含 `semgrep.exe` / `semgrep` 的目录、虚拟环境根目录（平台会找 `Scripts/` 或
+`bin/`），或已装进 PATH 时的命令名 `semgrep`。`bin` 留空 = 关闭：`ResolveRunner` 不会隐式搜索 PATH，
+也不会再去可执行文件旁找 `semgrep/` 目录；只有显式配置的命令名才会查 PATH。配置了但路径不存在、
+或目录里没有可执行文件时报 `unavailable`，不会降级到其它引擎。`disabled: true` / `ARTEX_SEMGREP=off`
+是优先级最高的关闭开关（高于系统设置页的覆盖值）。
+
+- `ResolveRunner` 返回的就是用户自装的普通 CLI 可执行文件，不再有内置解释器与引导参数。
+- `childEnv` 仍强制 `PYTHONSAFEPATH=1`：semgrep 通常是 Python 控制台脚本，而扫描的 cwd 正是被审计
+  源码根；同时清除继承的 `PYTHONHOME` / `PYTHONPATH`，防止上传包里的 `json.py` / `subprocess.py`
+  顶替标准库或在扫描进程里执行（该进程继承平台环境，含 DB DSN）。
+- Windows 上 pip 安装的通常是 `<Python 或 venv>\Scripts\semgrep.exe`；Linux / macOS 通常是
+  `bin/semgrep` 或 `/usr/local/bin/semgrep`。
+- 引擎自带 `semgrep-core`；超时时仍由 `cmd.Cancel` 杀整棵进程树（Windows `taskkill /T`）并设
+  `cmd.WaitDelay`，避免留下孤儿进程。
+- CI 的 `checks` job 仍单独安装钉死版本的 semgrep（1.157.0）做 `--validate` / `--test`；发布包校验
+  则断言 zip 里**不含** `semgrep/` 运行时目录。
+
+### 规则：默认内置，也可以用自己的规则目录（改完无需重编译）
+
+规则来源按下面的优先级决定，和引擎可执行文件相互独立：
+
+1. 「系统设置 → 静态扫描线索 · Semgrep」里的规则目录（存 DB 的 `semgrep_rules_dir`，留空则回落）；
+2. 环境变量 `ARTEX_SEMGREP_RULES_DIR`；
+3. `config.json` 的 `semgrep.rules_dir`；
+4. 以上都为空 → **使用程序内置规则包**（显式 `disabled: true` / `ARTEX_SEMGREP=off` 则整个功能关闭，优先级最高）。
+
+`rules_dir` 留空 = 走内置规则：`PrepareRules()` 把 `rules/*.yml` 释放到 `<data>/cache/semgrep/<rules_hash>/` 并传给 `--config`。配置了非空 `rules_dir` = **只用该目录的规则**，不再加载内置规则包；目录（含子目录）下的 `.yml` / `.yaml` 文件会被递归读取，其它文件忽略。想在内置规则上增改，可以先把 `semgrep/rules/*.yml` 拷到自己的目录再编辑。
+
+- 自定义目录在**每次扫描时原地重新读取**（不拷贝、不嵌入二进制、不缓存副本），并重新计算规则 hash。编辑、新增、删除规则文件后，下一次上传 / 任务启动 / 手动「重新扫描」即生效，不用重新编译二进制、不用重启服务、也不用清缓存目录。
+- 规则 hash 会记录到 `task_semgrep_runs.rules_hash` 与 `INDEX.md`；`semgrepLeadsReusable()` 比较的是“当前生效规则集”的 hash（自定义目录取 `InspectRulesDir` 的摘要，未配置取内置 `RulesHash()`）。因此改了规则文件后，旧任务不会拿新规则 hash 去复用旧规则产出的 `leads.txt`。
+- 自定义目录在服务端被归一化为绝对路径（相对路径按服务工作目录解析）；`Run` 也会把 `--config` 路径转绝对，因为子进程的 cwd 是被审计源码根。
+- 目录校验是严格的：空白 = 使用内置规则；非空但不存在、不是目录、或没有任何 `.yml` / `.yaml` 文件时，扫描记 `failed` 并把原因写进 `detail` / `INDEX.md` 失败块，**绝不静默回退内置规则**（否则扫出来的不是用户要的规则集）。规则 YAML 语法错误由 semgrep 进程报错，同样记 `failed`。
+- 系统设置页保存 `semgrep_rules_dir` 时会先在服务端用 `InspectRulesDir` 校验，不合法直接 400；清空则回落 `config.json` / 环境变量，两边都空时用内置规则。
+
+> 不要通过手工编辑 `<data>/cache/semgrep/<hash>/` 来“自定义规则”：那是内置规则的释放缓存，目录名由内置规则内容决定，改了也不会重算 hash，且不属于配置入口。自定义规则请用 `rules_dir`。
 
 **接入点与 `srcindex` 完全一致**：源码上传完成时（`task_upload.go`）与任务启动时
 （`goals.go` 的 `launchTask`）各触发一次，异步、幂等（`semgrepInflight` 单飞）。启动那次
@@ -226,20 +244,21 @@ semgrep/
 | --- | --- | --- |
 | `running` | 扫描中。进程崩溃/重启会把它永远留在这个状态（扫描是 goroutine）：启动时 `RecoverSemgrepRuns` 会把它复位成 `failed`，界面另外按「超时预算×2+5min」把它判为"可能已中断"并放开重扫 | 无 |
 | `ok` | 完成，产出线索（可能为空）。`detail` 只在「覆盖面可能被收窄」时写告警 | 无 |
-| `failed` | 跑了但失败，`detail` 写原因；同时把 `INDEX.md` 的线索块改写成「本次扫描未成功 + 原因」，避免 Agent 把上一次的计数当本次结果 | 无 |
-| `unavailable` | 宿主机没装 semgrep —— **配置状态，不是失败** | 无 |
+| `failed` | 跑了但失败（含配置了自定义规则目录却不可用 / 规则语法错误），`detail` 写原因；同时把 `INDEX.md` 的线索块改写成「本次扫描未成功 + 原因」，避免 Agent 把上一次的计数当本次结果 | 无 |
+| `unavailable` | 已配置的 semgrep 可执行文件当前不可用（路径失效 / 目录里没有可执行文件）—— **配置状态，不是失败**；`bin` 留空是未启用，不写状态行 | 无 |
 | `skipped` | 没源码目录，或区间模式没有完整源码树 | 无 |
 
 配置（`config.json` 的 `semgrep` 段，或环境变量）：
 
 ```json
-"semgrep": { "disabled": false, "bin": "", "timeout_seconds": 600, "max_leads": 400, "jobs": 4, "concurrency": 2 }
+"semgrep": { "disabled": false, "bin": "/usr/local/bin/semgrep", "rules_dir": "", "timeout_seconds": 600, "max_leads": 400, "jobs": 4, "concurrency": 2 }
 ```
 
-`ARTEX_SEMGREP=off` / `ARTEX_SEMGREP_BIN` / `ARTEX_SEMGREP_TIMEOUT` /
+`ARTEX_SEMGREP=off` / `ARTEX_SEMGREP_BIN` / `ARTEX_SEMGREP_RULES_DIR` / `ARTEX_SEMGREP_TIMEOUT` /
 `ARTEX_SEMGREP_MAX_LEADS` / `ARTEX_SEMGREP_JOBS` / `ARTEX_SEMGREP_CONCURRENCY`
-优先于配置文件。`concurrency` 改完要重启才生效（channel 容量不可变），这是刻意的：
-热改会需要排空在跑的扫描。
+优先于配置文件；系统设置页的 `semgrep_bin` / `semgrep_rules_dir` 非空时分别覆盖 `bin` / `rules_dir`，但 `disabled: true` /
+`ARTEX_SEMGREP=off` 始终关闭并清空两者。`bin` 留空即不启用：不扫描、不写状态行，重扫接口返回 409；规则目录留空则使用内置规则包。
+`concurrency` 改完要重启才生效（channel 容量不可变），这是刻意的：热改会需要排空在跑的扫描。
 
 API：`GET /api/tasks/{id}/leads`（状态 + 线索，线索以磁盘为准）、
 `POST /api/tasks/{id}/leads/rescan`（202，异步重扫）。
@@ -248,7 +267,7 @@ API：`GET /api/tasks/{id}/leads`（状态 + 线索，线索以磁盘为准）�
 
 | 细节 | 为什么 |
 | --- | --- |
-| 规则释放用 `MkdirTemp` + `Rename` 落到 `<hash>/` | 两个任务同时首扫会同时写同一个目录；semgrep 读到半写的 yml **只报一条 rule error，不失败**，那条规则就静默失效了。rename 输掉竞争说明对手的副本已完整，正好复用 |
+| 内置规则释放用 `MkdirTemp` + `Rename` 落到 `<hash>/` | 两个任务同时首扫会同时写同一个目录；semgrep 读到半写的 yml **只报一条 rule error，不失败**，那条规则就静默失效了。rename 输掉竞争说明对手的副本已完整，正好复用。自定义规则目录不复制、直接每次扫描读取 |
 | `oneLine` / `detail` 按 **rune** 截断，`tail` 按字节并回退到 rune 边界 | 规则说明和错误信息是中文。按**字节**切一次就有 2/3 概率切在字中间 → `leads.txt` 与 JSON 里出现 U+FFFD；`detail` 带非法 UTF-8 进 PG 会直接让 UPDATE 报 `invalid byte sequence`，扫描终态永远写不进去。`oneLine` 的预算单位必须是 rune：audit-php 的 hint 是 250 字 / 470 字节，按 400 字节切正好切掉「已过 intval / 白名单的判误报」这句判误报结论 |
 | 超时用 `cmd.Cancel` 杀进程组（Windows 走 `taskkill /T`）+ `cmd.WaitDelay` | 扫描是 `python -c` 起的 pysemgrep，它会再 fork `semgrep-core`。`exec.CommandContext` 默认只 kill 直接子进程，孤儿 `semgrep-core` 会继续烧 CPU，并在 Windows 上一直持有源码目录句柄，让任务删除/归档的 `RemoveAll` 报"being used by another process" |
 | `childEnv` 先**删掉**继承来的同名变量再追加 | `execve` 的 envp 是数组，追加不会覆盖；glibc 的 `getenv` 返回**第一个**。宿主机自己设了 `SEMGREP_SEND_METRICS=1` 时，我们的 `off` 会静默失效 |
@@ -369,7 +388,7 @@ semgrep scan --config semgrep/rules server agent srcindex web/src
 
 ```
 semgrep --test semgrep/rules                     → 57/57 单元测试通过
-                                                 （1.189.0 与发布包内置的 1.157.0 各跑一遍）
+                                                 （1.189.0 与 CI 校验用的 1.157.0 各跑一遍）
 semgrep scan --config semgrep/rules server agent srcindex web/src
                                                  → 13 条命中，errors: 2（既有 TS PartialParsing）
 ```
@@ -411,7 +430,11 @@ for f in semgrep/rules/*.yml; do semgrep --test "$f"; done
 生产环境的 runner 不走 `--test`，只走 `semgrep scan`，不受影响。
 
 
-### 2026-12-12 审计修复的三条缺陷（回归测试已钉住）
+### 2026-12-12 审计修复的三条缺陷（历史记录）
+
+> 这些缺陷发生在「内置运行时随包分发」时期。该运行时后来已整体移除：引擎改为像 OWASP Noir 一样
+> 由用户自行安装并显式配置后才启用（见 4.1），因此不再有 `Resolve()`、`-P -c` 引导脚本或
+> `ARTEX_SEMGREP_SITE` 这些路径。仍适用的修复继续由回归测试钉住。
 
 | 缺陷 | 表现 | 修复 |
 | --- | --- | --- |
@@ -419,14 +442,12 @@ for f in semgrep/rules/*.yml; do semgrep --test "$f"; done
 | 相对数据目录下扫描必然失败 | `Run` 把 `srcRoot` 同时用作扫描目标和 `cmd.Dir`，相对路径于是叠加成 `srcRoot/srcRoot`，semgrep 报 `Invalid scanning root`（退出码 2）。`config.BaseDir()` 在 `go run` 下返回 `"."`，所以 **dev.sh 从来没扫出过东西** | `Run` 开头 `filepath.Abs(srcRoot)` |
 | `// nosemgrep` 能压掉命中 | 被审代码一行注释即可删除自己的线索；从他人 CI 继承的注释非恶意也会漏 | 加 `--disable-nosem`（该 flag 自 semgrep 0.11.0 起存在） |
 
-三条都有对应回归测试，且都验证过「去掉修复即失败」：
-`TestRunAcceptsRelativeSrcRoot`、`TestRunIgnoresNosemgrepComment`、
-`TestAvailableSeesBundledRuntime`。
+仍适用的两条有对应回归测试：`TestRunAcceptsRelativeSrcRoot`、`TestRunIgnoresNosemgrepComment`。
+显式配置引擎的解析与启动链路由 `TestResolveRunnerRequiresExplicitConfiguration`、
+`TestResolveRunnerAcceptsExplicitFileDirectoryAndCommand` 与 `TestConfiguredEngineEndToEnd` 覆盖。
 
-> 覆盖面提醒：`integration_test.go` 的用例一律不传 `Options.Bin`，落在 PATH 安装的
-> semgrep 上——内置运行时那条分支只有 `TestBundledRunnerAt` 与
-> `TestAvailableSeesBundledRuntime` 在布局层面覆盖。发布前请在**没有 PATH semgrep**
-> 的机器上跑一次真实任务，否则「包内运行时能跑」仍然只是推理。
+> 实时集成测试（`integration_test.go`）只在显式设置 `SEMGREP_BIN=/path/to/semgrep` 时运行，
+> 默认跳过；这与生产一致：PATH 上有没有 semgrep 都不构成启用依据。
 
 ### 2026-12-16 规则体检：用样本证伪后修的 7 处（Semgrep 1.189.0，Windows）
 

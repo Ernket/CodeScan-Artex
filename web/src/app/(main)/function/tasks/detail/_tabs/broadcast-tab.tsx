@@ -21,6 +21,7 @@ import {
   TargetIcon,
 } from "lucide-react";
 
+import { DreamerFacts } from "@/components/dreamer-facts";
 import { StatusBadge } from "@/components/status-badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardFooter } from "@/components/ui/card";
@@ -29,6 +30,7 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { api } from "@/lib/api";
+import { isUnverifiedFact } from "@/lib/dreamer";
 import { type Tone, toneClasses, toneDot } from "@/lib/status";
 import { taskAssetTypeLabel } from "@/lib/task-assets";
 import type { Edge, ExploreKind, FindingAsset, NewAssetType, TaskNode } from "@/lib/types";
@@ -108,6 +110,7 @@ const REL_LABEL: Record<string, string> = {
 const STATE_META: Record<string, Record<string, { label: string; tone: Tone }>> = {
   fact: {
     origin: { label: "起点", tone: "slate" },
+    unverified: { label: "未验证", tone: "amber" },
     confirmed: { label: "已确认", tone: "green" },
     dismissed: { label: "已否定", tone: "slate" },
   },
@@ -187,7 +190,7 @@ const clockFmt = new Intl.DateTimeFormat("zh-CN", {
 function NodeStateBadge({ node }: { node: TaskNode }) {
   if (node.type === "goal") return <StatusBadge domain="goal" value={node.state} dot />;
   if (node.type === "intent") return <StatusBadge domain="intent" value={node.state} dot />;
-  const meta = STATE_META[node.type]?.[node.state];
+  const meta = STATE_META[node.type]?.[isUnverifiedFact(node) ? "unverified" : node.state];
   if (!meta) return null;
   return (
     <span
@@ -637,6 +640,10 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
           </Button>
         </div>
       </div>
+
+      {!query && (kinds.length === 0 || kinds.includes("fact")) && (
+        <DreamerFacts key={taskId} taskId={taskId} live={live} />
+      )}
 
       {/* 离开直播位时的未读提示 */}
       {!atLive && pending > 0 && (

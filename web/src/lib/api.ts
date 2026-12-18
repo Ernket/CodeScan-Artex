@@ -3,6 +3,7 @@
 // a few fields the backend serializes differently (e.g. created_at as a unix int)
 // are passed through and formatted at the call site.
 
+import { ApiError } from "@/lib/api-error";
 import type { ChatMention } from "@/lib/chat-mentions";
 import { MOCK } from "@/lib/mock/enabled";
 import { mockHandle } from "@/lib/mock/handler";
@@ -57,6 +58,11 @@ import type {
   InterceptRule,
   JudgeConfig,
   JudgeUsage,
+  KbEntry,
+  KbImportResult,
+  KbSearchParams,
+  KbSearchResult,
+  KbStatus,
   LLMPoolStatus,
   LLMProfile,
   LLMRecordDetail,
@@ -160,7 +166,7 @@ export async function http<T>(path: string, init?: RequestInit): Promise<T> {
     } catch {
       // Keep the status-based fallback for empty or non-JSON error responses.
     }
-    throw new Error(message);
+    throw new ApiError(message, r.status);
   }
   if (r.status === 204) return undefined as T;
   return r.json();
@@ -1408,6 +1414,85 @@ export const api = {
   testCustomTool: (body: { kind: string; exec: Record<string, unknown>; params: Record<string, unknown> }) =>
     post<{ output: string; is_error: boolean }>("/tools/custom/test", body),
   detectPython: () => post<{ python_interpreter: string }>("/settings/python/detect", {}),
+
+  // ---- 知识库/武器库（只读浏览；浏览不记复用，hit_count 只属于 agent 的 kb_get）----
+  kbStatus: () => get<KbStatus>("/kb/status"),
+  // 知识库外部交换：导出为可移植 JSON / 从别人的 JSON 合并进来。
+  // 导出用浏览器原生下载；导入走裸 JSON body，dry_run 默认开。
+  kbExportURL: (opts: { content?: boolean; tags?: string; verifiedOnly?: boolean } = {}) => {
+    const q = new URLSearchParams();
+    if (opts.content === false) q.set("content", "0");
+    if (opts.tags) q.set("tags", opts.tags);
+    if (opts.verifiedOnly) q.set("verified", "1");
+    q.set("download", "1");
+    return `/api/kb/export?${q.toString()}`;
+  },
+  kbImport: (payload: unknown, opts: { dryRun?: boolean; overwrite?: boolean } = {}) => {
+    const q = new URLSearchParams();
+    if (opts.dryRun !== false) q.set("dry_run", "1");
+    else q.set("dry_run", "0");
+    if (opts.overwrite) q.set("overwrite", "1");
+    return post<KbImportResult>(`/kb/import?${q.toString()}`, payload);
+  },
+  kbSearch: (p: KbSearchParams = {}) => {
+    const qs = new URLSearchParams();
+    if (p.q) qs.set("q", p.q);
+    if (p.category) qs.set("category", p.category);
+    if (p.kind) qs.set("kind", p.kind);
+    if (p.verified) qs.set("verified", "1");
+    if (p.tag) qs.set("tag", p.tag);
+    if (p.component) qs.set("component", p.component);
+    if (p.cve) qs.set("cve", p.cve);
+    if (p.polarity) qs.set("polarity", p.polarity);
+    if (p.content === false) qs.set("content", "0");
+    qs.set("limit", String(p.limit ?? 100));
+    return get<KbSearchResult>(`/kb/search?${qs.toString()}`);
+  },
+  kbEntry: (code: string) => get<KbEntry>(`/kb/entry?code=${encodeURIComponent(code)}`),
+
+  // ---- 任务收尾的入库候选（不自动写库，人工确认）----
+  kbTaskCandidates: (taskId: string) =>
+    get<{
+      items: Array<{
+        id: number;
+        title: string;
+        vuln_class: string;
+        severity: string;
+        status: string;
+        summary: string;
+        suggested_category: string;
+        has_report: boolean;
+        report_excerpt?: string;
+      }>;
+      total: number;
+    }>(`/tasks/${encodeURIComponent(taskId)}/kb-candidates`),
+
+  // ---- 人工新增知识条目（KB 页表单）----
+  kbCreateEntry: (input: {
+    title: string;
+    code?: string;
+    kind?: string;
+    category: string;
+    cve?: string;
+    component?: string;
+    versions?: string;
+    severity?: string;
+    language?: string;
+    source?: string;
+    source_url?: string;
+    description?: string;
+    usage?: string;
+    content?: string;
+    filename?: string;
+    verified?: boolean;
+    verified_note?: string;
+    engagement_id?: string;
+    engagement_name?: string;
+    asset_target?: string;
+    found_by_agent?: string;
+    tags?: string;
+    polarity?: string;
+  }) => post<{ id: number; code: string; created: boolean; path: string }>("/kb/entry", input),
 
   // ---- mcp ----
   mcpServers: () => get<{ servers: MCPServer[] }>("/mcp").then((r) => arr(r.servers)),

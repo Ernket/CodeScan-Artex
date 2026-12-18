@@ -453,11 +453,21 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	}
 	// 意图块 → 意图锚定资产块 → 启动指令，依次追加到 system 尾部（与 constraintBlock 同一套追加法）。
 	sysBody += renderIntentTask(intent)
+	var kbHints []string
 	if as != nil {
 		if ids := intentAssetIDs(intent); len(ids) > 0 {
 			if assets, err := as.GetByIDs(ids); err == nil && len(assets) > 0 {
 				if b, err := json.Marshal(assets); err == nil {
 					sysBody += "\n\n本意图 asset_ids 对应的目标资产：\n" + string(b)
+				}
+				// 资产线索（域名/URL/IP）并入知识库预查关键词：命中「这个目标/组件审过什么」
+				// 的历史条目。
+				for _, a := range assets {
+					for _, v := range []string{a.Domain, a.URL, a.IP} {
+						if v = strings.TrimSpace(v); v != "" {
+							kbHints = append(kbHints, v)
+						}
+					}
 				}
 				// 意图明确针对的这些资产 → 自动纳入任务测试范围（与 insertAssets 同一套
 				// 保守粒度）。upsertTaskScope 的 ON CONFLICT DO NOTHING + uq_task_scope
@@ -471,6 +481,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 			}
 		}
 	}
+	// 开局强制查：动手前自动检索跨靶标知识库并注入分档结果（命中即用）。
+	// 失败/未配置时返回空串，绝不阻断 run。
+	sysBody += KBPreflightBlock(append([]string{intentPayloadSummary(intent)}, kbHints...)...)
 	sysBody += "\n\n开始执行上面这条意图：只做它、只产生事实、assets、finding、做完即停。"
 	system, boundary := deferredSystem(sysBody, def)
 	// 任务级 deadline(经 ctx 注入)夹逼本 run 的墙钟预算 + 决定收尾词(见 taskclock.go)。

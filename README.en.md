@@ -12,10 +12,10 @@ An LLM multi-agent **static code audit platform** (Go backend + Next.js frontend
 
 <div align="center">
 
-| Official account |
-| :---: |
-| <img src="screenshots/gzh.jpg" width="240" alt="Official account" /> |
-| Scan to follow "E条咸鱼" and get in touch to join the group |
+| WeChat group | Official account |
+| :---: | :---: |
+| <img src="screenshots/wx.jpg" width="240" alt="WeChat group" /> | <img src="screenshots/gzh.jpg" width="240" alt="Official account" /> |
+| Scan to join the group (valid for 7 days) | Scan to follow "E条咸鱼" |
 
 </div>
 
@@ -35,11 +35,11 @@ What separates it from a scanner is the **output**:
 | False positives | Manual triage | **Automatic review** (black-box grading) + independent session, tri-state verdict written back to the finding |
 | Process | Black box | Exploration graph + every tool call recorded, reproducible |
 
-The platform also runs **Semgrep** internally (57 rules embedded in the binary), but only as a source of **candidate leads**: a lead = a dangerous location + a possibly controllable source. A hit never becomes a finding by itself and never enters the findings list — it must be verified by an agent against the actual data flow (entry → parameter → sink).
+The platform can also invoke **Semgrep** internally (57 rules embedded in the binary; the engine itself is not bundled and only runs after you install it and point the configuration at its executable), but only as a source of **candidate leads**: a lead = a dangerous location + a possibly controllable source. A hit never becomes a finding by itself and never enters the findings list — it must be verified by an agent against the actual data flow (entry → parameter → sink).
 
 **Static analysis only.** **During an audit run** an agent issues no network requests, executes no system commands and performs no runtime verification — every conclusion must be backed by source evidence. This is not enforced by prompts but **physically removed at the tool-assembly layer** (see below).
 
-The platform itself spawns two more **local subprocesses** (Semgrep and the optional OWASP Noir), both equally zero-egress: Semgrep runs with `--metrics=off` / `--disable-version-check` and accepts only a local `--config` (rules come from the embedded directory, never `p/...` cloud rules); Noir runs with a one-off `NOIR_HOME` and an empty `NOIR_AI_KEY`, so machine-level AI / probe settings cannot leak in.
+The platform itself can spawn two more **optional local subprocesses** (Semgrep and OWASP Noir; neither is bundled, each runs only after explicit configuration), both equally zero-egress: Semgrep runs with `--metrics=off` / `--disable-version-check` and accepts only a local `--config` (rules come from the embedded directory, never `p/...` cloud rules); Noir runs with a one-off `NOIR_HOME` and an empty `NOIR_AI_KEY`, so machine-level AI / probe settings cannot leak in.
 
 The only exception is **source transport by the platform itself**: when creating a task, the server may download the archive of a public repository from GitHub or GitLab (`githubsrc/`), producing a source directory identical to a manually uploaded zip. That path only reaches `github.com` / `api.github.com` / `codeload.github.com` / `objects.githubusercontent.com` / `gitlab.com` (domain allowlist + per-hop redirect validation + rejection of loopback/private/link-local addresses at dial time), and it never accepts an arbitrary user-supplied URL — the request URL is rebuilt from the parsed `{provider,path,ref}`, so there is no SSRF surface. Agents get zero extra permissions: the download happens before the agent starts, and the agent still only sees local read-only source.
 
@@ -240,7 +240,7 @@ Only when all three pass is it registered as a finding. **Reporting purely becau
 
 ### Static scan leads (Semgrep): candidates, not conclusions
 
-The platform ships a set of Semgrep rules **written for code auditing** (57 rules: Java / Python / PHP / Go / JS plus generic secrets), embedded into the binary via `go:embed` — no Registry fetch. A scan is triggered asynchronously when source upload finishes and again when a task starts; results go to `sourceref/index/leads.txt` and a marker block in `sourceref/INDEX.md`. The task detail's "Scan leads" tab visualizes the same data.
+The platform ships a set of Semgrep rules **written for code auditing** (57 rules: Java / Python / PHP / Go / JS plus generic secrets), embedded into the binary via `go:embed` — no Registry fetch. These built-in rules are the default; you can also point `semgrep.rules_dir` / `ARTEX_SEMGREP_RULES_DIR` or the system-settings page at your own rule directory (`.yml` / `.yaml`, subdirectories included), which is read directly on every scan so rule edits take effect on the next scan without rebuilding. A scan is triggered asynchronously when source upload finishes and again when a task starts; results go to `sourceref/index/leads.txt` and a marker block in `sourceref/INDEX.md`. The task detail's "Scan leads" tab visualizes the same data.
 
 A lead has only three elements — **rule → `file:line` → severity** — plus one sentence on "**how to disprove it**": the part the scanner cannot see and that must be checked in source. For example, `java.sql-concat-taint` expands to "confirm the concatenated value comes from `@RequestParam`; if it goes through a `PreparedStatement` `?` placeholder or MyBatis `#{}`, mark it a false positive".
 
@@ -250,9 +250,11 @@ Three boundaries:
 - **The scan surface can be narrowed by the repository itself**: Semgrep CE reads `.semgrepignore` at the source root, and when a `.git` directory exists it scans only git-tracked files. The platform warns about this in the status line, `INDEX.md` and logs, but **never modifies the evidence tree** (deleting an ignore file would be tampering with evidence).
 - **Zero egress**: `--metrics=off`, `--disable-version-check`, and `--config` only accepts a local rules directory; `// nosemgrep` is disabled too (`--disable-nosem`), otherwise one comment in the audited code could delete its own lead.
 
-Status is one of `running / ok / failed / unavailable / skipped`, and none of them affects the audit itself: a missing engine (`unavailable`), a timeout or a crash only means the agent has one reference less, and you can hit "Rescan" at any time.
+Status is one of `running / ok / failed / unavailable / skipped`, and none of them affects the audit itself: a configured engine that is unavailable (`unavailable`), a timeout or a crash only means the agent has one reference less, and you can hit "Rescan" at any time. When no engine is configured the feature is simply not enabled: nothing is scanned, no status row is written, and the "Scan leads" tab explains how to enable it.
 
-The release package bundles the Semgrep runtime (CPython + semgrep, no installation, no Python setup needed); a plain source `go build` does not, in which case point `semgrep.bin` at any semgrep executable or drop the runtime into `semgrep/` next to the binary.
+The Semgrep engine and the Python environment it needs are **not bundled** (just like OWASP Noir): install it yourself when needed (for example `pip install semgrep`), then point "System Settings → Static scan leads · Semgrep" or `config.json` (`semgrep.bin`) / `ARTEX_SEMGREP_BIN` at the executable to enable it. An empty `bin` means disabled — the platform never searches PATH implicitly and never looks for a `semgrep/` directory next to its executable.
+
+Rules use the built-in packs by default. When `rules_dir` is set (in `config.json`, `ARTEX_SEMGREP_RULES_DIR`, or the system-settings page), **only** that directory's `.yml` / `.yaml` files are used and the built-in packs are no longer loaded. The directory is re-read and hashed on every scan, so editing/adding/removing rule files takes effect on the next upload, task start or manual "Rescan" — no rebuild, restart or cache clearing needed. A configured but unusable directory (missing, not a directory, or containing no rule files) fails that scan with a clear reason instead of silently falling back to the built-in rules.
 
 ### Endpoint inventory: built-in index + optional OWASP Noir
 
@@ -397,7 +399,7 @@ flowchart TB
 
 ## Installation
 
-> Requires **PostgreSQL** and **Go >= 1.26**; embedding the frontend additionally requires **Node.js / npm**. An **LLM** must be configured (`ANTHROPIC_API_KEY` or `OPENAI_API_KEY`, or set it in the UI). Decompiling dependency source needs **Java (JRE 8+)** on the machine; the CFR decompiler is compiled into the binary, no extra download needed. The release package also bundles the Semgrep runtime (scan leads work out of the box); **OWASP Noir is an optional external executable and is not bundled**.
+> Requires **PostgreSQL** and **Go >= 1.26**; embedding the frontend additionally requires **Node.js / npm**. An **LLM** must be configured (`ANTHROPIC_API_KEY` or `OPENAI_API_KEY`, or set it in the UI). Decompiling dependency source needs **Java (JRE 8+)** on the machine; the CFR decompiler is compiled into the binary, no extra download needed. **Semgrep and OWASP Noir are optional external tools and are not bundled**: install them yourself when needed and point the system settings or configuration at their executables to enable them.
 
 ### Build from source (the only installation method)
 
@@ -520,12 +522,13 @@ The version, origin and SHA-1 of the bundled CFR are recorded in [javadeps/tools
 
 ### Static scan leads (Semgrep, optional)
 
-The release package ships the runtime; use this block when building from source or swapping the engine. The feature works as "scan when an engine is found, record `unavailable` when it is not", and never refuses to serve because Semgrep is missing.
+Semgrep is **not bundled** (the rule packs are still embedded in the binary, but the engine and the Python environment it needs are installed by the user, e.g. `pip install semgrep`). An empty `bin` means disabled — the platform neither searches PATH implicitly nor auto-discovers a `semgrep/` directory next to its executable; tasks keep working and the "Scan leads" tab simply says the feature is not enabled, with no status row written. Scanning starts only after you point "System Settings → Static scan leads · Semgrep" or any source below at the installed semgrep executable (a directory or virtual-environment root works too; if it is already on PATH you may explicitly enter `semgrep`). A configured path that no longer resolves records `unavailable` and shows the reason in the UI.
 
 | `config.json` (`semgrep.*`) | Environment variable | Description |
 | --- | --- | --- |
-| `disabled` | `ARTEX_SEMGREP=off` | turn the whole feature off: no scan, no status row |
-| `bin` | `ARTEX_SEMGREP_BIN` | semgrep executable; empty = use the `semgrep/` runtime next to the binary, then PATH |
+| `disabled` | `ARTEX_SEMGREP=off` | turn the whole feature off: no scan, no status row; wins over every `bin` source including the settings page |
+| `bin` | `ARTEX_SEMGREP_BIN` | semgrep executable, a directory containing it, or an explicitly entered command name such as `semgrep`; empty = disabled |
+| `rules_dir` | `ARTEX_SEMGREP_RULES_DIR` | optional custom rule directory (`.yml` / `.yaml`, subdirectories included); empty = built-in rule packs. Non-empty replaces the built-in rules and is re-read on every scan, so edits need no rebuild; an unusable directory fails that scan |
 | `timeout_seconds` | `ARTEX_SEMGREP_TIMEOUT` | per-scan limit, default 600 seconds |
 | `max_leads` | `ARTEX_SEMGREP_MAX_LEADS` | maximum leads written to `leads.txt`, default 400 |
 | `jobs` | `ARTEX_SEMGREP_JOBS` | internal concurrency of one scan, default 4 |
@@ -534,11 +537,15 @@ The release package ships the runtime; use this block when building from source 
 ```json
 {
   "semgrep": {
-    "disabled": false, "bin": "", "timeout_seconds": 600,
+    "disabled": false, "bin": "/usr/local/bin/semgrep", "rules_dir": "", "timeout_seconds": 600,
     "max_leads": 400, "jobs": 4, "concurrency": 2
   }
 }
 ```
+
+An empty `rules_dir` uses the built-in packs; a non-empty value (absolute, or relative to the server's working directory) uses only that directory's rules. To extend the built-in set, copy `semgrep/rules/*.yml` into your own directory and edit it there. After configuring a custom directory, validate its syntax with your own semgrep via `semgrep --validate --config <your-rules-dir>`; the platform reads it on every scan, so rule edits require neither a rebuild nor a restart, and a changed rule hash prevents old leads from being reused as current. A broken custom directory records a failed scan (`failed`, with the reason written to `INDEX.md`) and never falls back to the built-in rules.
+
+Precedence: system settings page (DB) > environment variables > `config.json` > defaults; `disabled` / `ARTEX_SEMGREP=off` always turns it off. The release workflow only uses the separately installed semgrep in CI to validate rules and fixtures; the release archive contains no engine or runtime.
 
 The rule-writing contract and evaluation loop live in [semgrep/README.md](semgrep/README.md); after editing rules run `semgrep --test semgrep/rules`.
 

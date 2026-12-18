@@ -1698,3 +1698,82 @@ CREATE INDEX IF NOT EXISTS idx_task_semgrep_runs_status ON task_semgrep_runs(sta
 DROP TRIGGER IF EXISTS trg_task_semgrep_runs_upd ON task_semgrep_runs;
 CREATE TRIGGER trg_task_semgrep_runs_upd BEFORE UPDATE ON task_semgrep_runs
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+-- ---------------------------------------------------------------------------
+-- 知识库条目旁路（ARTEX 自己的覆盖表，见 kb/ 与 db/kb_meta.go）
+--
+-- 武器库本体是 knowledge.db（SQLite，DSH 的 poc 表）——那套 schema 不归本平台
+-- 管理，绝不 ALTER。本平台只想记住「极性覆盖 / 分类覆盖」这类附加数据，所以
+-- 放在 PostgreSQL 的这张旁路表里，按稳定 code 关联。
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS kb_entry_meta (
+    code       TEXT PRIMARY KEY,
+    polarity   TEXT NOT NULL DEFAULT '',   -- positive | negative | context
+    category   TEXT NOT NULL DEFAULT '',
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- ---------------------------------------------------------------------------
+-- Dreamer：任务级、默认关闭的后台记忆整理（候选回看 + 写回提示）
+--
+-- 候选批次是独立于探索图谱的展示快照；payload 保留模型引用时的脱敏原文，
+-- 后续修改或删除原始记录不会改写旧引用。任务开关、租约、用量与已读游标都在
+-- task_dreamer_state；task_dreamer_activity 记录已消费的活动 ID，避免按序列
+-- 游标漏掉后提交的小 ID。写回产生的普通节点另存于 exploration_nodes。
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS task_dreamer_batches (
+    id         BIGSERIAL PRIMARY KEY,
+    task_id    BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    input_hash TEXT NOT NULL CHECK (input_hash ~ '^[0-9a-f]{64}$'),
+    payload    JSON NOT NULL CHECK (json_typeof(payload) = 'object'),
+    record_ids BIGINT[],
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (task_id, input_hash)
+);
+ALTER TABLE task_dreamer_batches ADD COLUMN IF NOT EXISTS record_ids BIGINT[];
+CREATE INDEX IF NOT EXISTS task_dreamer_batches_page ON task_dreamer_batches(task_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS task_dreamer_state (
+    task_id       BIGINT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    enabled       BOOLEAN NOT NULL DEFAULT false,
+    revision      BIGINT NOT NULL DEFAULT 1,
+    cursor_id     BIGINT NOT NULL DEFAULT 0,
+    lease_token   TEXT NOT NULL DEFAULT '',
+    lease_until   TIMESTAMPTZ,
+    next_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    budget_day    DATE NOT NULL DEFAULT CURRENT_DATE,
+    passes_today  INTEGER NOT NULL DEFAULT 0,
+    input_tokens  BIGINT NOT NULL DEFAULT 0,
+    output_tokens BIGINT NOT NULL DEFAULT 0,
+    last_error    TEXT NOT NULL DEFAULT '',
+    last_run_at   TIMESTAMPTZ
+);
+
+CREATE TABLE IF NOT EXISTS task_dreamer_activity (
+    task_id     BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    activity_id BIGINT NOT NULL,
+    PRIMARY KEY (task_id, activity_id)
+);
+
+-- 暂停、排队、结束、删除或归档必须与状态更新在同一事务里作废进行中的租约，
+-- 防止远程读取错过一次短暂暂停后仍用迟到的结果发布候选。
+CREATE OR REPLACE FUNCTION invalidate_dreamer_lease() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    UPDATE task_dreamer_state
+    SET revision = revision + 1, lease_token = '', lease_until = NULL
+    WHERE task_id = NEW.id AND enabled;
+    RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS invalidate_dreamer_lease ON tasks;
+CREATE TRIGGER invalidate_dreamer_lease
+AFTER UPDATE OF paused, queued, status, deleted_at, archived_at ON tasks
+FOR EACH ROW WHEN (
+    OLD.status = 'running' AND NOT OLD.paused AND NOT OLD.queued
+    AND OLD.deleted_at IS NULL AND OLD.archived_at IS NULL
+    AND (NEW.paused OR NEW.queued OR NEW.status <> 'running'
+         OR NEW.deleted_at IS NOT NULL OR NEW.archived_at IS NOT NULL)
+)
+EXECUTE FUNCTION invalidate_dreamer_lease();

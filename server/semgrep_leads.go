@@ -60,6 +60,125 @@ func semgrepGateFor(n int) chan struct{} {
 	return semgrepGate
 }
 
+// settingSemgrepBin is the settings-page override for the optional Semgrep executable.
+// An empty stored value means "no override": config.json / env still applies. Turning
+// the feature off for good is done in config (semgrep.disabled / ARTEX_SEMGREP=off),
+// exactly like Noir keeps its on/off decision out of a UI sentinel.
+const settingSemgrepBin = "semgrep_bin"
+
+// settingSemgrepRulesDir is the settings-page override for a user-maintained rule
+// directory. Empty stored value = no override (config.json/env or the built-in packs).
+const settingSemgrepRulesDir = "semgrep_rules_dir"
+
+type semgrepSettingsView struct {
+	Stored         string
+	Config         string
+	Effective      string
+	Timeout        int
+	Disabled       bool
+	RulesStored    string
+	RulesConfig    string
+	RulesEffective string
+}
+
+// semgrepSettings resolves the effective settings with precedence:
+//
+//	settings page (DB)  >  env / config.json  >  disabled
+//
+// Semgrep is an external tool: it is never bundled and never searched on PATH
+// implicitly. An empty Bin means the feature is not enabled. A bare command name such
+// as "semgrep" is resolved through PATH only when configured explicitly. A directory
+// is accepted and expanded to the executable inside it (see semgrep.ResolveBinary).
+//
+// RulesDir follows the same override chain. Empty = built-in rule packs embedded in
+// the binary; non-empty = an absolute path to the user's own rule directory, read
+// fresh on every scan so edits take effect without recompiling.
+func (s *Server) semgrepSettings() config.Semgrep {
+	cfg := config.SemgrepSettings()
+	cfg.Bin = strings.TrimSpace(cfg.Bin)
+	cfg.RulesDir = strings.TrimSpace(cfg.RulesDir)
+	if s != nil && s.m != nil && s.m.pg != nil {
+		if v, ok, err := s.m.pg.GetSetting(settingSemgrepBin); err == nil && ok {
+			if v = strings.TrimSpace(v); v != "" {
+				cfg.Bin = v
+			}
+		}
+		if v, ok, err := s.m.pg.GetSetting(settingSemgrepRulesDir); err == nil && ok {
+			if v = strings.TrimSpace(v); v != "" {
+				cfg.RulesDir = v
+			}
+		}
+	}
+	// Disabled is a hard off: even a stored UI override or a configured path cannot
+	// re-enable scanning while semgrep.disabled / ARTEX_SEMGREP=off is in effect.
+	if cfg.Disabled {
+		cfg.Bin = ""
+		cfg.RulesDir = ""
+		return cfg
+	}
+	cfg.Bin = semgrep.ResolveBinary(cfg.Bin)
+	if cfg.RulesDir != "" {
+		// cmd.Dir during a scan is the audited source root, so the directory handed to
+		// semgrep --config must be absolute. Relative config values are resolved against
+		// the server process's working directory (the same rule as a relative bin path).
+		if abs, err := filepath.Abs(cfg.RulesDir); err == nil {
+			cfg.RulesDir = abs
+		}
+	}
+	return cfg
+}
+
+func (s *Server) semgrepSettingsView() semgrepSettingsView {
+	stored, storedRules := "", ""
+	if s != nil && s.m != nil && s.m.pg != nil {
+		if v, _, err := s.m.pg.GetSetting(settingSemgrepBin); err == nil {
+			stored = strings.TrimSpace(v)
+		}
+		if v, _, err := s.m.pg.GetSetting(settingSemgrepRulesDir); err == nil {
+			storedRules = strings.TrimSpace(v)
+		}
+	}
+	cfg := config.SemgrepSettings()
+	eff := s.semgrepSettings()
+	return semgrepSettingsView{
+		Stored:         stored,
+		Config:         strings.TrimSpace(cfg.Bin),
+		Effective:      eff.Bin,
+		Timeout:        eff.TimeoutSeconds,
+		Disabled:       eff.Disabled,
+		RulesStored:    storedRules,
+		RulesConfig:    strings.TrimSpace(cfg.RulesDir),
+		RulesEffective: eff.RulesDir,
+	}
+}
+
+// validateSemgrepBin checks a settings-page value before it is stored. An empty value
+// is valid (it clears the override). Non-empty values must already resolve to a usable
+// executable: the path is handed to exec, and a typo should surface here instead of
+// silently leaving every later scan unavailable.
+func validateSemgrepBin(v string) error {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return nil
+	}
+	return semgrep.Available(v)
+}
+
+// normalizeSemgrepRulesDir validates a settings-page rule directory and returns the
+// canonical absolute path to store. Empty clears the override. A non-empty value must
+// be an existing directory containing at least one .yml/.yaml rule file.
+func normalizeSemgrepRulesDir(v string) (string, error) {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return "", nil
+	}
+	abs, _, err := semgrep.InspectRulesDir(v)
+	if err != nil {
+		return "", err
+	}
+	return abs, nil
+}
+
 // launchSemgrepScan marks the task running and scans it in the background, waiting for a
 // global slot first.
 //
@@ -91,8 +210,35 @@ func (s *Server) semgrepCacheDir() string {
 	return filepath.Join(s.m.dir, "cache", "semgrep")
 }
 
+// semgrepRulesFor resolves the rule pack one scan must use:
+//
+//   - semgrep.rules_dir / ARTEX_SEMGREP_RULES_DIR / the settings-page override set:
+//     the user's own directory, validated and hashed in place. It replaces the
+//     built-in packs completely and is re-read on every scan, so editing/add/removing
+//     .yml/.yaml files takes effect on the next scan without rebuilding anything.
+//   - empty: extract/reuse the built-in packs embedded in the binary under the data
+//     directory's cache and return their content hash.
+func (s *Server) semgrepRulesFor(cfg config.Semgrep) (dir, hash string, err error) {
+	if dir := strings.TrimSpace(cfg.RulesDir); dir != "" {
+		return semgrep.InspectRulesDir(dir)
+	}
+	return semgrep.PrepareRules(s.semgrepCacheDir())
+}
+
+// semgrepRulesHash returns only the digest of the rules that would be used for cfg.
+// It is used by the task-start reuse check, which must not extract the built-in packs
+// just to ask whether the previous result is still current.
+func (s *Server) semgrepRulesHash(cfg config.Semgrep) (string, error) {
+	if dir := strings.TrimSpace(cfg.RulesDir); dir != "" {
+		_, hash, err := semgrep.InspectRulesDir(dir)
+		return hash, err
+	}
+	return semgrep.RulesHash(), nil
+}
+
 // semgrepLeadsReusable reports whether the last completed scan still describes this
-// task's source with the rules compiled into this binary.
+// task's source with the rules that would be used right now (the configured custom
+// directory when set, otherwise the embedded packs).
 //
 // The default web flow scans twice otherwise: attachUploadToTask scans as soon as the
 // source lands (so the tab has content before the user clicks 开启), and launchTask scans
@@ -100,7 +246,7 @@ func (s *Server) semgrepCacheDir() string {
 // re-parses the whole tree for an identical answer.
 //
 // The condition is deliberately conservative — status ok, rules hash equal to the
-// embedded packs, and leads.txt still present — because a wrong "yes" means the agent
+// current effective rule set, and leads.txt still present — because a wrong "yes" means the agent
 // reads a lead set for different code. Re-uploading source always rescans (that path
 // calls EnsureSemgrepLeads directly), and the manual 重新扫描 button bypasses this
 // entirely. Mirrors EnsureSourceIndex's "already built, reuse it" semantics.
@@ -112,8 +258,12 @@ func (s *Server) semgrepLeadsReusable(t *Task) bool {
 	if err != nil || taskID <= 0 {
 		return false
 	}
-	want := semgrep.RulesHash()
-	if want == "" {
+	cfg := s.semgrepSettings()
+	if cfg.Disabled || cfg.Bin == "" {
+		return false
+	}
+	want, herr := s.semgrepRulesHash(cfg)
+	if herr != nil || want == "" {
 		return false
 	}
 	run, rerr := s.m.pg.GetSemgrepRun(taskID)
@@ -143,8 +293,8 @@ func (s *Server) EnsureSemgrepLeads(t *Task) {
 	if s == nil || s.m == nil || t == nil {
 		return
 	}
-	cfg := config.SemgrepSettings()
-	if cfg.Disabled {
+	cfg := s.semgrepSettings()
+	if cfg.Disabled || cfg.Bin == "" {
 		return
 	}
 	id := strings.TrimSpace(t.ID)
@@ -165,6 +315,10 @@ func (s *Server) EnsureSemgrepLeads(t *Task) {
 func (s *Server) runSemgrepScan(taskIDStr, srcRel string, cfg config.Semgrep) {
 	taskID, err := strconv.ParseInt(strings.TrimSpace(taskIDStr), 10, 64)
 	if err != nil || taskID <= 0 {
+		return
+	}
+	if cfg.Disabled || strings.TrimSpace(cfg.Bin) == "" {
+		log.Printf("[semgrep] task %s 跳过扫描：静态扫描未启用（未配置可执行文件或已关闭）", taskIDStr)
 		return
 	}
 	record := func(status, detail string, res *semgrep.Result) {
@@ -214,23 +368,23 @@ func (s *Server) runSemgrepScan(taskIDStr, srcRel string, cfg config.Semgrep) {
 		log.Printf("[semgrep] task %s INDEX.md 已标注本次扫描失败，Agent 不会把旧线索当成本次结果", taskIDStr)
 	}
 
-	// 可用性探测，不取路径。Run 内部自己走 ResolveRunner，必须拿到**配置里的** bin：
-	// 内置运行时是「解释器 + -P -c 引导脚本 + ARTEX_SEMGREP_SITE」，而把一条已解析的
-	// 可执行路径当作 Bin 传回去，ResolveRunner 会把它当普通 semgrep 二进制，启动参数
-	// 全部丢失 → `python.exe scan ...` → 退出码 2。见 semgrep.Available 的注释。
+	// 可用性探测。cfg.Bin 来自 semgrepSettings()：只可能是用户显式配置并解析出的
+	// 可执行文件（目录已展开）；留空在上面就按「未启用」返回了，不会走到这里写状态行。
+	// 配置了但路径失效仍是 unavailable（配置状态，不写 INDEX.md 失败块）。
 	if rerr := semgrep.Available(cfg.Bin); rerr != nil {
-		// 这是配置状态，不是错误：宿主机没装 semgrep 时平台行为与接入前完全一致。
 		log.Printf("[semgrep] task %s 跳过扫描：%v", taskIDStr, rerr)
 		record(pgdb.ScanStatusUnavailable, rerr.Error(), nil)
 		return
 	}
 
 	cacheDir := s.semgrepCacheDir()
-	rulesDir, rulesHash, perr := semgrep.PrepareRules(cacheDir)
+	rulesDir, rulesHash, perr := s.semgrepRulesFor(cfg)
 	if perr != nil {
-		log.Printf("[semgrep] task %s 释放规则包失败: %v", taskIDStr, perr)
-		record(pgdb.ScanStatusFailed, "规则包解压失败: "+perr.Error(), nil)
-		patchIndexFailure("规则包解压失败: " + perr.Error())
+		// 自定义规则目录配置了却不可用（路径没了、目录里没有规则文件）属于失败，
+		// 不是「未启用」；也绝不静默回退内置规则，否则扫出来的不是用户要的规则集。
+		log.Printf("[semgrep] task %s 准备规则失败: %v", taskIDStr, perr)
+		record(pgdb.ScanStatusFailed, "规则准备失败: "+perr.Error(), nil)
+		patchIndexFailure("规则准备失败: " + perr.Error())
 		return
 	}
 	// 再写一次 running：launch 那次是「已受理」，这一次是「真的开始扫」——把
@@ -248,7 +402,7 @@ func (s *Server) runSemgrepScan(taskIDStr, srcRel string, cfg config.Semgrep) {
 	defer cancel()
 
 	res, runErr := semgrep.Run(ctx, srcRoot, semgrep.Options{
-		// 原样透传配置值（空 = 内置运行时 → PATH）。不要在这里放已解析的路径。
+		// 已解析的显式配置可执行文件（内置运行时与隐式 PATH 回退均已移除）。
 		Bin:       cfg.Bin,
 		Rules:     rulesDir,
 		RulesHash: rulesHash,
@@ -306,10 +460,15 @@ type taskLeadsDTO struct {
 	Truncated bool             `json:"truncated"`
 	LeadsPath string           `json:"leads_path,omitempty"`
 	Engine    string           `json:"engine"`
-	// Available reports whether a semgrep binary is resolvable right now. The UI uses
-	// it to turn "scan failed" into an actionable hint (install it) instead of a mute
-	// red badge.
+	// Available reports whether the CONFIGURED semgrep executable is resolvable right
+	// now. The UI uses it to turn "scan failed" into an actionable hint instead of a
+	// mute red badge. Always false when nothing is configured.
 	Available bool `json:"available"`
+	// Configured reports whether scanning is opted in: not disabled and an explicit
+	// executable is configured. Semgrep is never bundled or auto-detected; false means
+	// no scan is scheduled and the tab should explain how to enable it instead of
+	// promising an automatic scan.
+	Configured bool `json:"configured"`
 	// Stale marks a 'running' record that cannot still be alive. The UI uses it to stop
 	// polling and re-enable 重新扫描 instead of disabling the button forever.
 	Stale bool `json:"stale"`
@@ -322,37 +481,41 @@ type taskLeadsDTO struct {
 	RunError string `json:"run_error,omitempty"`
 }
 
-// semgrepProbeTTL bounds how stale the cached availability/settings pair can be.
+// semgrepProbeTTL bounds how stale the cached availability probe can be.
 //
-// The 扫描线索 tab polls GET /leads every 3s while a scan runs. Computing that answer
-// from scratch means config.Load() (an os.ReadFile of the config file) plus
-// semgrep.Available() (os.Executable, a few Stats and a LookPath) per request, per open
-// tab. Ten seconds is short enough that flipping semgrep.disabled off still takes effect
-// before a user can complain, and the rescan endpoint reads the settings fresh, so the
-// only thing this delays is a status badge.
+// The 扫描线索 tab polls GET /leads every 3s while a scan runs. Settings are resolved
+// fresh on each request (config.json + optional DB override, both cheap), so enabling
+// or disabling scanning or changing the configured path takes effect immediately. Only
+// the executable probe (a few Stats / one LookPath) is cached, keyed by the resolved
+// bin: changing the configured path misses the cache at once, while polling an
+// unchanged config does not re-stat the engine every 3s.
 const semgrepProbeTTL = 10 * time.Second
 
 var semgrepProbe struct {
 	mu        sync.Mutex
 	at        time.Time
-	cfg       config.Semgrep
+	bin       string
 	available bool
 }
 
-// semgrepProbeCached returns the settings plus whether an engine is resolvable, reusing
-// a recent answer. The executable path itself is intentionally not returned: the DTO has
-// no use for it, and echoing an absolute host path to the browser is a gratuitous leak.
-func semgrepProbeCached() (config.Semgrep, bool) {
+// semgrepProbeCached returns the effective settings plus whether the configured engine
+// is resolvable, reusing a recent probe for the same executable. The executable path is
+// intentionally not returned to the browser: the DTO has no use for it, and echoing an
+// absolute host path would be a gratuitous leak.
+func (s *Server) semgrepProbeCached() (config.Semgrep, bool) {
+	cfg := s.semgrepSettings()
+	if cfg.Disabled || cfg.Bin == "" {
+		return cfg, false
+	}
 	semgrepProbe.mu.Lock()
 	defer semgrepProbe.mu.Unlock()
-	if !semgrepProbe.at.IsZero() && time.Since(semgrepProbe.at) < semgrepProbeTTL {
-		return semgrepProbe.cfg, semgrepProbe.available
+	if !semgrepProbe.at.IsZero() && semgrepProbe.bin == cfg.Bin && time.Since(semgrepProbe.at) < semgrepProbeTTL {
+		return cfg, semgrepProbe.available
 	}
-	cfg := config.SemgrepSettings()
-	rerr := semgrep.Available(cfg.Bin)
-	semgrepProbe.cfg, semgrepProbe.available = cfg, rerr == nil
+	available := semgrep.Available(cfg.Bin) == nil
+	semgrepProbe.bin, semgrepProbe.available = cfg.Bin, available
 	semgrepProbe.at = time.Now()
-	return semgrepProbe.cfg, semgrepProbe.available
+	return cfg, available
 }
 
 // semgrepRunStale reports whether a 'running' record is certainly dead.
@@ -379,8 +542,15 @@ func (s *Server) taskLeads(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "task not found")
 		return
 	}
-	cfg, available := semgrepProbeCached()
-	dto := taskLeadsDTO{Engine: "semgrep", Leads: []semgrep.Lead{}, Disabled: cfg.Disabled, Available: available}
+	cfg, available := s.semgrepProbeCached()
+	configured := !cfg.Disabled && cfg.Bin != ""
+	dto := taskLeadsDTO{
+		Engine:     "semgrep",
+		Leads:      []semgrep.Lead{},
+		Disabled:   cfg.Disabled,
+		Configured: configured,
+		Available:  configured && available,
+	}
 	taskID, err := strconv.ParseInt(strings.TrimSpace(t.ID), 10, 64)
 	if err == nil && taskID > 0 {
 		run, rerr := s.m.pg.GetSemgrepRun(taskID)
@@ -415,9 +585,13 @@ func (s *Server) rescanTaskLeads(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "task not found")
 		return
 	}
-	cfg := config.SemgrepSettings()
+	cfg := s.semgrepSettings()
 	if cfg.Disabled {
 		writeErr(w, 409, "静态扫描已在配置中关闭（semgrep.disabled / ARTEX_SEMGREP=off）")
+		return
+	}
+	if cfg.Bin == "" {
+		writeErr(w, 409, "静态扫描未启用：请先安装 Semgrep，并在系统设置或 config.json 的 semgrep.bin（或环境变量 ARTEX_SEMGREP_BIN）中配置可执行文件")
 		return
 	}
 	id := strings.TrimSpace(t.ID)

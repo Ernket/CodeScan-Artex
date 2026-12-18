@@ -6,6 +6,45 @@
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-18
+
+### 静态扫描线索（Semgrep）
+
+- **Semgrep 不再随发行包分发，改为像 Noir 一样自行安装、显式配置后才启用**：`build.sh` 与发布工作流不再下载或打包 CPython + semgrep 运行时，删除 `semgrep/bundle/` 的依赖清单与许可证副本及内置运行时解析/引导代码；发行包只保留 artex 二进制与原有内置资源，规则包仍 `go:embed` 在二进制里。需要此功能时用户自行安装 Semgrep（如 `pip install semgrep`），并在 `config.json` 的 `semgrep.bin`、环境变量 `ARTEX_SEMGREP_BIN` 或新增的「系统设置 → 静态扫描线索 · Semgrep」中指向可执行文件；填包含 `semgrep(.exe)` 的目录或虚拟环境根目录亦可，已装进 PATH 时可直接填命令名 `semgrep`（仅显式配置才查 PATH）。
+- **`semgrep.bin` 留空即关闭，不再隐式发现引擎**：`ResolveRunner` 移除了「可执行文件旁的 `semgrep/` 运行时 → PATH」两级自动解析；未配置时不调度扫描、不写扫描状态行，任务详情「扫描线索」提示未启用并给出配置入口，手动重扫返回 409。系统设置页的 `semgrep_bin` 存 DB、优先于环境变量与 `config.json`（与 `noir_bin` 一致），保存时校验可执行文件可用；`disabled: true` / `ARTEX_SEMGREP=off` 保持最高优先级关闭。已配置但路径失效仍记 `unavailable` 并在界面显示原因，不影响任务运行。
+- **规则支持运行时自定义目录，改规则不再需要重新编译**：`config.json` 新增 `semgrep.rules_dir`（环境变量 `ARTEX_SEMGREP_RULES_DIR`，系统设置页 `semgrep_rules_dir` 存 DB、留空则回落）。留空 = 使用 `go:embed` 的内置规则包；非空 = 只用该目录（含子目录）下的 `.yml` / `.yaml` 规则文件，每次扫描原地重新读取并重算 hash，编辑 / 新增 / 删除规则后下一次上传、任务启动或「重新扫描」即生效，无需重编译或重启。`semgrepLeadsReusable` 按当前生效规则集 hash 判断复用；配置的自定义目录不存在、不是目录或没有任何规则文件时该次扫描记 `failed` 并写明原因（不静默回退内置规则）；系统设置保存时校验目录，`Run` 会把 `--config` 路径转绝对路径以适配源码根 cwd。
+- **发布与测试同步收口**：release CI 删除内置运行时验证、新增断言发布 zip 不含 `semgrep/` 运行时目录；仍用 CI 单独安装的 semgrep 校验规则与 fixture。`semgrep/` 实时集成测试改为只在显式设置 `SEMGREP_BIN` 时运行；新增显式配置的端到端测试与「空 bin 不自动启用」等回归测试。
+
+### 任务记忆整理（Dreamer）
+
+默认关闭的**任务级后台记忆整理**。按批次把任务活动与事实压缩成可回看的候选，每条候选保留原文引用、来源与置信度限定词，不做模型二次摘要；候选**只读**——不落库、不执行、不能绕过审批，写回由操作员确认并作为普通探索节点记录。
+
+- 开关、租约、用量与已读游标都按任务持久化；候选批次是独立展示快照，之后修改或删除原始记录不会改写旧引用
+- 已消费的活动按 ID 记录，避免按序列游标漏掉后提交的小 ID
+- 任务详情新增候选与设置面板，设置按修订号做乐观并发
+- 整理时会经过外发脱敏（见下）后再写入候选文本
+
+### 知识库 / 武器库
+
+新增 `kb/` 包与只读浏览页 `/system/kb`：
+
+- 对接外部武器库的 `knowledge.db`（DSH 的 `poc` 表），**不 ALTER 其 schema**；支持按关键词 / 分类检索、查看附件、把条目投喂给当前任务
+- 平台自己的极性 / 分类覆盖写在 PostgreSQL 旁路表 `kb_entry_meta`，按稳定 code 关联；浏览本身不记「复用」，复用只由 agent 的 `kb_get` 产生
+- 新增「入库员」agent（`kb_curator`）：验证完成的漏洞自动整理成知识库条目；派发状态存在 `settings` 而不是内存，重启不会把同一批漏洞重新派一遍
+- 支持知识库条目的导入 / 导出与回填
+
+### 聊天桥外发脱敏
+
+新增 `chatbridge` 包，把发往聊天软件的内容当作**外部数据面**处理：
+
+- 默认只发固定措辞、标题、状态、计数与链接；自由文本（如主 agent 回答摘要）需显式开启，且必须经过 `SafeText`
+- `SafeText` 丢弃围栏代码块与缩进块，替换调用方传入的任务凭据，屏蔽私钥块、URL 内凭据、`Authorization` / `Cookie` 头、bearer、JWT 等常见形态，并按长度截断
+
+### 其他
+
+- 任务归档与恢复覆盖 Dreamer 相关表（`task_dreamer_state` / `task_dreamer_activity` / `task_dreamer_batches`）
+- 系统设置页新增「静态扫描线索 · Semgrep」卡片（引擎路径 / 自定义规则目录），与 `config.json`、环境变量共用同一优先级链
+
 ## [0.4.1] - 2026-12-17
 
 ### 目标拷打（目标完成后的自动验收）

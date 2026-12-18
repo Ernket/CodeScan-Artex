@@ -8,6 +8,7 @@ import {
   GavelIcon,
   KeyboardIcon,
   RadioTowerIcon,
+  ScanSearchIcon,
   SearchIcon,
   ShieldAlertIcon,
 } from "lucide-react";
@@ -48,6 +49,15 @@ export default function SystemSettingsPage() {
   const [noirConfigBin, setNoirConfigBin] = React.useState("");
   const [noirEffective, setNoirEffective] = React.useState("");
   const [savingNoir, setSavingNoir] = React.useState(false);
+  const [semgrepBin, setSemgrepBin] = React.useState("");
+  const [semgrepConfigBin, setSemgrepConfigBin] = React.useState("");
+  const [semgrepEffective, setSemgrepEffective] = React.useState("");
+  const [semgrepDisabled, setSemgrepDisabled] = React.useState(false);
+  const [savingSemgrep, setSavingSemgrep] = React.useState(false);
+  const [semgrepRulesDir, setSemgrepRulesDir] = React.useState("");
+  const [semgrepConfigRulesDir, setSemgrepConfigRulesDir] = React.useState("");
+  const [semgrepEffectiveRulesDir, setSemgrepEffectiveRulesDir] = React.useState("");
+  const [savingSemgrepRules, setSavingSemgrepRules] = React.useState(false);
   const [workers, setWorkers] = React.useState("3");
   const [savingWorkers, setSavingWorkers] = React.useState(false);
   // 拷打次数：目标被规划者标记完成后，后台「拷打」agent 复核几轮（0=关闭）。
@@ -74,6 +84,13 @@ export default function SystemSettingsPage() {
     setNoirBin(s.noir_bin ?? "");
     setNoirConfigBin(s.noir_config_bin ?? "");
     setNoirEffective(s.noir_effective_bin ?? "");
+    setSemgrepBin(s.semgrep_bin ?? "");
+    setSemgrepConfigBin(s.semgrep_config_bin ?? "");
+    setSemgrepEffective(s.semgrep_effective_bin ?? "");
+    setSemgrepDisabled(!!s.semgrep_disabled);
+    setSemgrepRulesDir(s.semgrep_rules_dir ?? "");
+    setSemgrepConfigRulesDir(s.semgrep_config_rules_dir ?? "");
+    setSemgrepEffectiveRulesDir(s.semgrep_effective_rules_dir ?? "");
     setWorkers(String(s.workers ?? 3));
     setInterrogationRounds(String(s.interrogation_rounds ?? 1));
     setInjectPlanner(s.constraints_inject_planner !== false);
@@ -148,6 +165,38 @@ export default function SystemSettingsPage() {
       })
       .catch((e) => toast.error("保存失败：" + (e as Error).message))
       .finally(() => setSavingNoir(false));
+  };
+
+  const saveSemgrep = () => {
+    setSavingSemgrep(true);
+    api
+      .setSettings({ semgrep_bin: semgrepBin.trim() })
+      .then((s) => {
+        apply(s);
+        toast.success(
+          semgrepBin.trim()
+            ? "已保存 Semgrep 可执行文件（下一次扫描生效）"
+            : "已清除系统设置覆盖（是否启用按 config.json 决定）",
+        );
+      })
+      .catch((e) => toast.error("保存失败：" + (e as Error).message))
+      .finally(() => setSavingSemgrep(false));
+  };
+
+  const saveSemgrepRules = () => {
+    setSavingSemgrepRules(true);
+    api
+      .setSettings({ semgrep_rules_dir: semgrepRulesDir.trim() })
+      .then((s) => {
+        apply(s);
+        toast.success(
+          semgrepRulesDir.trim()
+            ? "已保存自定义规则目录（下一次扫描读取其中的规则）"
+            : "已清除自定义规则目录覆盖（按 config.json；未配置则使用内置规则）",
+        );
+      })
+      .catch((e) => toast.error("保存失败：" + (e as Error).message))
+      .finally(() => setSavingSemgrepRules(false));
   };
 
   React.useEffect(() => {
@@ -683,6 +732,75 @@ export default function SystemSettingsPage() {
               <Button onClick={savePython} disabled={!loaded || saving}>
                 保存
               </Button>
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card className="mb-4 break-inside-avoid md:mb-6">
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2 text-base">
+              <ScanSearchIcon className="size-4" />
+              静态扫描线索 · Semgrep（可选）
+            </CardTitle>
+            <CardDescription>
+              填写 semgrep 可执行文件（或包含 semgrep.exe / semgrep 的目录，也支持虚拟环境根目录；已装进
+              PATH 时可直接填 semgrep）后才会启用：上传源码与任务启动时会异步扫描，结果写入
+              sourceref/index/leads.txt，并在任务详情「扫描线索」展示。留空 = 使用 config.json /
+              环境变量；两边都没配则不启用。Semgrep 引擎不随包分发，需自行安装（如 pip install
+              semgrep）。规则默认使用程序内置规则包，也可以在下方指定自己的规则目录，改完下一次扫描生效、无需重新编译。
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="flex flex-col gap-3">
+            <div className="flex items-center gap-2">
+              <Input
+                className="font-mono text-sm"
+                placeholder="C:\\Python312\\Scripts\\semgrep.exe 或 /usr/local/bin/semgrep（留空=按 config.json）"
+                value={semgrepBin}
+                disabled={!loaded || savingSemgrep}
+                onChange={(e) => setSemgrepBin(e.target.value)}
+              />
+              <Button onClick={saveSemgrep} disabled={!loaded || savingSemgrep}>
+                保存
+              </Button>
+            </div>
+            <p className="text-xs text-muted-foreground">
+              当前生效：
+              {semgrepDisabled
+                ? "已在配置中关闭（semgrep.disabled / ARTEX_SEMGREP=off）"
+                : semgrepEffective || "未启用"}
+              {!semgrepDisabled && semgrepConfigBin && !semgrepBin
+                ? `（来自 config.json：${semgrepConfigBin}）`
+                : ""}
+            </p>
+            <div className="flex flex-col gap-2 border-t pt-3">
+              <Label htmlFor="semgrep-rules-dir" className="text-sm font-normal">
+                自定义规则目录（可选，留空 = 使用内置规则）
+              </Label>
+              <div className="flex items-center gap-2">
+                <Input
+                  id="semgrep-rules-dir"
+                  className="font-mono text-sm"
+                  placeholder="C:\\Tools\\artex-rules 或 /opt/artex/rules（留空=使用内置规则）"
+                  value={semgrepRulesDir}
+                  disabled={!loaded || savingSemgrepRules}
+                  onChange={(e) => setSemgrepRulesDir(e.target.value)}
+                />
+                <Button onClick={saveSemgrepRules} disabled={!loaded || savingSemgrepRules}>
+                  保存
+                </Button>
+              </div>
+              <p className="text-muted-foreground text-xs">
+                当前生效：
+                {semgrepDisabled
+                  ? "已在配置中关闭（semgrep.disabled / ARTEX_SEMGREP=off）"
+                  : semgrepEffectiveRulesDir || "内置规则包（随程序内置）"}
+                {!semgrepDisabled && semgrepConfigRulesDir && !semgrepRulesDir
+                  ? `（来自 config.json：${semgrepConfigRulesDir}）`
+                  : ""}
+              </p>
+              <p className="text-muted-foreground text-xs leading-relaxed">
+                目录下的 .yml / .yaml（含子目录）在每次扫描时重新读取：改完规则文件，下一次上传 / 启动任务或点「重新扫描」即生效，无需重新编译。配置了自定义目录后使用其中的规则，不再加载内置规则包。
+              </p>
             </div>
           </CardContent>
         </Card>

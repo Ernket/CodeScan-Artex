@@ -93,22 +93,28 @@ type GitHubImport struct {
 	AllowPrivateNetwork *bool `json:"allow_private_network"`
 }
 
-// Semgrep configures the static-scan lead engine (see semgrep/README.md).
+// Semgrep configures the optional static-scan lead engine (see semgrep/README.md).
 //
-// The engine is OPTIONAL by design: a release package ships its own Python +
-// semgrep runtime under <exe dir>/semgrep/, but a plain `go build` does not, and
-// the platform must work exactly as before when there is none. So the zero value
-// means "auto" — scan when an engine is found (bundled first, then PATH), record
-// status=unavailable when it is not. Only an explicit `disabled: true` (or
-// ARTEX_SEMGREP=off) turns it off for good.
+// Semgrep is NOT bundled with the release package, exactly like OWASP Noir. It is
+// an external tool the user installs and points at explicitly: an empty Bin means
+// "disabled" (never searched on PATH, never auto-detected next to the executable).
+// Only a configured executable enables scanning. `disabled: true` (or
+// ARTEX_SEMGREP=off) keeps the feature off even when a path is present.
 type Semgrep struct {
 	// Disabled turns the whole feature off; no scan runs and no status row is written.
 	Disabled bool `json:"disabled"`
-	// Bin is the semgrep executable. Empty = use the bundled runtime next to the
-	// executable if present, then search PATH. A configured-but-missing path is
-	// reported as an error rather than silently skipped: someone who pinned a path
-	// wants to know it is wrong.
+	// Bin is the semgrep executable, or the directory that contains semgrep(.exe).
+	// A bare command name such as "semgrep" is resolved through PATH, but only when
+	// it is configured explicitly. Empty = disabled. A configured-but-missing path
+	// is reported as an error rather than silently skipped: someone who pinned a
+	// path wants to know it is wrong.
 	Bin string `json:"bin"`
+	// RulesDir is an optional user-maintained rule directory (.yml / .yaml files).
+	// Empty = use the built-in rule packs embedded in the binary. Non-empty = use ONLY
+	// this directory's rule files; edits are picked up on the next scan without
+	// rebuilding. A configured-but-missing/empty directory fails the scan with a clear
+	// reason instead of silently falling back to the built-in rules.
+	RulesDir string `json:"rules_dir"`
 	// TimeoutSeconds caps one whole scan. Default 600.
 	TimeoutSeconds int `json:"timeout_seconds"`
 	// MaxLeads caps how many leads reach leads.txt. Default 400.
@@ -132,21 +138,36 @@ type Semgrep struct {
 
 // SemgrepSettings resolves the scan settings with precedence:
 //
-//	env (ARTEX_SEMGREP / ARTEX_SEMGREP_BIN / ARTEX_SEMGREP_TIMEOUT /
-//	     ARTEX_SEMGREP_MAX_LEADS / ARTEX_SEMGREP_JOBS /
-//	     ARTEX_SEMGREP_CONCURRENCY)
+//	env (ARTEX_SEMGREP / ARTEX_SEMGREP_BIN / ARTEX_SEMGREP_RULES_DIR /
+//	     ARTEX_SEMGREP_TIMEOUT / ARTEX_SEMGREP_MAX_LEADS /
+//	     ARTEX_SEMGREP_JOBS / ARTEX_SEMGREP_CONCURRENCY)
 //	  >  config file (semgrep.*)
-//	  >  defaults
+//	  >  defaults (no executable configured = disabled)
+//
+// The settings page stores its own executable/rules-directory overrides in the DB;
+// the server applies those on top of this, so a UI value can replace a config.json
+// path. Disabled (disabled:true / ARTEX_SEMGREP=off) always wins and clears Bin and
+// RulesDir.
 //
 // It never fails; impossible values fall back instead of rejecting, so a bad config
 // cannot take the platform (or a task) down.
 func SemgrepSettings() Semgrep {
 	s := Load().Semgrep
-	if v := strings.TrimSpace(os.Getenv("ARTEX_SEMGREP")); v != "" {
-		s.Disabled = v == "0" || strings.EqualFold(v, "off") || strings.EqualFold(v, "false")
-	}
 	if v := strings.TrimSpace(os.Getenv("ARTEX_SEMGREP_BIN")); v != "" {
 		s.Bin = v
+	}
+	if v := strings.TrimSpace(os.Getenv("ARTEX_SEMGREP_RULES_DIR")); v != "" {
+		s.RulesDir = v
+	}
+	if v := strings.TrimSpace(os.Getenv("ARTEX_SEMGREP")); v != "" {
+		off := v == "0" || strings.EqualFold(v, "off") || strings.EqualFold(v, "false") || strings.EqualFold(v, "no")
+		s.Disabled = off
+		// ARTEX_SEMGREP=on explicitly re-enables a config file with disabled:true;
+		// ARTEX_SEMGREP=off is the last word and clears any configured path.
+		if off {
+			s.Bin = ""
+			s.RulesDir = ""
+		}
 	}
 	if v := strings.TrimSpace(os.Getenv("ARTEX_SEMGREP_TIMEOUT")); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
@@ -195,6 +216,12 @@ func SemgrepSettings() Semgrep {
 	}
 	if s.Concurrency > 16 {
 		s.Concurrency = 16
+	}
+	s.Bin = strings.TrimSpace(s.Bin)
+	s.RulesDir = strings.TrimSpace(s.RulesDir)
+	if s.Disabled {
+		s.Bin = ""
+		s.RulesDir = ""
 	}
 	return s
 }
@@ -255,12 +282,38 @@ func NoirSettings() Noir {
 
 // Config is the on-disk config file shape.
 type Config struct {
-	Database     Database       `json:"database"`
-	SkillDir     string         `json:"skill_dir"`
+	Database Database `json:"database"`
+	SkillDir string   `json:"skill_dir"`
+	// KnowledgeDir points at the cross-target knowledge base home (the directory
+	// containing knowledge.db + pocs/, i.e. the DSH redteam home). Empty =
+	// feature disabled.
+	KnowledgeDir string         `json:"knowledge_dir"`
 	Java         JavaDecompiler `json:"java"`
 	GitHubImport GitHubImport   `json:"github_import"`
 	Semgrep      Semgrep        `json:"semgrep"`
 	Noir         Noir           `json:"noir"`
+}
+
+// KnowledgeDir returns the cross-target knowledge base home with precedence:
+//
+//	env ARTEX_KB_DIR  >  config file (knowledge_dir)  >  ~/.dsh/redteam (when it
+//	already contains knowledge.db)
+//
+// Returns "" when nothing resolves — the knowledge base simply stays disabled.
+func KnowledgeDir() string {
+	if v := strings.TrimSpace(os.Getenv("ARTEX_KB_DIR")); v != "" {
+		return v
+	}
+	if v := strings.TrimSpace(Load().KnowledgeDir); v != "" {
+		return v
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		d := filepath.Join(home, ".dsh", "redteam")
+		if _, err := os.Stat(filepath.Join(d, "knowledge.db")); err == nil {
+			return d
+		}
+	}
+	return ""
 }
 
 // 默认限额。软/硬上限分开：软上限只是「问一句」，硬上限才是闸门。

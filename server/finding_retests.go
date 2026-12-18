@@ -512,5 +512,9 @@ func (s *Server) finishRetest(id int64, status, reason string) {
 	if err := s.m.pg.FinishFindingRetest(id, status, reason); err != nil {
 		// Surface failure to the conversation runner rather than inventing a result.
 		log.Printf("[retest %d] finish: %v", id, err)
+		return
 	}
+	// 复核结论已封存：只有确实把漏洞置为已确认时才会回填知识库/派入库员
+	// （见 server/kb_curator_auto.go 的 afterFindingRetestFinished）。
+	s.afterFindingRetestFinished(id)
 }

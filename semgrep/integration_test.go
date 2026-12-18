@@ -9,14 +9,28 @@ import (
 	"time"
 )
 
+// requireSemgrepBin returns the explicitly configured engine for live tests. Semgrep is
+// not bundled and the package never searches PATH implicitly, so live tests require the
+// caller to provide it the same way production does: SEMGREP_BIN=/path/to/semgrep.
+// Without it they skip, keeping `go test ./...` green on a bare build box.
+func requireSemgrepBin(t *testing.T) string {
+	t.Helper()
+	bin := strings.TrimSpace(os.Getenv("SEMGREP_BIN"))
+	if bin == "" {
+		t.Skip("set SEMGREP_BIN=/path/to/semgrep to run against a real semgrep binary")
+	}
+	if err := Available(bin); err != nil {
+		t.Skipf("SEMGREP_BIN=%q 不可用，跳过: %v", bin, err)
+	}
+	return bin
+}
+
 // TestRunAgainstFixture is the only test that touches the real CLI. It is skipped when
-// semgrep is not installed, so `go test ./...` stays green on a bare build box while a
+// no engine is configured, so `go test ./...` stays green on a bare build box while a
 // machine that does have it verifies the whole path: extract rules → invoke → parse →
 // sort → write leads.txt → patch INDEX.md.
 func TestRunAgainstFixture(t *testing.T) {
-	if err := Available(""); err != nil {
-		t.Skip("semgrep 未安装，跳过集成测试")
-	}
+	bin := requireSemgrepBin(t)
 
 	taskDir := t.TempDir()
 	src := filepath.Join(taskDir, "source")
@@ -72,6 +86,7 @@ system("ls " . $id);
 		t.Fatalf("PrepareRules: %v", err)
 	}
 	res, err := Run(context.Background(), src, Options{
+		Bin:          bin,
 		Rules:        rules,
 		Timeout:      4 * time.Minute,
 		SettingsFile: filepath.Join(taskDir, "cache", "settings.yml"),
@@ -127,20 +142,18 @@ func containsAll(s string, subs ...string) bool {
 
 // TestRunSurvivesStdlibShadowInSource is the behavioural half of the SEC-1 guard.
 //
-// The scan starts pysemgrep with `python -c` (bundled runtime) whose working directory is
-// the audited source root — and CPython puts the cwd on sys.path for `-c`. A repository
-// that ships `json.py` therefore used to replace the stdlib INSIDE the scan process and
-// run arbitrary code with the platform's environment.
+// The scan starts semgrep (usually a Python console script) with its working directory
+// set to the audited source root — and CPython puts the cwd on sys.path when it runs a
+// script. A repository that ships `json.py` must never replace the stdlib INSIDE the
+// scan process and run arbitrary code with the platform's environment.
 //
 // Two things are asserted here: a source tree containing a stdlib-shadowing module still
-// scans normally, and that module is never executed. The flags themselves (`-P` on the
-// runner, `PYTHONSAFEPATH=1` in the child env) are pinned by the unit tests, because this
+// scans normally, and that module is never executed. The defense itself
+// (`PYTHONSAFEPATH=1` in the child env) is pinned by the unit tests, because this
 // test may resolve the PATH-installed `semgrep`, where the cwd is not on sys.path in the
 // first place — i.e. here it can only prove "no regression / no breakage", not the fix.
 func TestRunSurvivesStdlibShadowInSource(t *testing.T) {
-	if err := Available(""); err != nil {
-		t.Skip("semgrep 未安装，跳过")
-	}
+	bin := requireSemgrepBin(t)
 	taskDir := t.TempDir()
 	src := filepath.Join(taskDir, "source")
 	if err := os.MkdirAll(src, 0o755); err != nil {
@@ -160,6 +173,7 @@ func TestRunSurvivesStdlibShadowInSource(t *testing.T) {
 		t.Fatalf("PrepareRules: %v", err)
 	}
 	res, err := Run(context.Background(), src, Options{
+		Bin:          bin,
 		Rules:        rules,
 		Timeout:      3 * time.Minute,
 		SettingsFile: filepath.Join(taskDir, "cache", "settings.yml"),
@@ -184,9 +198,7 @@ func TestRunSurvivesStdlibShadowInSource(t *testing.T) {
 // edge case: config.BaseDir() returns "." under `go run`, so every dev.sh scan hit it,
 // while the release package (absolute exe dir) hid it.
 func TestRunAcceptsRelativeSrcRoot(t *testing.T) {
-	if err := Available(""); err != nil {
-		t.Skip("semgrep 未安装，跳过")
-	}
+	bin := requireSemgrepBin(t)
 
 	// 建在 cwd 之下，只把目录名传进去 —— 相对路径正是复现条件。
 	abs, err := os.MkdirTemp(".", "rel-src-")
@@ -207,7 +219,7 @@ func TestRunAcceptsRelativeSrcRoot(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PrepareRules: %v", err)
 	}
-	res, err := Run(context.Background(), rel, Options{Rules: rules, Timeout: 4 * time.Minute})
+	res, err := Run(context.Background(), rel, Options{Bin: bin, Rules: rules, Timeout: 4 * time.Minute})
 	if err != nil {
 		t.Fatalf("相对源码目录扫描失败（回归）: %v", err)
 	}
@@ -222,9 +234,7 @@ func TestRunAcceptsRelativeSrcRoot(t *testing.T) {
 // lets the subject delete its own leads with one line; and a repository that merely
 // inherited the comment from someone else's CI loses them silently, without malice.
 func TestRunIgnoresNosemgrepComment(t *testing.T) {
-	if err := Available(""); err != nil {
-		t.Skip("semgrep 未安装，跳过")
-	}
+	bin := requireSemgrepBin(t)
 
 	src := t.TempDir()
 	if err := os.WriteFile(filepath.Join(src, "a.php"),
@@ -235,7 +245,7 @@ func TestRunIgnoresNosemgrepComment(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PrepareRules: %v", err)
 	}
-	res, err := Run(context.Background(), src, Options{Rules: rules, Timeout: 4 * time.Minute})
+	res, err := Run(context.Background(), src, Options{Bin: bin, Rules: rules, Timeout: 4 * time.Minute})
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -251,9 +261,7 @@ func TestRunIgnoresNosemgrepComment(t *testing.T) {
 // .env targets explicitly; without that, the generic secret rules never see the single
 // most likely place a leaked password lives.
 func TestRunScansHiddenEnv(t *testing.T) {
-	if err := Available(""); err != nil {
-		t.Skip("semgrep 未安装，跳过")
-	}
+	bin := requireSemgrepBin(t)
 
 	src := t.TempDir()
 	if err := os.WriteFile(filepath.Join(src, ".env"),
@@ -264,7 +272,7 @@ func TestRunScansHiddenEnv(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PrepareRules: %v", err)
 	}
-	res, err := Run(context.Background(), src, Options{Rules: rules, Timeout: 4 * time.Minute})
+	res, err := Run(context.Background(), src, Options{Bin: bin, Rules: rules, Timeout: 4 * time.Minute})
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}

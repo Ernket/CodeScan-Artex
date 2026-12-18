@@ -1,7 +1,9 @@
 package semgrep
 
 import (
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -177,6 +179,99 @@ func TestPrepareRulesExtractsEmbedded(t *testing.T) {
 	}
 }
 
+// TestInspectRulesDirValidatesAndHashes pins the runtime custom-rule contract:
+// a configured directory must exist, be a directory and contain at least one
+// .yml/.yaml rule file (nested directories included). The returned hash must track
+// content edits/additions so the scan record and the reuse check can tell rule sets
+// apart without recompiling anything.
+func TestInspectRulesDirValidatesAndHashes(t *testing.T) {
+	if _, _, err := InspectRulesDir("   "); err == nil {
+		t.Fatal("空白路径应被拒绝")
+	}
+	missing := filepath.Join(t.TempDir(), "no-such-rules")
+	if _, _, err := InspectRulesDir(missing); err == nil || !strings.Contains(err.Error(), missing) {
+		t.Fatalf("缺失的规则目录应报错并带路径，得到 %v", err)
+	}
+	notDir := filepath.Join(t.TempDir(), "rule.yml")
+	if err := os.WriteFile(notDir, []byte("rules: []\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := InspectRulesDir(notDir); err == nil || !strings.Contains(err.Error(), "不是目录") {
+		t.Fatalf("规则文件路径（非目录）应被拒绝，得到 %v", err)
+	}
+	empty := t.TempDir()
+	if err := os.WriteFile(filepath.Join(empty, "notes.txt"), []byte("not a rule\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := InspectRulesDir(empty); err == nil || !strings.Contains(err.Error(), "没有") {
+		t.Fatalf("没有 yml/yaml 的目录应被拒绝，得到 %v", err)
+	}
+
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "python"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeRule := func(rel, body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, filepath.FromSlash(rel)), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeRule("custom.yml", "rules:\n  - id: audit.custom.one\n")
+	writeRule("python/extra.yaml", "rules:\n  - id: audit.custom.two\n")
+	writeRule("notes.md", "# ignored\n")
+
+	abs, hash1, err := InspectRulesDir(dir)
+	if err != nil {
+		t.Fatalf("合法规则目录应通过: %v", err)
+	}
+	wantAbs, aerr := filepath.Abs(dir)
+	if aerr != nil {
+		t.Fatal(aerr)
+	}
+	if real, rerr := filepath.EvalSymlinks(wantAbs); rerr == nil {
+		wantAbs = real
+	}
+	if abs != wantAbs {
+		t.Fatalf("abs = %q, want %q", abs, wantAbs)
+	}
+	if hash1 == "" || len(hash1) != 16 {
+		t.Fatalf("规则 hash 形状不对: %q", hash1)
+	}
+	if hashDir(dir) != hash1 {
+		t.Fatalf("hashDir 与 InspectRulesDir 不一致: %q vs %q", hashDir(dir), hash1)
+	}
+	if hash1 == RulesHash() {
+		t.Fatal("自定义规则 hash 不应偶然等于内置规则 hash")
+	}
+	if _, hashAgain, err := InspectRulesDir(dir); err != nil || hashAgain != hash1 {
+		t.Fatalf("内容未变时 hash 应稳定: %q vs %q (%v)", hashAgain, hash1, err)
+	}
+	// 非规则文件不参与 hash。
+	writeRule("notes.md", "# changed, still ignored\n")
+	if _, hashIgnored, err := InspectRulesDir(dir); err != nil || hashIgnored != hash1 {
+		t.Fatalf("非规则文件变化不应改变 hash: %q vs %q (%v)", hashIgnored, hash1, err)
+	}
+	// 修改既有规则 -> hash 变化（下一次扫描自动使用新内容）。
+	writeRule("custom.yml", "rules:\n  - id: audit.custom.one\n    severity: ERROR\n")
+	_, hash2, err := InspectRulesDir(dir)
+	if err != nil {
+		t.Fatalf("修改后仍应有效: %v", err)
+	}
+	if hash2 == hash1 {
+		t.Fatal("修改规则内容后 hash 未变化")
+	}
+	// 新增 .yaml -> hash 变化。
+	writeRule("extra.yaml", "rules:\n  - id: audit.custom.three\n")
+	_, hash3, err := InspectRulesDir(dir)
+	if err != nil {
+		t.Fatalf("新增规则后仍应有效: %v", err)
+	}
+	if hash3 == hash2 || hash3 == hash1 {
+		t.Fatal("新增规则文件后 hash 未变化")
+	}
+}
+
 func TestOneLineStripsTabsAndNewlines(t *testing.T) {
 	got := oneLine("a\tb\nc\r\nd", 0)
 	if strings.ContainsAny(got, "\t\n\r") {
@@ -264,7 +359,7 @@ func TestChildEnvOverridesInheritedMetrics(t *testing.T) {
 	t.Setenv("PYTHONHOME", "/host/python")
 	t.Setenv("PYTHONPATH", "/host/site-packages")
 
-	env := childEnv("/our/settings.yml", []string{"ARTEX_SEMGREP_SITE=/pkg/site-packages"})
+	env := childEnv("/our/settings.yml")
 	seen := map[string]string{}
 	for _, kv := range env {
 		k, v, _ := strings.Cut(kv, "=")
@@ -280,10 +375,8 @@ func TestChildEnvOverridesInheritedMetrics(t *testing.T) {
 	if v := seen["SEMGREP_SETTINGS_FILE"]; v != "/our/settings.yml" {
 		t.Fatalf("SEMGREP_SETTINGS_FILE = %q, want /our/settings.yml", v)
 	}
-	if v := seen["ARTEX_SEMGREP_SITE"]; v != "/pkg/site-packages" {
-		t.Fatalf("ARTEX_SEMGREP_SITE = %q, want /pkg/site-packages", v)
-	}
-	// 宿主机上的 Python 变量必须整个消失：内置运行时的解释器会被 PYTHONHOME 带偏。
+	// 宿主机上的 Python 变量必须整个消失：用户自装的 semgrep 也可能是 Python 脚本，
+	// PYTHONHOME/PYTHONPATH 会被继承进扫描进程。
 	if v, ok := seen["PYTHONHOME"]; ok {
 		t.Fatalf("PYTHONHOME 未被清除：%q", v)
 	}
@@ -291,82 +384,113 @@ func TestChildEnvOverridesInheritedMetrics(t *testing.T) {
 		t.Fatalf("PYTHONPATH 未被清除：%q", v)
 	}
 	// PYTHONSAFEPATH 相反：必须被强制为 1。它把 cwd（=被审计源码根）挡在 sys.path 之外，
-	// 否则仓库里的 json.py 会顶替标准库并在扫描进程里执行。
+	// 否则仓库里的 json.py 会顶替标准库并在扫描进程里执行（semgrep 通常以 Python 脚本运行）。
 	if v := seen["PYTHONSAFEPATH"]; v != "1" {
 		t.Fatalf("PYTHONSAFEPATH = %q, want 1", v)
 	}
 }
 
-// stageBundle lays out the package tree build.sh produces and returns the two paths
-// that matter to the resolver.
-func stageBundle(t *testing.T, exeDir string) (interp, site string) {
-	t.Helper()
-	root := filepath.Join(exeDir, bundledRoot, "python")
+func semgrepExeName() string {
 	if runtime.GOOS == "windows" {
-		interp = filepath.Join(root, "python.exe")
-		site = filepath.Join(root, "Lib", "site-packages")
-	} else {
-		interp = filepath.Join(root, "bin", "python3")
-		site = filepath.Join(root, "lib", "python3.12", "site-packages")
+		return "semgrep.exe"
 	}
-	for _, f := range []string{interp} {
-		if err := os.MkdirAll(filepath.Dir(f), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(f, []byte(""), 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := os.MkdirAll(site, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	return interp, site
+	return "semgrep"
 }
 
-// TestAvailableSeesBundledRuntime pins the availability probe to the same resolution
-// order Run uses. They must agree: if Available() said "no engine" for a package that
-// ships its own runtime, every task would be recorded as unavailable / skipped and the
-// release build would look like semgrep was never installed.
-func TestAvailableSeesBundledRuntime(t *testing.T) {
-	exeDir := t.TempDir()
-	stageBundle(t, exeDir)
+// TestResolveRunnerRequiresExplicitConfiguration pins the opt-in contract shared with
+// Noir: nothing is bundled and an empty Bin is disabled even when a "semgrep" executable
+// happens to be on PATH. Installing the tool alone must not turn the feature on.
+func TestResolveRunnerRequiresExplicitConfiguration(t *testing.T) {
+	pathDir := t.TempDir()
+	fake := filepath.Join(pathDir, semgrepExeName())
+	if err := os.WriteFile(fake, []byte(""), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", pathDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if _, err := exec.LookPath("semgrep"); err != nil {
+		t.Fatalf("测试前置不成立：PATH 上的假 semgrep 找不到: %v", err)
+	}
 
-	orig := executablePath
-	executablePath = func() (string, error) { return filepath.Join(exeDir, "artex"), nil }
-	t.Cleanup(func() { executablePath = orig })
-
-	if err := Available(""); err != nil {
-		t.Fatalf("内置运行时在场时 Available 报不可用: %v", err)
+	if err := Available(""); !errors.Is(err, ErrNotAvailable) {
+		t.Fatalf("Bin 留空应视为未配置（ErrNotAvailable），得到 %v", err)
+	}
+	if _, err := ResolveRunner("   "); !errors.Is(err, ErrNotAvailable) {
+		t.Fatalf("空白 Bin 应视为未配置，得到 %v", err)
+	}
+	if got := ResolveBinary(""); got != "" {
+		t.Fatalf("ResolveBinary(\"\") = %q, want empty (disabled)", got)
 	}
 }
 
-// TestBundledRunnerAt checks the package layout build.sh produces: the interpreter
-// is what we start, and it is started with the -c bootstrap rather than as a
-// `semgrep` binary (`python -m semgrep` exits 2).
-func TestBundledRunnerAt(t *testing.T) {
-	exeDir := t.TempDir()
-	interp, site := stageBundle(t, exeDir)
+// TestResolveRunnerAcceptsExplicitFileDirectoryAndCommand covers the three shapes a
+// user may configure: the executable itself, the directory containing it (as Noir
+// does, including a venv root's Scripts/ or bin/), and the bare command name resolved
+// through PATH — the latter only because it was configured explicitly.
+func TestResolveRunnerAcceptsExplicitFileDirectoryAndCommand(t *testing.T) {
+	name := semgrepExeName()
 
-	r, ok := bundledRunnerAt(exeDir)
-	if !ok {
-		t.Fatal("bundledRunnerAt 没有识别出完整布局")
-	}
-	if r.Bin != interp {
-		t.Fatalf("Bin = %q, want %q", r.Bin, interp)
-	}
-	if len(r.Args) != 3 || r.Args[0] != "-P" || r.Args[1] != "-c" || !strings.Contains(r.Args[2], "pysemgrep") {
-		t.Fatalf("Args 不是 -P -c 启动器：%v", r.Args)
-	}
-	if len(r.Env) != 1 || r.Env[0] != "ARTEX_SEMGREP_SITE="+site {
-		t.Fatalf("Env = %v, want ARTEX_SEMGREP_SITE=%s", r.Env, site)
-	}
-
-	// 缺 site-packages 时必须判为不可用，否则会去跑一个必然 import 失败的解释器。
-	if err := os.RemoveAll(site); err != nil {
+	fileDir := t.TempDir()
+	file := filepath.Join(fileDir, name)
+	if err := os.WriteFile(file, []byte(""), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := bundledRunnerAt(exeDir); ok {
-		t.Fatal("site-packages 缺失时仍被判为可用")
+	if r, err := ResolveRunner(file); err != nil || r.Bin != file {
+		t.Fatalf("显式文件：ResolveRunner(%q) = %+v, %v；want Bin=%q", file, r, err, file)
+	}
+
+	// Directory that contains the executable directly.
+	directDir := t.TempDir()
+	directExe := filepath.Join(directDir, name)
+	if err := os.WriteFile(directExe, []byte(""), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := ResolveRunner(directDir); err != nil || r.Bin != directExe {
+		t.Fatalf("目录布局：ResolveRunner(%q) = %+v, %v；want Bin=%q", directDir, r, err, directExe)
+	}
+	if got := ResolveBinary(directDir); got != directExe {
+		t.Fatalf("ResolveBinary(dir) = %q；want %q", got, directExe)
+	}
+
+	// venv root: <venv>/Scripts/semgrep.exe on Windows, <venv>/bin/semgrep elsewhere.
+	venv := t.TempDir()
+	sub := "bin"
+	if runtime.GOOS == "windows" {
+		sub = "Scripts"
+	}
+	venvExe := filepath.Join(venv, sub, name)
+	if err := os.MkdirAll(filepath.Dir(venvExe), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(venvExe, []byte(""), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := ResolveRunner(venv); err != nil || r.Bin != venvExe {
+		t.Fatalf("venv 目录：ResolveRunner(%q) = %+v, %v；want Bin=%q", venv, r, err, venvExe)
+	}
+
+	// Bare command name: only resolves because the user configured it explicitly.
+	pathDir := t.TempDir()
+	onPath := filepath.Join(pathDir, name)
+	if err := os.WriteFile(onPath, []byte(""), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", pathDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	r, err := ResolveRunner("semgrep")
+	if err != nil {
+		t.Fatalf("显式配置的 PATH 命令名应可解析: %v", err)
+	}
+	if fi, serr := os.Stat(r.Bin); serr != nil || fi.IsDir() || filepath.Base(r.Bin) != name {
+		t.Fatalf("PATH 命令名解析结果异常: %q (%v)", r.Bin, serr)
+	}
+
+	// A configured path that does not exist is an error, never a silent fallback.
+	missing := filepath.Join(t.TempDir(), "no-such-semgrep")
+	if _, err := ResolveRunner(missing); !errors.Is(err, ErrNotAvailable) || !strings.Contains(err.Error(), missing) {
+		t.Fatalf("缺失的显式路径应报 ErrNotAvailable 并带路径，得到 %v", err)
+	}
+	// A directory without the executable is also an error.
+	if _, err := ResolveRunner(t.TempDir()); !errors.Is(err, ErrNotAvailable) {
+		t.Fatalf("不含 semgrep 的目录应报 ErrNotAvailable，得到 %v", err)
 	}
 }
 
@@ -374,7 +498,7 @@ func TestBundledRunnerAt(t *testing.T) {
 // PYTHONSAFEPATH=0 must be REPLACED, not shadowed — same reasoning as the metrics var.
 func TestChildEnvForcesSafePath(t *testing.T) {
 	t.Setenv("PYTHONSAFEPATH", "0")
-	env := childEnv("", nil)
+	env := childEnv("")
 	n := 0
 	for _, kv := range env {
 		if strings.HasPrefix(strings.ToUpper(kv), "PYTHONSAFEPATH=") {

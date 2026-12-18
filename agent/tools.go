@@ -2564,5 +2564,8 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		t.addTaskScope(),
 		// list_untested_assets：按需查本任务范围内未测资产(类型+分页)，自行决定补测。
 		t.listUntestedAssets(),
+		// 跨靶标知识库（agent/kbtools.go）：开局预查已自动注入；规划中可再检索，
+		// 命中弹药时可把「直接复用库内条目」派成意图（kb_get 取全文自动记一次复用）。
+		t.kbSearch(), t.kbGet(),
 	}
 }

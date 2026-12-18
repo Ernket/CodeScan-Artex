@@ -42,12 +42,14 @@ function sevRank(s: string): number {
 function StatusLine({
   run,
   available,
+  configured,
   stale,
   disabled,
   readError,
 }: {
   run?: TaskLeads["run"];
   available: boolean;
+  configured: boolean;
   stale: boolean;
   disabled: boolean;
   /** 后端读扫描状态失败：此时 run 为空，必须与「尚未扫描」分开渲染 */
@@ -61,6 +63,23 @@ function StatusLine({
         <Badge variant="outline">已关闭</Badge>
         <span>
           配置里关闭了静态扫描（semgrep.disabled / ARTEX_SEMGREP=off），任务不会再自动扫描，重扫也会被拒绝。
+        </span>
+      </div>
+    );
+  }
+  if (!configured) {
+    return (
+      <div className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
+        <Badge variant="outline">未启用</Badge>
+        <span className="min-w-0 break-all">
+          尚未配置{" "}
+          <code className="bg-muted rounded px-1.5 py-0.5 font-mono text-xs">semgrep</code>{" "}
+          可执行文件，静态扫描未启用。Semgrep 不随包分发，请先自行安装，再到「系统设置 → 静态扫描线索 ·
+          Semgrep」或 config.json 的{" "}
+          <code className="bg-muted rounded px-1.5 py-0.5 font-mono text-xs">semgrep.bin</code>
+          （或环境变量{" "}
+          <code className="bg-muted rounded px-1.5 py-0.5 font-mono text-xs">ARTEX_SEMGREP_BIN</code>
+          ）填写可执行文件；配置后新的上传 / 任务启动才会自动扫描。
         </span>
       </div>
     );
@@ -89,9 +108,10 @@ function StatusLine({
     return (
       <div className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
         <StatusBadge domain="scan" value={status} dot />
-        <span>
-          宿主机未找到 <code className="bg-muted rounded px-1.5 py-0.5 font-mono text-xs">semgrep</code>{" "}
-          可执行文件，静态线索不可用（不影响 Agent 审计，只是少了这一层线索）。
+        <span className="min-w-0 break-all">
+          配置的 <code className="bg-muted rounded px-1.5 py-0.5 font-mono text-xs">semgrep</code>{" "}
+          可执行文件不可用{run?.detail ? `（${run.detail}）` : ""}
+          ，静态线索不可用（不影响 Agent 审计，只是少了这一层线索）。请确认已安装 Semgrep，并指向正确的可执行文件。
         </span>
       </div>
     );
@@ -137,7 +157,7 @@ function StatusLine({
           命中 <span className="text-foreground font-medium">{total}</span> 条
           {kept < total && <span className="text-amber-600 dark:text-amber-400">（文件只保留前 {kept} 条）</span>}
         </span>
-        {!available && <Badge variant="outline">当前宿主机已找不到 semgrep，重扫会失败</Badge>}
+        {!available && <Badge variant="outline">当前配置的 semgrep 不可用，重扫会失败</Badge>}
       </div>
       <span className="text-muted-foreground text-xs">
         解析 {run?.files ?? 0} 个文件 · 扫描器报错 {run?.errors ?? 0}
@@ -309,11 +329,13 @@ export function LeadsTab({ taskId, canWrite = true }: { taskId: string; canWrite
   const running = data?.run?.status === "running";
   const stale = Boolean(data?.stale);
   const disabled = Boolean(data?.disabled);
+  const configured = Boolean(data?.configured);
   // 真正在跑的扫描才禁用按钮。stale 表示后端已不可能还有进程在跑，必须把重扫入口
   // 还给用户——否则进程崩溃/重启一次，这个任务就永远停在「扫描中」。
   const scanInFlight = running && !stale;
   // 失败/未安装/跳过/扫描中，列表里的线索都来自上一次扫描，必须标出来源。
-  const showsOldLeads = leads.length > 0 && Boolean(data?.run) && (data?.run?.status ?? "idle") !== "ok";
+  const showsOldLeads =
+    leads.length > 0 && Boolean(data?.run) && ((data?.run?.status ?? "idle") !== "ok" || disabled || !configured);
 
   return (
     <div className="flex flex-col gap-4">
@@ -335,8 +357,14 @@ export function LeadsTab({ taskId, canWrite = true }: { taskId: string; canWrite
               size="sm"
               variant="outline"
               onClick={() => void onRescan()}
-              disabled={!canWrite || scanning || scanInFlight || disabled}
-              title={disabled ? "静态扫描已在配置中关闭" : writeTitle(canWrite, "重新扫描源码")}
+              disabled={!canWrite || scanning || scanInFlight || disabled || !configured}
+              title={
+                disabled
+                  ? "静态扫描已在配置中关闭"
+                  : !configured
+                    ? "请先在系统设置或 config.json 中配置 semgrep 可执行文件"
+                    : writeTitle(canWrite, "重新扫描源码")
+              }
             >
               {scanning || scanInFlight ? <Spinner data-icon="inline-start" /> : <RefreshCwIcon data-icon="inline-start" />}
               {scanInFlight ? "扫描中" : "重新扫描"}
@@ -347,6 +375,7 @@ export function LeadsTab({ taskId, canWrite = true }: { taskId: string; canWrite
           <StatusLine
             run={data?.run}
             available={data?.available ?? false}
+            configured={data ? configured : true}
             stale={stale}
             disabled={disabled}
             readError={data?.run_error}

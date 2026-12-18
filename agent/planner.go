@@ -419,6 +419,12 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// 只留静态规划正文。move-out 让 system 每轮稳定、更利于缓存；代价是若单轮变长，态势可能
 	// 被 compaction 压缩（planner 单轮通常短，风险低）。situational 会拼进下方 input。
 	situational := renderTriggers(ts, triggers) + renderGraphOverview(tsx.graphOverviewData())
+	// 开局强制查：任务首次规划（图中还没有任何意图）时，按目标自动检索跨靶标知识库，
+	// 把分档命中并入本轮输入——规划者据此可直接把「用库内已验证条目」派成意图。
+	// 失败/未配置返回空串，绝不阻断规划。
+	if intents, err := ts.ListByKind(db.KindIntent, 1); err == nil && len(intents) == 0 {
+		situational += KBPreflightBlock(goal)
+	}
 	// 任务级 deadline / 终局模式(经 ctx 注入,见 taskclock.go)。终局那一轮把任务超时
 	// planner 收尾词作为【本轮操作指令】拼进本轮 user 输入(随 situational),让它只做最后
 	// 目标判定、不产新意图。

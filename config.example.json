@@ -1,9 +1,9 @@
 {
-  "_comment": "复制为 config.json（或用环境变量 ARTEX_CONFIG 指定其它路径）。本文件是全部可选配置块的示例：database、skill_dir、github_import、java、semgrep、noir；LLM 等其余配置走环境变量或应用内设置，不在此文件。",
+  "_comment": "复制为 config.json（或用环境变量 ARTEX_CONFIG 指定其它路径）。本文件是全部可选配置块的示例：database、skill_dir、knowledge_dir、github_import、java、semgrep、noir；LLM 等其余配置走环境变量或应用内设置，不在此文件。",
 
   "_comment_bundled": "自带说明：【发行包自带】= 用 build.sh 打出的发布 zip 内已经包含，目标机器无需再下载；【需自行安装】= 不在发布包内，必须宿主机准备；【需自行下载】= 可选组件，用到才装；【无额外依赖】= 不需要安装任何组件。",
 
-  "_comment_bundled_summary": "与配置相关的组件一览——自带：artex 二进制（前端页面已编进去）、semgrep/ 运行时（CPython + semgrep）、skills/、内置 CFR 0.152 jar、start.sh / start.bat、本示例配置；需自行安装：PostgreSQL、Java 运行时（JRE/JDK，反编译用）；需自行下载（可选）：Vineflower jar、OWASP Noir 二进制。",
+  "_comment_bundled_summary": "与配置相关的组件一览——自带：artex 二进制（前端页面已编进去）、skills/、内置 CFR 0.152 jar、start.sh / start.bat、本示例配置；需自行安装：PostgreSQL、Java 运行时（JRE/JDK，反编译用）；需自行下载（可选，均不随包分发，配置指向可执行文件后才启用）：Vineflower jar、Semgrep 引擎、OWASP Noir 二进制。",
 
   "_comment_database": "【需自行安装】PostgreSQL 不在发布包内，需先准备好库和账号。连接优先级：环境变量 ARTEX_PG_DSN > 本文件 database。两种写法二选一：(A) 填下面的分字段；(B) 只填 database.dsn 一个完整连接串。",
   "database": {
@@ -25,6 +25,9 @@
   "_comment_skill_dir": "【发行包自带】skills/ 目录会随发布 zip 一起分发，默认就用可执行文件同级的 skills/，无需配置。本字段只用于改用自定义 skill 目录（每个子目录一个 skill，含 SKILL.md）。优先级：环境变量 ARTEX_SKILL_DIR > 本字段 > 默认（可执行文件同级的 skills/）。留空或删除本字段即用默认。相对路径相对当前工作目录解析。",
   "skill_dir": "/opt/artex/skills",
 
+  "_comment_knowledge_dir": "【可选·武器库】跨靶标知识库（武器库）目录，里面要有 knowledge.db（poc 表）与 pocs/ 附件目录。留空 = 关闭知识库相关功能；优先级：环境变量 ARTEX_KB_DIR > 本字段 > 已存在 knowledge.db 的 ~/.dsh/redteam。知识库是 SQLite 文件，迁移时整个目录一起拷贝即可；本平台不会改 knowledge.db 的 schema，极性/分类覆盖写在自己 PostgreSQL 的 kb_entry_meta 表。",
+  "knowledge_dir": "",
+
   "_comment_github_import": "【无额外依赖】仓库导入（可选），不需要安装任何组件，只要服务器能访问目标代码托管站点。extra_hosts 用来接入自建 GitLab / GitHub Enterprise：只填主机名或 IP 即可，协议、端口、路径会被忽略；平台会自动探测（先 GitLab，再 GitHub Enterprise）。注意 API 需使用标准路径（GitLab /api/v4、GHES /api/v3），子路径部署暂不支持；若归档下载会跳转到独立的对象存储域名，也要把该域名加进来。allow_private_network 默认 true，允许访问内网地址；云元数据地址（169.254/16、fe80::/10）始终拦截。也可用环境变量 ARTEX_GITHUB_EXTRA_HOSTS（逗号分隔）与 ARTEX_GITHUB_ALLOW_PRIVATE_NETWORK。",
   "github_import": {
     "extra_hosts": ["gitlab.example.internal", "192.168.1.50"],
@@ -41,10 +44,11 @@
     "local_repo": "/root/.m2/repository"
   },
 
-  "_comment_semgrep": "【发行包自带】静态扫描线索（可选，见 semgrep/README.md）。用 build.sh 打出的发布 zip 内置了 CPython + semgrep 运行时（安装目录下的 semgrep/），目标机器【不需要装 Python，也不需要装 semgrep】。只有用 ARTEX_SEMGREP_BUNDLE=0 打的包、或自行 go build 的二进制才不带运行时，需要宿主机自行安装 semgrep：找不到可执行文件时任务照常跑，只是任务详情页的「扫描线索」显示未启用。bin 留空 = 先找可执行文件同级目录的 semgrep/ 内置运行时，再搜索 PATH。timeout_seconds 是一次扫描的总预算；max_leads 决定 leads.txt 保留多少条（默认 400，每条线索对 Agent 约 2-4k token，调大不会让审计更准，只会挤占上下文）；jobs 是单个扫描进程的并发；concurrency 是同时最多跑几个扫描（默认 2）——批量上传任务时真正决定机器负载的是 concurrency × jobs，不是单个任务。两者都与正在跑的审计会话共享机器，别开满。优先级：ARTEX_SEMGREP=off / ARTEX_SEMGREP_BIN / ARTEX_SEMGREP_TIMEOUT / ARTEX_SEMGREP_MAX_LEADS / ARTEX_SEMGREP_JOBS / ARTEX_SEMGREP_CONCURRENCY > 本字段 > 默认。",
+  "_comment_semgrep": "【需自行下载（可选）】静态扫描线索（见 semgrep/README.md）。Semgrep 引擎（含其 Python 运行环境）【不随发行包分发】，规则包仍编译在二进制里；用户根据需要自行安装 Semgrep（例如 pip install semgrep），再把 bin 指向已安装的 semgrep 可执行文件（也可填包含 semgrep.exe / semgrep 的目录或虚拟环境根目录；已装进 PATH 时可直接填 semgrep），或在「系统设置 → 静态扫描线索 · Semgrep」里填写。bin 留空 = 不启用：平台不会自动去 PATH 找，也不会自动发现可执行文件旁的 semgrep/ 目录；任务照常运行，只是任务详情页的「扫描线索」显示未启用。配置了但路径失效时该次扫描记 unavailable 并在界面显示原因。rules_dir 是可选的自定义规则目录（.yml / .yaml，含子目录；每次扫描直接读取，改完规则文件后下一次扫描生效，无需重新编译）：留空 = 使用程序内置规则包；非空 = 只用该目录的规则，不再加载内置规则（也可在系统设置页填写）。目录不存在、不是目录或其中没有任何规则文件时扫描会失败并写明原因，不会静默回退内置规则。disabled 为 true 或 ARTEX_SEMGREP=off 时彻底关闭（关闭优先于任何 bin / rules_dir 来源，包括系统设置页）。timeout_seconds 是一次扫描的总预算；max_leads 决定 leads.txt 保留多少条（默认 400，每条线索对 Agent 约 2-4k token，调大不会让审计更准，只会挤占上下文）；jobs 是单个扫描进程的并发；concurrency 是同时最多跑几个扫描（默认 2）——批量上传任务时真正决定机器负载的是 concurrency × jobs，不是单个任务。两者都与正在跑的审计会话共享机器，别开满。优先级：系统设置页（DB 的 semgrep_bin / semgrep_rules_dir，留空则回落）> ARTEX_SEMGREP_BIN / ARTEX_SEMGREP_RULES_DIR / ARTEX_SEMGREP_TIMEOUT / ARTEX_SEMGREP_MAX_LEADS / ARTEX_SEMGREP_JOBS / ARTEX_SEMGREP_CONCURRENCY > 本字段 > 默认（规则默认用内置规则包）；ARTEX_SEMGREP=off 或 disabled:true 始终关闭。",
   "semgrep": {
     "disabled": false,
     "bin": "",
+    "rules_dir": "",
     "timeout_seconds": 600,
     "max_leads": 400,
     "jobs": 4,

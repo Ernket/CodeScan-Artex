@@ -1040,6 +1040,20 @@ export interface Settings {
   noir_config_bin?: string;
   noir_effective_bin?: string;
   noir_timeout_seconds?: number;
+  // 可选静态扫描引擎（Semgrep）。同样不随包分发：semgrep_bin 是系统设置里的覆盖值
+  // （空=未覆盖），semgrep_config_bin 是 config.json/env 的值，semgrep_effective_bin
+  // 是当前生效的可执行文件；semgrep_disabled 对应 semgrep.disabled / ARTEX_SEMGREP=off。
+  semgrep_bin?: string;
+  semgrep_config_bin?: string;
+  semgrep_effective_bin?: string;
+  semgrep_timeout_seconds?: number;
+  semgrep_disabled?: boolean;
+  // 可选的自定义规则目录（.yml/.yaml，可含子目录）。semgrep_rules_dir 是系统设置里的覆盖值
+  // （空=未覆盖）；semgrep_config_rules_dir 是 config.json/env 的值；
+  // semgrep_effective_rules_dir 非空表示当前使用该目录，空 = 使用二进制内置规则包。
+  semgrep_rules_dir?: string;
+  semgrep_config_rules_dir?: string;
+  semgrep_effective_rules_dir?: string;
   workers?: number; // 并发工作 agent 数(默认3)；对之后启动的任务生效
   // 任务并发上限:同时「运行中」的任务数上限。关闭=不限;开启后新建任务超限则排队,有空位自动启动。
   task_concurrency_enabled?: boolean; // 默认 false
@@ -1334,6 +1348,94 @@ export interface MissingSkill {
   calls: number;
   agents: string[];
   last_used?: string;
+}
+
+// ---- 知识库（跨靶标武器库，/system/kb 只读浏览）----
+// 浏览不记复用：hit_count 只由 agent 的 kb_get 递增，人翻看不算取用。
+export interface KbStats {
+  total: number;
+  verified: number;
+  reused: number;
+  negative: number;
+}
+
+export interface KbStatus extends Partial<KbStats> {
+  enabled: boolean;
+  hint?: string; // 未配置时的启用指引
+  dir?: string;
+  categories?: string[];
+  kinds?: string[];
+  polarities?: string[];
+}
+
+// 知识库导入的结果回执（POST /api/kb/import）
+export interface KbImportResult {
+  ok: boolean;
+  dry_run: boolean;
+  overwrite: boolean;
+  total: number;
+  created: number;
+  updated: number;
+  skipped: number;
+  failed: number;
+  errors?: string[] | null;
+  schema?: string;
+  version?: number;
+  exported_at?: string;
+}
+
+export interface KbEntry {
+  id: number;
+  code: string;
+  title: string;
+  kind?: string;
+  category?: string;
+  polarity?: string; // positive | context | negative（有效极性：sidecar > 存储 > 推断）
+  cve?: string;
+  component?: string;
+  versions?: string;
+  severity?: string;
+  language?: string;
+  source?: string;
+  description?: string;
+  usage?: string;
+  path?: string;
+  verified: boolean;
+  verified_note?: string;
+  hit_count: number;
+  used_on?: string;
+  engagement_id?: string;
+  engagement_name?: string;
+  asset_target?: string;
+  found_by_agent?: string;
+  tags?: string;
+  created_by?: string;
+  created_at?: string;
+  updated_at?: string;
+  has_content?: boolean;
+  content?: string; // 仅条目详情接口返回
+}
+
+export interface KbSearchResult {
+  q: string;
+  ammo: KbEntry[];
+  playbook: KbEntry[];
+  negative: KbEntry[];
+  stats: KbStats;
+  hint: string;
+}
+
+export interface KbSearchParams {
+  q?: string;
+  category?: string; // 逗号分隔多值
+  kind?: string;
+  verified?: boolean;
+  tag?: string;
+  component?: string;
+  cve?: string;
+  polarity?: string; // 逗号分隔多值
+  content?: boolean; // 默认 true：检索正文/脚本
+  limit?: number;
 }
 
 // ---- Tools (内置工具目录) ----
@@ -2074,8 +2176,13 @@ export interface TaskLeads {
   /** 相对任务目录的线索文件路径，如 sourceref/index/leads.txt */
   leads_path?: string;
   engine: string;
-  /** 宿主当前是否存在 semgrep 可执行文件；false 时界面给"去安装"的提示而不是红叉 */
+  /** 当前配置的 semgrep 可执行文件是否可用；未配置时恒为 false */
   available: boolean;
+  /**
+   * 是否已显式配置可执行文件且未被关闭。Semgrep 不随包分发、不会隐式搜索 PATH：
+   * false 表示静态扫描未启用，界面应提示如何启用，而不是承诺"有源码后会自动扫一次"。
+   */
+  configured?: boolean;
   /** running 记录已不可能还有扫描进程在跑（平台重启/远超预算），重扫入口此时应可用 */
   stale?: boolean;
   /** 配置里关闭了静态扫描，不会再自动扫，重扫也会被拒绝 */

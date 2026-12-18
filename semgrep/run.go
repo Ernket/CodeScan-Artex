@@ -44,6 +44,14 @@ func Run(ctx context.Context, srcRoot string, opt Options) (*Result, error) {
 	if strings.TrimSpace(opt.Rules) == "" {
 		return nil, errors.New("semgrep: 未指定规则目录")
 	}
+	// Rules may come from a user-configured directory (possibly relative to the
+	// server's working directory). cmd.Dir is the audited source root, so a relative
+	// --config path would otherwise be resolved against the wrong directory.
+	rulesAbs, rerr := filepath.Abs(opt.Rules)
+	if rerr != nil {
+		return nil, fmt.Errorf("semgrep: 无法解析规则目录: %w", rerr)
+	}
+	opt.Rules = rulesAbs
 	// srcRoot is used twice: as the path semgrep is told to scan, and as cmd.Dir. A
 	// relative value is resolved against cmd.Dir itself, so "data/tasks/1/source"
 	// becomes "data/tasks/1/source/data/tasks/1/source" and semgrep refuses the whole
@@ -67,7 +75,7 @@ func Run(ctx context.Context, srcRoot string, opt Options) (*Result, error) {
 	_ = outF.Close()
 	defer os.Remove(outPath)
 
-	args := append(append([]string{}, runner.Args...),
+	args := []string{
 		"scan",
 		"--config", opt.Rules,
 		"--json", "--output", outPath,
@@ -86,7 +94,7 @@ func Run(ctx context.Context, srcRoot string, opt Options) (*Result, error) {
 		"--max-target-bytes", fmt.Sprintf("%d", opt.MaxTargetBytes),
 		"--jobs", fmt.Sprintf("%d", opt.Jobs),
 		"--quiet",
-	)
+	}
 	for _, ex := range opt.Exclude {
 		args = append(args, "--exclude", ex)
 	}
@@ -101,7 +109,7 @@ func Run(ctx context.Context, srcRoot string, opt Options) (*Result, error) {
 	defer cancel()
 
 	cmd := exec.CommandContext(runCtx, runner.Bin, args...)
-	cmd.Env = childEnv(opt.SettingsFile, runner.Env)
+	cmd.Env = childEnv(opt.SettingsFile)
 	cmd.Dir = srcRoot
 	// The CLI is pysemgrep, which forks semgrep-core (a ~220MB Rust binary that does
 	// the actual work). exec.CommandContext kills only the process it started, so
@@ -236,30 +244,30 @@ func scanSurfaceWarnings(srcRoot string) []string {
 // when several scans run back to back (PermissionError on ~/.semgrep/settings.yml), and
 // pointing it into our cache keeps the audit host's home directory untouched.
 //
-// PYTHON* variables are always dropped. A bundled runtime inherits the host's
-// environment, and a stray PYTHONHOME points the interpreter at a different Python
-// installation entirely (it fails to start), while PYTHONPATH would mix the host's
-// packages into the one we shipped. PYTHONSAFEPATH is the one PYTHON* variable we FORCE
-// instead of drop — see the comment on pyBootstrap: it keeps the scan's working
-// directory (the audited source root) out of sys.path, so an uploaded `json.py` cannot
-// stand in for the stdlib.
+// PYTHON* variables are always dropped. Semgrep is installed and configured by the
+// user (typically as a Python console script), and it inherits the host's environment:
+// a stray PYTHONHOME points its interpreter at a different Python installation entirely
+// (it fails to start), while PYTHONPATH would inject the host's packages into the scan.
+// PYTHONSAFEPATH is the one PYTHON* variable we FORCE instead of drop: it keeps the
+// scan's working directory (the audited source root) out of sys.path, so an uploaded
+// `json.py` cannot stand in for the stdlib when semgrep runs as a Python script.
 //
 // Inherited values are REMOVED rather than shadowed. execve's envp is a plain array, so
 // appending a second SEMGREP_SEND_METRICS does not override the first — glibc's getenv
 // returns the earliest match, which would let a host-level `SEMGREP_SEND_METRICS=1` win
 // over ours and quietly re-enable telemetry. Windows compares names case-insensitively,
 // hence the fold.
-func childEnv(settingsFile string, extra []string) []string {
+func childEnv(settingsFile string) []string {
 	override := map[string]string{
 		"SEMGREP_SEND_METRICS":         "off",
 		"NO_COLOR":                     "1",
 		"SEMGREP_ENABLE_VERSION_CHECK": "0",
 		"PYTHONSAFEPATH":               "1",
-	}
-	for _, kv := range extra {
-		if k, v, ok := strings.Cut(kv, "="); ok {
-			override[strings.ToUpper(k)] = v
-		}
+		// 强制 UTF-8 模式。semgrep 通常以 CPython 脚本运行，Windows 上默认按系统 ANSI
+		// 代码页解码文本；中文/日文等 GBK、CP932 环境下，semgrep 读自带规则 YAML
+		// （UTF-8 中文注释）会直接抛 UnicodeDecodeError，扫描一条都出不来。
+		// 同时保证被审计源码里的中文路径/内容按 UTF-8 处理。
+		"PYTHONUTF8": "1",
 	}
 	if settingsFile != "" {
 		override["SEMGREP_SETTINGS_FILE"] = settingsFile

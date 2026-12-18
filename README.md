@@ -12,10 +12,10 @@ LLM 多 Agent 驱动的 **静态代码审计平台**（Go 后端 + Next.js 前�
 
 <div align="center">
 
-| 公众号 |
-| :---: |
-| <img src="screenshots/gzh.jpg" width="240" alt="公众号" /> |
-| 扫码关注「E条咸鱼」，联系入群 |
+| 微信交流群 | 公众号 |
+| :---: | :---: |
+| <img src="screenshots/wx.jpg" width="240" alt="微信交流群" /> | <img src="screenshots/gzh.jpg" width="240" alt="公众号" /> |
+| 扫码进群交流（7 天内有效） | 扫码关注「E条咸鱼」 |
 
 </div>
 
@@ -35,11 +35,11 @@ SCA Audit 把「审计一个代码仓库」拆成**可并行的意图**，交给
 | 误报处理 | 人工逐条看 | **自动复核**（黑盒定级）+ 独立会话三态结论回写漏洞状态 |
 | 过程 | 黑盒 | 探索图 + 每次工具调用留痕，可复算 |
 
-平台内部也跑 **Semgrep**（57 条规则随二进制内置），但它只负责产出**候选线索**：一条线索 = 危险位置 + 疑似可控来源。命中不会直接变成漏洞，也不写发现列表——是否成立必须由 Agent 回源码按「入口 → 参数 → Sink」逐段验证。
+平台内部也可调用 **Semgrep**（57 条规则随二进制内置；引擎本身不随包分发，需自行安装并在配置里指向可执行文件后才启用），但它只负责产出**候选线索**：一条线索 = 危险位置 + 疑似可控来源。命中不会直接变成漏洞，也不写发现列表——是否成立必须由 Agent 回源码按「入口 → 参数 → Sink」逐段验证。
 
 **只做静态分析。** **Agent 在审计运行期**不发起任何网络请求、不执行任何系统命令、不做任何运行时验证——结论必须由源码证据支撑。这不是靠提示词约束，而是**在工具装配层物理删除**（见下节）。
 
-平台侧另有两个**本地子进程**（Semgrep、可选的 OWASP Noir），它们同样零出站：Semgrep 以 `--metrics=off` / `--disable-version-check` 运行，且只接受本地 `--config`（规则来自内置目录，不会用 `p/...` 云端规则）；Noir 用一次性 `NOIR_HOME` + 空 `NOIR_AI_KEY` 启动，机器级配置里的 AI / 探测开关带不进来。
+平台侧另有两个**可选的本地子进程**（Semgrep、OWASP Noir；均不随包分发，只在显式配置后启用），它们同样零出站：Semgrep 以 `--metrics=off` / `--disable-version-check` 运行，且只接受本地 `--config`（规则来自内置目录，不会用 `p/...` 云端规则）；Noir 用一次性 `NOIR_HOME` + 空 `NOIR_AI_KEY` 启动，机器级配置里的 AI / 探测开关带不进来。
 
 唯一的例外是**平台自身**的源码搬运：创建任务时可以由服务端去 GitHub 或 GitLab 下载公开仓库的归档包（`githubsrc/`），产出一个和手动上传 zip 完全相同的源码目录。这条通道只出站到 `github.com` / `api.github.com` / `codeload.github.com` / `objects.githubusercontent.com` / `gitlab.com`（域名白名单 + 逐跳重定向校验 + 拨号期拒绝环回/内网/链路本地地址），不接受用户传入的任意 URL——请求地址由解析后的 `{provider,path,ref}` 重新拼装，因此不存在 SSRF 面。Agent 侧一行的权限都没有放宽：下载发生在 Agent 启动之前，Agent 看到的仍然只是本地只读源码。
 
@@ -240,7 +240,7 @@ flowchart LR
 
 ### 静态扫描线索（Semgrep）：候选点，不是结论
 
-平台内置一套**为代码审计写的** Semgrep 规则（57 条：Java / Python / PHP / Go / JS 与通用凭证），规则文件 `go:embed` 进二进制，不联网拉 Registry。源码上传完成与任务启动时各异步触发一次，结果写到 `sourceref/index/leads.txt`，并在 `sourceref/INDEX.md` 打一个标记块；任务详情的「扫描线索」Tab 是同一份数据的可视化。
+平台内置一套**为代码审计写的** Semgrep 规则（57 条：Java / Python / PHP / Go / JS 与通用凭证），规则文件 `go:embed` 进二进制，不联网拉 Registry。默认用这套内置规则；也可以通过 `semgrep.rules_dir` / `ARTEX_SEMGREP_RULES_DIR` 或系统设置指向用户自己的规则目录（`.yml` / `.yaml`，含子目录），每次扫描直接读取，改完规则下一次扫描生效、无需重新编译。源码上传完成与任务启动时各异步触发一次，结果写到 `sourceref/index/leads.txt`，并在 `sourceref/INDEX.md` 打一个标记块；任务详情的「扫描线索」Tab 是同一份数据的可视化。
 
 一条线索只有三要素：**规则 → `文件:行号` → 严重度**，外加一句「**怎么否掉它**」——扫描器看不到、必须回源码确认的那部分。例如 `java.sql-concat-taint` 展开后提示「确认拼接来源是否为 `@RequestParam`；若走 `PreparedStatement` 的 `?` 占位或 MyBatis 的 `#{}`，判为误报」。
 
@@ -250,9 +250,11 @@ flowchart LR
 - **扫描面可能被仓库自己收窄**：Semgrep CE 会读源码根下的 `.semgrepignore`，源码树里有 `.git` 时还会只扫 git 跟踪的文件。平台会在状态条、`INDEX.md` 和日志里告警，但**绝不改动证据树**（删 ignore 文件就是篡改证据）。
 - **零出站**：`--metrics=off`、`--disable-version-check`，`--config` 只接受本地规则目录；`// nosemgrep` 也被关闭（`--disable-nosem`），否则被审代码一行注释就能删掉自己的线索。
 
-状态只有 `running / ok / failed / unavailable / skipped` 五种，全部不影响审计本身：缺引擎（`unavailable`）、超时、崩溃都只是让 Agent 少一份参考，可以随时点「重新扫描」。
+状态只有 `running / ok / failed / unavailable / skipped` 五种，全部不影响审计本身：已配置但不可用（`unavailable`）、超时、崩溃都只是让 Agent 少一份参考，可以随时点「重新扫描」。未配置引擎时功能不启用：不扫描、不写状态行，任务详情「扫描线索」会提示如何启用。
 
-发布包已内置 Semgrep 运行时（CPython + semgrep，免安装、不用自己准备 Python 环境）；从源码 `go build` 不带运行时，此时把 `semgrep.bin` 指向任意 semgrep 可执行文件，或把运行时放到可执行文件旁的 `semgrep/` 即可。
+Semgrep 引擎与它需要的 Python 运行环境**不随包分发**（与 OWASP Noir 一样）：需要时自行安装（例如 `pip install semgrep`），再在「系统设置 → 静态扫描线索 · Semgrep」或 `config.json` 的 `semgrep.bin` / 环境变量 `ARTEX_SEMGREP_BIN` 里指向可执行文件后才会启用。`bin` 留空即关闭，平台不会隐式搜索 PATH，也不会去可执行文件旁找 `semgrep/` 目录。
+
+规则默认使用程序内置的规则包；如果配置了 `rules_dir`（或系统设置里的规则目录），则**只用该目录**的规则文件，不再加载内置规则。规则目录在每次扫描时重新读取并计算内容 hash，修改/新增/删除其中的 `.yml` / `.yaml` 后，下一次上传、任务启动或点「重新扫描」即生效，不用重启也不用手工清缓存。配置了但目录不可用（不存在 / 不是目录 / 没有任何规则文件）时该次扫描失败并写明原因，不会静默回退内置规则。
 
 ### 接口清点：内置索引 + 可选 OWASP Noir
 
@@ -397,7 +399,7 @@ flowchart TB
 
 ## 安装
 
-> 依赖 **PostgreSQL**、**Go >= 1.26**；内嵌前端还需要 **Node.js / npm**。需配置 **LLM**（`ANTHROPIC_API_KEY` 或 `OPENAI_API_KEY`，也可在 UI 里配）。反编译依赖源码需要本机 **Java（JRE 8+）**；反编译器 CFR 已编进二进制，无需额外下载。发布包还内置了 Semgrep 运行时（静态扫描线索开箱可用）；**OWASP Noir 是可选的外部可执行文件，不随包分发**。
+> 依赖 **PostgreSQL**、**Go >= 1.26**；内嵌前端还需要 **Node.js / npm**。需配置 **LLM**（`ANTHROPIC_API_KEY` 或 `OPENAI_API_KEY`，也可在 UI 里配）。反编译依赖源码需要本机 **Java（JRE 8+）**；反编译器 CFR 已编进二进制，无需额外下载。**Semgrep 与 OWASP Noir 都是可选的外部工具，不随发布包分发**：需要时自行安装，并在系统设置或配置里指向可执行文件后才会启用。
 
 ### 从源码编译（唯一安装方式）
 
@@ -520,12 +522,13 @@ CGO_ENABLED=0 go build -tags embedui -trimpath -o codescan-artex ./cmd/artex
 
 ### 静态扫描线索（Semgrep，可选）
 
-发布包自带运行时；从源码编译或想换引擎时用下面这组配置。整个功能是「能找到引擎就扫，找不到就记 `unavailable`」，不会因为没有 Semgrep 而拒绝服务。
+Semgrep **不随包分发**（规则包仍编译在二进制里，但引擎与它需要的 Python 运行环境需要自行安装，例如 `pip install semgrep`）。`bin` 留空即不启用——平台不会隐式搜索 PATH，也不会自动发现可执行文件旁的 `semgrep/` 目录；任务照常运行，只是任务详情「扫描线索」显示未启用、不写扫描状态。在「系统设置 → 静态扫描线索 · Semgrep」或下面任一处显式指向已安装的 semgrep 可执行文件（填所在目录或虚拟环境根目录也行；已装进 PATH 时可显式填 `semgrep`）后才会启用。配置了但路径失效时记 `unavailable` 并在界面显示原因。
 
 | `config.json`（`semgrep.*`） | 环境变量 | 说明 |
 | --- | --- | --- |
-| `disabled` | `ARTEX_SEMGREP=off` | 彻底关闭：不扫描、不写状态行 |
-| `bin` | `ARTEX_SEMGREP_BIN` | semgrep 可执行文件；空 = 先用可执行文件旁的 `semgrep/` 运行时，再找 PATH |
+| `disabled` | `ARTEX_SEMGREP=off` | 彻底关闭：不扫描、不写状态行，优先级高于所有 `bin` 来源（包括系统设置页） |
+| `bin` | `ARTEX_SEMGREP_BIN` | semgrep 可执行文件、包含它的目录，或显式填写的命令名（如 `semgrep`）；空 = 不启用 |
+| `rules_dir` | `ARTEX_SEMGREP_RULES_DIR` | 可选的自定义规则目录（`.yml` / `.yaml`，含子目录）；空 = 使用内置规则包。非空时替换内置规则，每次扫描重新读取，改完无需重编译；目录不可用会让该次扫描失败 |
 | `timeout_seconds` | `ARTEX_SEMGREP_TIMEOUT` | 单次扫描上限，默认 600 秒 |
 | `max_leads` | `ARTEX_SEMGREP_MAX_LEADS` | 写入 `leads.txt` 的线索上限，默认 400 |
 | `jobs` | `ARTEX_SEMGREP_JOBS` | 单次扫描内部并发，默认 4 |
@@ -534,11 +537,15 @@ CGO_ENABLED=0 go build -tags embedui -trimpath -o codescan-artex ./cmd/artex
 ```json
 {
   "semgrep": {
-    "disabled": false, "bin": "", "timeout_seconds": 600,
+    "disabled": false, "bin": "/usr/local/bin/semgrep", "rules_dir": "", "timeout_seconds": 600,
     "max_leads": 400, "jobs": 4, "concurrency": 2
   }
 }
 ```
+
+`rules_dir` 留空 = 使用内置规则包；填绝对路径（或相对服务工作目录的路径）后只用该目录规则；想在内置规则基础上扩展，可先把 `semgrep/rules/*.yml` 拷到自己的目录再增删改。配置自定义目录后建议用自己的 semgrep 跑 `semgrep --validate --config <你的规则目录>` 校验语法；平台在每次扫描时读取，改完规则不需要重新编译或重启，规则 hash 变化后旧线索不会被当作本次复用。自定义目录不可用属于扫描失败（`failed`，`INDEX.md` 写失败原因），不会回退内置规则。
+
+优先级：系统设置页（DB）> 环境变量 > `config.json` > 默认；`disabled` / `ARTEX_SEMGREP=off` 始终关闭。发布流程只用 CI 单独安装的 semgrep 校验规则与 fixture，发行包里不含引擎或运行时。
 
 规则写作契约与评估闭环见 [semgrep/README.md](semgrep/README.md)；改完规则跑 `semgrep --test semgrep/rules`。
 

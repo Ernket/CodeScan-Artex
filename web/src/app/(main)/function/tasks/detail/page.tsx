@@ -20,8 +20,9 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
-import { StatusBadge } from "@/components/status-badge";
+import { DreamerSettings } from "@/components/dreamer-settings";
 import { SourceHistorySummary } from "@/components/source-history";
+import { StatusBadge } from "@/components/status-badge";
 import { TaskLLMProfileChain } from "@/components/task-llm-profile-chain";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import {
@@ -84,6 +85,7 @@ const TABS = [
   { value: "overview", label: "总览" },
   { value: "graph", label: "探索链路" },
   { value: "broadcast", label: "播报板" },
+  { value: "dreamer", label: "Dreamer" },
   { value: "findings", label: "发现" },
   { value: "retests", label: "复核" },
   { value: "assets", label: "测试资产" },
@@ -389,7 +391,8 @@ function TaskDetailInner() {
   const [task, setTask] = React.useState<Task | null>(null);
   const [paused, setPaused] = React.useState(false);
   const [loaded, setLoaded] = React.useState(false);
-  const [requestedTab, setTab] = React.useState("");
+  // 支持详情页链接直接定位页签（例如 Dreamer 设置里的「查看 Dreamer 候选」）。
+  const [requestedTab, setTab] = React.useState(() => searchParams.get("tab") ?? "");
   const [interceptPendingCount, setInterceptPendingCount] = React.useState(0);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [archiving, setArchiving] = React.useState(false);
@@ -803,6 +806,9 @@ function TaskDetailInner() {
         </TabsContent>
         <TabsContent value="broadcast" className="mt-0">
           <BroadcastTab taskId={id} />
+        </TabsContent>
+        <TabsContent value="dreamer" className="mt-0">
+          <DreamerSettings key={id} taskId={id} canWrite={canWrite} />
         </TabsContent>
         <TabsContent value="findings" className="mt-0">
           <FindingsTab taskId={id} canWrite={canWrite} range={isRange} notStarted={notStarted} />

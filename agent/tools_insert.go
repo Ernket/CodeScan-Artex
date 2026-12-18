@@ -703,6 +703,9 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		t.nodeDetail(),
 		// 以下工具仍【不给】worker，只留给 planner/main（读上下文、跨 work 复盘是规划职责，
 		// worker 只做单条意图的执行与写回）：list_facts / list_companies / list_worker_traces。
+		// 跨靶标知识库（agent/kbtools.go）：开局预查已自动注入；这里供动手时深挖
+		// （kb_get 取全文会自动记一次复用），验证有效后 kb_add 回填。
+		t.kbSearch(), t.kbGet(), t.kbAdd(),
 	}
 }
 
@@ -724,6 +727,8 @@ func (t *ToolSet) MainAgentTools() []actool.CoreTool {
 		t.addTaskScope(),
 		// list_untested_assets：按需查本任务范围内未测资产(类型+分页)，自行决定补测。
 		t.listUntestedAssets(),
+		// 跨靶标知识库（agent/kbtools.go）：检索/取全文（自动记复用），验证有效后回填。
+		t.kbSearch(), t.kbGet(), t.kbAdd(),
 	}
 }
 
