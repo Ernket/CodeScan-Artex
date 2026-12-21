@@ -415,7 +415,7 @@ func TestRecoverInterruptedArchiveRequiresManualRetry(t *testing.T) {
 
 func assertArchiveGlobalStats(t *testing.T, d *DB, profileName, skillName, toolName, vulnclass string) {
 	t.Helper()
-	profiles, err := d.UsageByProfile()
+	profiles, err := d.UsageByProfile(FindingScope{All: true})
 	if err != nil {
 		t.Fatal(err)
 	}

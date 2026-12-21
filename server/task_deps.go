@@ -364,6 +364,7 @@ func extractDepsZip(zipPath, destDir string) (depsExtractStats, error) {
 		return st, err
 	}
 	defer zr.Close()
+	registerZipDecompressors(&zr.Reader)
 	if err := os.MkdirAll(destDir, 0o755); err != nil {
 		return st, err
 	}
@@ -384,6 +385,9 @@ func extractDepsZip(zipPath, destDir string) (depsExtractStats, error) {
 		if !javadeps.ValidateJarName(rel) {
 			st.skipped++
 			continue
+		}
+		if err := checkZipEntrySupported(f, f.Name); err != nil {
+			return st, err
 		}
 		if st.files >= maxExtractFiles || st.bytes+int64(f.UncompressedSize64) > maxExtractBytes {
 			return st, errors.New("依赖包解压超过上限")

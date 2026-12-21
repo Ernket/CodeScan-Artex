@@ -282,6 +282,12 @@ WHERE name = 'browser' AND command = 'npx' AND args->>0 = '@playwright/mcp'`); e
 	if err := d.migrateFindingRetestVerdicts(); err != nil {
 		return fmt.Errorf("widen finding_retests verdicts: %w", err)
 	}
+	if err := d.migrateFindingIssueTypes(); err != nil {
+		return fmt.Errorf("backfill finding issue types: %w", err)
+	}
+	if err := d.migrateLegacyEndpointAccess(); err != nil {
+		return fmt.Errorf("backfill endpoint access assessments: %w", err)
+	}
 	return nil
 }
 

@@ -335,6 +335,7 @@ func TestTaskChatUploadRejectsDeleteBarrierBeforeCreatingDirectory(t *testing.T)
 	}
 
 	req := httptest.NewRequest(http.MethodPost, "/api/chat/upload?scope=task&id=7", nil)
+	req = withTestAdmin(req) // real requests are authenticated; upload now enforces task write
 	rec := httptest.NewRecorder()
 	s.chatUpload(rec, req)
 	if rec.Code != http.StatusConflict {

@@ -37,7 +37,7 @@ import (
 // startup (which in turn gets it from -ldflags "-X main.version=<tag>").
 // Defaults to the current release so a plain `go build` still reports a
 // comparable version. Exposed to the frontend via GET /api/health.
-var BuildVersion = "0.4.2"
+var BuildVersion = "0.4.4"
 
 // Server exposes the ARTEX backend over a JSON HTTP API for the shadcn/ui
 // frontend.
@@ -83,12 +83,15 @@ type Server struct {
 	// trigger queue — the drain goroutine simply proceeds to the next queued fire.
 	chatCancel map[string]context.CancelCauseFunc
 
-	// reviewQ 是「漏洞自动复核」的串行队列（见 finding_review.go）。reviewOnce 保证
-	// 队列与消费 goroutine 只建一次；两者都懒初始化，没有任何漏洞被发现时零开销。
-	// 之所以必须串行：每条漏洞都会起一个完整 Agent 会话，并发会把 LLM 额度/限流打穿，
-	// 而失败的那批自动复核无法自动重试。
-	reviewOnce sync.Once
-	reviewQ    chan int64
+	// reviewQ 是「漏洞自动复核」的待执行队列（见 finding_review.go）。reviewOnce 保证
+	// 队列、唤醒信号与调度 goroutine 只建一次；都懒初始化，没有漏洞被发现时零开销。
+	// reviewMu 保护 reviewActive（当前在跑的复核数）；调度器按系统配置的上限派发，
+	// 默认上限 3（最多同时三条），既允许少量并行又避免无节制并发把 LLM 额度/限流打穿。
+	reviewOnce   sync.Once
+	reviewQ      chan int64
+	reviewWake   chan struct{}
+	reviewMu     sync.Mutex
+	reviewActive int
 
 	// interroOnce / interroQ 是「目标盖章后的后台拷打」串行队列（见 interrogation.go）。
 	// 与漏洞复核同构：懒初始化、串行消费，没开拷打时零开销。
@@ -151,6 +154,12 @@ type Server struct {
 	// 入库员自动派发的去重状态（见 kb_curator_auto.go）。懒加载自 settings。
 	kbCuratorMu    sync.Mutex
 	kbCuratorFired map[int64]bool
+
+	// mcpRate is a small per-token sliding one-minute window for the outward
+	// read-only MCP endpoint. Lazily initialised so tests constructing Server
+	// literals keep working.
+	mcpRateMu sync.Mutex
+	mcpRate   map[int64][]time.Time
 }
 
 // provEntry is a cached provider + its config for one LLM profile id.
@@ -994,6 +1003,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/mcp/{id}", s.pgDeleteMCP)
 	mux.HandleFunc("GET /api/mcp/{id}/tools", s.pgMCPTools)
 	mux.HandleFunc("POST /api/mcp/{id}/refresh", s.pgRefreshMCP)
+	// 对外只读 MCP 接入：个人访问令牌自助管理；全局开关仅管理员可改。
+	// 真正的 MCP 协议入口 /mcp 不在这里，也不走浏览器 JWT 鉴权。
+	mux.HandleFunc("GET /api/mcp-access", s.getMCPAccess)
+	mux.HandleFunc("POST /api/mcp-access/tokens", s.createMCPAccessToken)
+	mux.HandleFunc("POST /api/mcp-access/tokens/{id}/revoke", s.revokeMCPAccessToken)
+	mux.HandleFunc("PUT /api/mcp-access/settings", s.requireAdmin(s.setMCPAccessEnabled))
 	// 资产同步 — ScopeSentry 数据源
 	mux.HandleFunc("GET /api/sync/scopesentry/status", s.syncSSStatus)
 	mux.HandleFunc("POST /api/sync/scopesentry/datasource", s.syncSSDatasource)
@@ -1075,6 +1090,10 @@ func (s *Server) Handler() http.Handler {
 	// 404s (run `next dev` separately).
 	api := cors(s.requireAuth(s.guardAdminAreas(s.guardTaskAccess(mux))))
 	root := http.NewServeMux()
+	// Outward read-only MCP is deliberately outside the /api JWT/CORS chain:
+	// it uses dedicated personal access tokens and Streamable HTTP at /mcp.
+	root.Handle("/mcp", s.mcpEndpoint())
+	root.Handle("/mcp/", s.mcpEndpoint())
 	root.Handle("/api/", api)
 	root.Handle("/", s.webuiHandler())
 	return root
@@ -1702,7 +1721,10 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 400, "关联任务 id 无效或重复")
 			return
 		}
-		if _, ok := s.m.Task(strconv.FormatInt(id, 10)); !ok {
+		sourceTask, ok := s.m.Task(strconv.FormatInt(id, 10))
+		// 来源任务可被只读继承（发现/图谱/终态结果），因此必须对每个来源任务校验
+		// 可见性：不可见与不存在统一按“不存在”拒绝，不能泄露其他部门任务的存在。
+		if !ok || sourceTask == nil || !s.taskAccessFor(me, sourceTask).View {
 			writeErr(w, 400, fmt.Sprintf("关联任务 #%d 不存在", id))
 			return
 		}
@@ -2967,7 +2989,9 @@ func (s *Server) activity(w http.ResponseWriter, r *http.Request) {
 // that were hours stale while the task table showed activity minutes ago.
 func (s *Server) recentActivity(w http.ResponseWriter, r *http.Request) {
 	limit := atoiDefault(r.URL.Query().Get("limit"), 30)
-	items, err := s.m.pg.RecentActivity(limit)
+	// 活动流跨任务展示，但只能展示当前账号可见的任务（所属部门 + 自己创建；
+	// 管理员全部）。scope 解析失败/为空时 fail-closed，不返回其他部门事件。
+	items, err := s.m.pg.RecentActivity(limit, s.findingScopeForRequest(r))
 	if err != nil {
 		log.Printf("[activity] recent limit=%d: %v", limit, err)
 		writeErr(w, 500, err.Error())
@@ -3152,7 +3176,9 @@ func (s *Server) tokenDailyStats(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, []any{})
 		return
 	}
-	buckets, err := s.m.pg.TokenDailyAll(days)
+	// 全局仪表盘只汇总当前账号可见任务（管理员全部；普通账号所属部门 + 自己创建），
+	// 与任务/发现/活动流的范围口径一致。
+	buckets, err := s.m.pg.TokenDailyAll(days, s.findingScopeForRequest(r))
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -3626,6 +3652,12 @@ func (s *Server) settingsPayload() map[string]any {
 		// 拷打次数：目标被标 met 后由后台拷打者复核几轮（0=关闭，默认 1，上限 5）。
 		// 任务详情页可用同名覆盖值（tasks.interrogation_rounds），这里是全局默认。
 		"interrogation_rounds": s.interrogationRoundsGlobal(),
+		// 漏洞自动复核：总开关（默认开）、同时运行的复核 Agent 上限（默认 3）、
+		// 按严重等级筛选的复核范围（默认全部四档）。三项均每次现读，保存后立即生效；
+		// 手动复核不受影响。
+		"finding_review_enabled":    s.findingReviewEnabled(),
+		"finding_review_max_agents": s.findingReviewMaxAgents(),
+		"finding_review_severities": s.findingReviewSeverities(),
 		// 漏洞 IM 推送的全局项。渠道本身是独立资源，走 /api/notify/* 管理；
 		// 这里只放「作用于全部渠道」的三项。
 		"notify_enabled":             s.m.pg.GetBool(settingNotifyEnabled, true),
@@ -3733,6 +3765,11 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		// 拷打次数（全局默认）：0=关闭，1..5=每个目标最多被拷打几轮。即时生效——
 		// 每轮拷打都现读一次，不需要重建 agent。
 		InterrogationRounds *int `json:"interrogation_rounds"`
+		// 漏洞自动复核：总开关、同时运行的复核 Agent 上限（1..32，缺省 3）、允许自动
+		// 复核的严重等级子集（critical/high/medium/low，至少一项）。落库后即时生效。
+		FindingReviewEnabled    *bool     `json:"finding_review_enabled"`
+		FindingReviewMaxAgents  *int      `json:"finding_review_max_agents"`
+		FindingReviewSeverities *[]string `json:"finding_review_severities"`
 		// 漏洞 IM 推送的全局项。三者都由投递引擎每轮读一次，改完即时生效，
 		// 不需要重建 agent 或重启。
 		NotifyEnabled    *bool   `json:"notify_enabled"`
@@ -3742,6 +3779,45 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
+	}
+	if req.FindingReviewEnabled != nil || req.FindingReviewMaxAgents != nil || req.FindingReviewSeverities != nil {
+		// 先完整校验再落库：同一次 PUT 里只要有一项非法就整体拒绝，不留下半截配置。
+		var severities []string
+		if req.FindingReviewSeverities != nil {
+			normalized, err := normalizeFindingReviewSeverities(*req.FindingReviewSeverities)
+			if err != nil {
+				writeErr(w, 400, "漏洞复核范围无效："+err.Error())
+				return
+			}
+			severities = normalized
+		}
+		if req.FindingReviewMaxAgents != nil {
+			v := *req.FindingReviewMaxAgents
+			if v < 1 || v > maxFindingReviewAgents {
+				writeErr(w, 400, fmt.Sprintf("漏洞复核最大 Agent 数量需在 1 到 %d 之间", maxFindingReviewAgents))
+				return
+			}
+		}
+		if req.FindingReviewEnabled != nil {
+			if err := s.m.pg.SetBool(settingFindingReviewEnabled, *req.FindingReviewEnabled); err != nil {
+				writeErr(w, 500, err.Error())
+				return
+			}
+		}
+		if req.FindingReviewMaxAgents != nil {
+			if err := s.m.pg.SetSetting(settingFindingReviewMaxAgents, strconv.Itoa(*req.FindingReviewMaxAgents)); err != nil {
+				writeErr(w, 500, err.Error())
+				return
+			}
+		}
+		if req.FindingReviewSeverities != nil {
+			if err := s.m.pg.SetSetting(settingFindingReviewSeverities, strings.Join(severities, ",")); err != nil {
+				writeErr(w, 500, err.Error())
+				return
+			}
+		}
+		// 立即唤醒调度器：调大并发时排队项马上补位，关闭/调小时立刻停止新派发。
+		s.wakeFindingReviewScheduler()
 	}
 	if req.ConstraintsInjectPlanner != nil {
 		if err := s.m.pg.SetBool(settingConstraintsInjectPlanner, *req.ConstraintsInjectPlanner); err != nil {
@@ -4061,6 +4137,11 @@ func (s *Server) newMainSession(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "task not found")
 		return
 	}
+	// 新建主会话分段会推进任务持久化的分段计数，是任务写操作：只读访客不能调用。
+	if !s.taskWriteAllowed(currentUser(r), t) {
+		writeErr(w, 403, "只读权限：部门访客不能新建主会话")
+		return
+	}
 	if s.engine.IsDeleting(t.ID) {
 		writeErr(w, 409, "任务正在删除，无法新建会话")
 		return
@@ -4094,7 +4175,7 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	agentMessage, ok := s.prepareChatMentionMessage(w, req.Message)
+	agentMessage, ok := s.prepareChatMentionMessage(w, r, req.Message)
 	if !ok {
 		return
 	}

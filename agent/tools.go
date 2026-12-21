@@ -82,7 +82,7 @@ type ToolSet struct {
 	GoalMet       bool
 	GoalMetDirect bool
 	Reason        string
-	writes    WriteCounts
+	writes        WriteCounts
 	// killWork, if set, terminates a running work by intent id (engine callback,
 	// wired by the planner). nil = the kill_work tool reports unavailable.
 	killWork func(intentID int64) error
@@ -1501,13 +1501,13 @@ func (t *ToolSet) InterrogationResultTool() actool.CoreTool { return t.recordInt
 func (t *ToolSet) InterrogatorTools() []actool.CoreTool {
 	tools := []actool.CoreTool{
 		t.graphOverview(), t.listFindings(), t.listFacts(), t.nodeDetail(),
-		t.expandDigest(),     // 冷区摘要 → 成员 → 详情，否则被折叠的证据它读不到
-		t.getWorkerOutput(),  // worker 的结论原文（摘要 ≠ 结论）
-		t.getWorkerTrace(),   // 它实际读了哪些文件、做了哪些调用
+		t.expandDigest(),    // 冷区摘要 → 成员 → 详情，否则被折叠的证据它读不到
+		t.getWorkerOutput(), // worker 的结论原文（摘要 ≠ 结论）
+		t.getWorkerTrace(),  // 它实际读了哪些文件、做了哪些调用
 		t.searchAllWorkerTraces(),
-		t.listGoals(),      // 该目标之外还有哪些目标，判断"整体完成"是否也有水分
-		t.listAssets(),     // 覆盖类目标要自己数接口，不能只信 agent 报的数
-		t.listCompanies(),  // 资产归属口径
+		t.listGoals(),     // 该目标之外还有哪些目标，判断"整体完成"是否也有水分
+		t.listAssets(),    // 覆盖类目标要自己数接口，不能只信 agent 报的数
+		t.listCompanies(), // 资产归属口径
 		t.recordInterrogationResult(),
 	}
 	return t.DropCoverageTools(append(tools, t.listUntestedAssets()))
@@ -1553,7 +1553,8 @@ func (t *ToolSet) goalMet() actool.CoreTool {
 func (t *ToolSet) addFinding() actool.CoreTool {
 	return writeTool("report_finding", "记录确认的代码级漏洞。evidence 必须是【可复核的源码位置 + 代码片段】（形如 src/main/java/com/x/UserController.java:88 后接该行代码）；本平台不发起任何请求、不执行任何命令，因此不接受命令输出、日志、请求响应等运行时证据。任务上下文传当前 intent_id。返回的 finding_id 是独立漏洞记录 ID，finding_node_id 是探索节点 ID（第一行保留该节点编号）。确认漏洞位于 HTTP 接口时，可在 retest_packets 附【每个涉及接口一份】依据源码推演的复测报文（非证据，供漏洞详情页展示复测用例）。", obj(map[string]any{
 		"vulnclass": str("漏洞类别"), "name": str("漏洞名称"), "severity": str("critical|high|medium|low"), "summary": str("发现摘要"),
-		"intent_id": idp("当前任务的意图 id"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "受影响资产 id。**只填你确实读过其源码/配置、确认受同一缺陷影响的资产**，不要把同域/同指纹的资产一并塞进来——每条资产都要能在源码里指出它为什么受影响。同一段代码在多个接口可达时，这些接口都算受影响，各自会需要一份复测报文（见 retest_packets）。"},
+		"issue_types": map[string]any{"type": "array", "description": "可选：按缺陷根因填受控问题类型，用于后续语义检索（如越权、未授权访问）。只填有源码依据的类型，可多选；判不清可省略，系统仅按标题/类别/摘要补充推断。access_control.idor=对象级越权/IDOR/BOLA；access_control.privilege_escalation=垂直越权/权限提升；access_control.general=其他访问控制缺陷；authentication.missing=未鉴权/无需登录即可访问；authentication.bypass=认证或鉴权绕过。", "items": map[string]any{"type": "string", "enum": []string{db.IssueAccessIDOR, db.IssueAccessPrivEsc, db.IssueAccessGeneral, db.IssueAuthMissing, db.IssueAuthBypass}}},
+		"intent_id":   idp("当前任务的意图 id"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "受影响资产 id。**只填你确实读过其源码/配置、确认受同一缺陷影响的资产**，不要把同域/同指纹的资产一并塞进来——每条资产都要能在源码里指出它为什么受影响。同一段代码在多个接口可达时，这些接口都算受影响，各自会需要一份复测报文（见 retest_packets）。"},
 		"evidence":         strMax("证据/PoC 文本：源码位置（文件:行号）+ 该处代码片段，一条一处，不要把整份文件贴进来", maxEvidenceChars),
 		"evidence_hint_id": idp("可选：本任务中对应此漏洞的提示节点 ID，自动携带其结构化 traffic_refs；不能引用继承提示或其他漏洞的提示"),
 		"retest_packets":   RetestPacketSchema(),
@@ -1563,6 +1564,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 	}, "vulnclass", "severity", "summary", "evidence"), func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 		var a struct {
 			VulnClass, Name, Severity, Summary, Evidence string
+			IssueTypes                                   []string              `json:"issue_types"`
 			IntentID                                     json.RawMessage       `json:"intent_id"`
 			AssetIDs                                     []json.RawMessage     `json:"asset_ids"`
 			TrafficRefs                                  []db.TrafficRef       `json:"traffic_refs"`
@@ -1623,7 +1625,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 				dedupeKey = "loc:" + impact.Observed.Path + ":" + fmt.Sprintf("%d", impact.Observed.Line)
 			}
 		}
-		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: pidList(a.AssetIDs), HistoryImpact: impact,
+		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: pidList(a.AssetIDs), HistoryImpact: impact, IssueTypes: a.IssueTypes,
 			// 幂等键：同一任务内「漏洞类别 + 证据」相同的上报只留一条。提示词一直要求
 			// "报之前先 list_findings 查重"，但那只是纪律；重试/回放会让同一处缺陷被报两次，
 			// 报告里于是出现重复条目、覆盖度也虚高。有历史证据时改用位置键（见上）。

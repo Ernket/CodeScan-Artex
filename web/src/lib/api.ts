@@ -72,6 +72,8 @@ import type {
   LLMTask,
   MCPServer,
   MCPTool,
+  MCPAccessOverview,
+  MCPIssuedToken,
   MissingSkill,
   ModelTokenStat,
   NotificationChannel,
@@ -1732,4 +1734,12 @@ export const api = {
   // 202 即返回，实际下载在后台跑，进度走 /api/update/stream。
   applyUpdate: () => post<{ ok: boolean; target: string }>(`/update/apply`),
   rollbackUpdate: () => post<{ ok: boolean }>(`/update/rollback`),
+
+  // ---- 对外只读 MCP 接入 ----
+  // 令牌明文只在创建响应中出现一次；列表接口永远不返回明文或哈希。
+  mcpAccess: (all = false) => get<MCPAccessOverview>(`/mcp-access${all ? "?all=1" : ""}`),
+  createMCPAccessToken: (body: { name: string; expires_in_days: number; project_ids: number[] }) =>
+    post<MCPIssuedToken>("/mcp-access/tokens", body),
+  revokeMCPAccessToken: (id: number) => post<{ ok: boolean }>(`/mcp-access/tokens/${id}/revoke`),
+  setMCPAccessEnabled: (enabled: boolean) => put<{ enabled: boolean }>("/mcp-access/settings", { enabled }),
 };

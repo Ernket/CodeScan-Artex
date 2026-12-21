@@ -4,6 +4,77 @@
 export type TaskStatus = "created" | "queued" | "running" | "paused" | "done" | "failed" | "timeout";
 export type EngineMode = "exploring" | "paused" | "stalled" | "idle";
 
+// ---- 对外只读 MCP 接入（个人访问令牌，不是审计 Agent 的入站 MCP 配置）----
+export interface MCPAccessCatalogItem {
+  code: string;
+  label: string;
+  group?: string;
+}
+
+export interface MCPAccessProject {
+  id: number;
+  display_name: string;
+  status: string;
+  archived: boolean;
+}
+
+export type MCPAccessTokenStatus = "active" | "expired" | "revoked";
+
+export interface MCPAccessToken {
+  id: number;
+  name: string;
+  prefix: string;
+  project_ids: number[];
+  status: MCPAccessTokenStatus;
+  expires_at: string;
+  created_at: string;
+  last_used_at?: string;
+  revoked_at?: string;
+  owner?: string;
+  owner_name?: string;
+}
+
+export interface MCPAccessAudit {
+  id: number;
+  tool: string;
+  success: boolean;
+  duration_ms: number;
+  result_count: number;
+  created_at: string;
+  project_id?: number;
+  error_code?: string;
+  username?: string;
+}
+
+export interface MCPAccessTool {
+  name: string;
+  title: string;
+}
+
+export interface MCPAccessOverview {
+  enabled: boolean;
+  endpoint_path: string;
+  transport: string;
+  token_limit: number;
+  default_expiry_days: number;
+  max_expiry_days: number;
+  tokens: MCPAccessToken[];
+  audit: MCPAccessAudit[];
+  projects: MCPAccessProject[];
+  projects_truncated: boolean;
+  issue_type_catalog: MCPAccessCatalogItem[];
+  access_value_catalog: MCPAccessCatalogItem[];
+  tools: MCPAccessTool[];
+  is_admin: boolean;
+  view_all: boolean;
+}
+
+export interface MCPIssuedToken {
+  token: string;
+  item: MCPAccessToken;
+  notice: string;
+}
+
 export interface Task {
   id: string;
   name?: string; // 可选任务名称;空/缺省=未命名,展示时回退到描述
@@ -1073,6 +1144,12 @@ export interface Settings {
   // 拷打次数（全局默认）：目标被规划者标记完成后，后台拷打 agent 复核几轮。
   // 0=关闭，1..5；任务详情页可对单个任务覆盖（tasks.interrogation_rounds）。
   interrogation_rounds?: number;
+  // 漏洞自动复核：漏洞落库后是否由平台自动发起复核（默认开）。
+  finding_review_enabled?: boolean;
+  // 同时运行的自动复核 Agent 上限：1..32，默认 3（最多同时三条；设为 1 即逐条串行）。
+  finding_review_max_agents?: number;
+  // 自动复核范围：只自动复核这些严重等级的漏洞（默认全部四档）。
+  finding_review_severities?: Severity[];
   // ---- 漏洞 IM 推送（渠道本身是独立资源，见 /api/notify/*，这里只有三项全局配置）----
   notify_enabled?: boolean; // 推送总开关，默认开；用于维护期一键止血
   notify_public_base_url?: string; // 漏洞详情回链的外部访问地址；空=消息不带回链

@@ -1201,6 +1201,11 @@ RETURNING id`,
 	if err != nil {
 		return 0, err
 	}
+	// 同一事务里写入项目级权限判断，避免全局 assets.permission 被其他任务
+	// 覆盖后，本项目也失去自己的审计结论。空标签不写，不会清空旧判断。
+	if err := s.recordEndpointAccess(id, req); err != nil {
+		return 0, err
+	}
 	// side effects: endpoint previously registered none — register its host as
 	// root_domain + subdomain(+IP) so those asset types get populated too.
 	s.linkHostAssets(domain, rootDomain, req.TaskID)

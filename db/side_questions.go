@@ -112,6 +112,40 @@ func (d *DB) SideRequest(ctx context.Context, id string) (*sidequestion.Exchange
 	return &e, err
 }
 
+// SideRequestParent resolves the owning conversation/task of a side-question
+// request without exposing the exchange itself. It returns the zero Parent when
+// the request does not exist. Handlers use it for object-level authorization on
+// the global /api/side-questions/{requestID}/... routes; request IDs are UUIDs
+// for lookup only and must never be treated as authorization.
+func (d *DB) SideRequestParent(ctx context.Context, id string) (sidequestion.Parent, error) {
+	var p sidequestion.Parent
+	var conversationID, taskID, explorationID, intentID sql.NullInt64
+	err := d.QueryRowContext(ctx, `
+SELECT s.conversation_id, s.task_id, s.exploration_id, s.intent_id
+FROM side_question_requests r
+JOIN side_question_sessions s ON s.session_key = r.session_key
+WHERE r.id = $1`, id).Scan(&conversationID, &taskID, &explorationID, &intentID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return p, nil
+	}
+	if err != nil {
+		return p, err
+	}
+	if conversationID.Valid {
+		p.ConversationID = conversationID.Int64
+	}
+	if taskID.Valid {
+		p.TaskID = taskID.Int64
+	}
+	if explorationID.Valid {
+		p.ExplorationID = explorationID.Int64
+	}
+	if intentID.Valid {
+		p.IntentID = intentID.Int64
+	}
+	return p, nil
+}
+
 func (d *DB) CurrentSideRequest(ctx context.Context, key string) (*sidequestion.Exchange, error) {
 	e, err := scanSide(d.QueryRowContext(ctx, `SELECT `+sideCols+` FROM side_question_requests WHERE session_key=$1 AND status='running'`, key))
 	if errors.Is(err, sql.ErrNoRows) {

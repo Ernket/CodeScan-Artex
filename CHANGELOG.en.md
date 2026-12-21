@@ -6,6 +6,23 @@ Important changes to this project are documented in this file. The format is bas
 
 ## [Unreleased]
 
+## [0.4.4] - 2026-12-21
+
+### Archive extraction compatibility
+
+- **Source and dependency ZIP uploads now decode bzip2 and Zstandard too**: the pure-Go ZIP compatibility decompressors already used by skill uploads are now shared, so source uploads (including GitHub / GitLab imports and history snapshots) and task dependency-pack uploads accept bzip2 (method 12) and Zstandard (method 20 / 93) entries in addition to Store and Deflate. Encrypted ZIPs and unsupported methods such as Deflate64, LZMA, XZ and PPMd are still rejected with a clear Chinese message before extraction; the existing size, file-count, path-traversal and symlink protections are unchanged.
+
+### Read-only MCP Access
+
+A **read-only data service** independent of the audit agent's inbound MCP client: `POST /mcp`, implementing only the stateless JSON-response mode of Streamable HTTP — `initialize` / `tools/list` / `tools/call` are plain request-response, with no SSE or session state.
+
+- **Off by default, explicitly authorized**: an administrator enables "External service" under "Features → MCP access"; personal access tokens can carry an expiry and an optional project restriction, are shown in plaintext exactly once, and only a SHA-256 digest is stored
+- **No token oracle**: unknown, expired and revoked tokens all return the same error, so callers cannot use error differences to probe for tokens
+- **Credential boundary**: only `Authorization: Bearer <personal access token>` is accepted; browser login JWTs, cookies and query-string tokens never work on `/mcp`
+- **Tools**: `list_projects` / `get_project` / `search_findings` / `get_finding`, filtered by the intersection of token and account permissions; search results carry endpoint access profiles and AI-inferred packet counts but never packet bodies, while the detail tool returns AI-inferred packets explicitly marked as non-evidence
+- **Controlled vocabularies**: new five-level endpoint access values (`public` / `registered_user` / `authenticated_user` / `admin` / `internal`) and issue types; unrecognized free text keeps its raw label and maps to `unknown` — "not clearly labelled" is never treated as "public"
+- Setup steps: [MCP只读接入说明.md](MCP只读接入说明.md)
+
 ## [0.4.2] - 2026-12-18
 
 ### Static Scan Leads (Semgrep)

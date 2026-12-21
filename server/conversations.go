@@ -71,6 +71,9 @@ func (s *Server) pgListConversations(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) pgCreateConversation(w http.ResponseWriter, r *http.Request) {
+	if !s.requireChatCapability(w, r) {
+		return
+	}
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -124,6 +127,9 @@ func (s *Server) pgCreateConversation(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) pgUpdateConversation(w http.ResponseWriter, r *http.Request) {
+	if !s.requireChatCapability(w, r) {
+		return
+	}
 	pg, c, ok := s.convByID(w, r)
 	if !ok {
 		return
@@ -171,6 +177,9 @@ func (s *Server) convByID(w http.ResponseWriter, r *http.Request) (*db.DB, *db.C
 }
 
 func (s *Server) pgRenameConversation(w http.ResponseWriter, r *http.Request) {
+	if !s.requireChatCapability(w, r) {
+		return
+	}
 	pg, c, ok := s.convByID(w, r)
 	if !ok {
 		return
@@ -211,6 +220,9 @@ func (s *Server) pgRenameConversation(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) pgDeleteConversation(w http.ResponseWriter, r *http.Request) {
+	if !s.requireChatCapability(w, r) {
+		return
+	}
 	pg, c, ok := s.convByID(w, r)
 	if !ok {
 		return
@@ -246,6 +258,9 @@ func (s *Server) cancelConversation(id int64) {
 // database statement. Missing ids are reported per item so a stale list does not
 // hide what was actually removed.
 func (s *Server) pgDeleteConversationsBatch(w http.ResponseWriter, r *http.Request) {
+	if !s.requireChatCapability(w, r) {
+		return
+	}
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -366,6 +381,9 @@ func (s *Server) pgConversationMsgDetail(w http.ResponseWriter, r *http.Request)
 // the run/stop button in the chat UI). It cancels only THIS session's agent run;
 // the P3 trigger queue is untouched, so the agent's next queued fire still starts.
 func (s *Server) pgStopConversation(w http.ResponseWriter, r *http.Request) {
+	if !s.requireChatCapability(w, r) {
+		return
+	}
 	_, c, ok := s.convByID(w, r)
 	if !ok {
 		return
@@ -386,6 +404,9 @@ func (s *Server) pgStopConversation(w http.ResponseWriter, r *http.Request) {
 // background (steps stream to conversation_activities, polled by the client). One
 // in-flight turn per conversation.
 func (s *Server) pgSendConversationMessage(w http.ResponseWriter, r *http.Request) {
+	if !s.requireChatCapability(w, r) {
+		return
+	}
 	pg, c, ok := s.convByID(w, r)
 	if !ok {
 		return
@@ -403,7 +424,7 @@ func (s *Server) pgSendConversationMessage(w http.ResponseWriter, r *http.Reques
 		writeErr(w, 400, "消息不能为空")
 		return
 	}
-	agentMessage, ok := s.prepareChatMentionMessage(w, msg)
+	agentMessage, ok := s.prepareChatMentionMessage(w, r, msg)
 	if !ok {
 		return
 	}

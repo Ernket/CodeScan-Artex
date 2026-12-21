@@ -441,14 +441,24 @@ func (d *DB) RecoverFindingRetests() error {
 // 判据与 HasFreshAutomaticReview 一致：在飞，或 completed 且快照 evidence_version 仍等于
 // 当前值，都算"已有结论"；区间发现直接排除——复核 Agent 只看期末 tip，对区间证据会得出
 // 错误结论（见 server.runFindingReview 的同名判断）。
-func (d *DB) ListFindingsNeedingAutomaticReview(since time.Time, limit int) ([]int64, error) {
+//
+// severities 可选：传入时只返回这些严重等级的漏洞（自动复核范围配置），不传则不按
+// 等级过滤。范围过滤放在 SQL 里而不是取回后再筛，避免范围外的漏洞占满补跑名额。
+func (d *DB) ListFindingsNeedingAutomaticReview(since time.Time, limit int, severities ...string) ([]int64, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 50
+	}
+	severityFilter := ""
+	args := []any{limit, sourcehistory.RangeMode, since}
+	if len(severities) > 0 {
+		severityFilter = ` AND f.severity = ANY($4::text[])`
+		args = append(args, severities)
 	}
 	rows, err := d.Query(`SELECT f.id FROM findings f
 		WHERE COALESCE(f.history_impact->>'mode','') <> $2
 		  AND (f.created_at > $3 OR EXISTS (
 			SELECT 1 FROM finding_retests i WHERE i.finding_id=f.id AND i.automatic AND i.status='stopped'))
+		  `+severityFilter+`
 		  AND NOT EXISTS (
 			SELECT 1 FROM finding_retests r
 			WHERE r.finding_id=f.id AND r.automatic AND (
@@ -456,7 +466,7 @@ func (d *DB) ListFindingsNeedingAutomaticReview(since time.Time, limit int) ([]i
 				OR (r.status='completed' AND r.verdict<>''
 					AND COALESCE((r.snapshot #>> '{finding,evidence_version}')::bigint, 0) = f.evidence_version)
 			))
-		ORDER BY f.id DESC LIMIT $1`, limit, sourcehistory.RangeMode, since)
+		ORDER BY f.id DESC LIMIT $1`, args...)
 	if err != nil {
 		return nil, err
 	}

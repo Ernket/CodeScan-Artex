@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/Autumn-27/artex/db"
@@ -44,12 +45,15 @@ type chatAttachment struct {
 //	scope=staging → <workDir>/drafts/<id>/uploads/   (建任务前暂存:任务尚无 ID,
 //	                文件先落这里,前端按返回的 abs 绝对路径写进任务描述)
 func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	if u == nil {
+		writeErr(w, http.StatusUnauthorized, "未授权")
+		return
+	}
 	var sub string
-	taskScoped := false
 	switch r.URL.Query().Get("scope") {
 	case "task":
 		sub = "tasks"
-		taskScoped = true
 	case "session":
 		sub = "sessions"
 	case "staging":
@@ -63,9 +67,22 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "非法 id")
 		return
 	}
-	if taskScoped {
-		if s.m.ResolveTask(id) == nil {
+	switch r.URL.Query().Get("scope") {
+	case "task":
+		t := s.m.ResolveTask(id)
+		if t == nil {
 			writeErr(w, 404, "task not found")
+			return
+		}
+		// 附件写进任务工作目录，等价于修改任务工作区：不可见任务按不存在处理，
+		// 可见但只读的部门访客返回 403；管理员/部门 owner/创建者才可上传。
+		access := s.taskAccessFor(u, t)
+		if !access.View {
+			writeErr(w, 404, "task not found")
+			return
+		}
+		if !access.Write {
+			writeErr(w, 403, "只读权限：部门访客不能向任务上传附件")
 			return
 		}
 		if !s.engine.beginTaskOperation(id) {
@@ -73,6 +90,43 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer s.engine.decInflight(id)
+	case "session":
+		// 会话附件落在 data/sessions/<id>/uploads；只有可对话账号能上传，
+		// 且必须指向真实存在的会话（前端使用 conv-<conversationID>）。
+		if !s.permissionsFor(u).CanChat {
+			writeErr(w, 403, "只读权限：部门访客不能向会话上传附件")
+			return
+		}
+		rawID := strings.TrimPrefix(id, "conv-")
+		conversationID, err := strconv.ParseInt(rawID, 10, 64)
+		if !strings.HasPrefix(id, "conv-") || err != nil || conversationID <= 0 {
+			writeErr(w, 400, "非法会话 id")
+			return
+		}
+		if s.m.pg == nil {
+			writeErr(w, 503, "数据库不可用")
+			return
+		}
+		c, err := s.m.pg.GetConversation(conversationID)
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		if c == nil {
+			writeErr(w, 404, "conversation not found")
+			return
+		}
+	case "staging":
+		// 建任务前的草稿暂存属于建任务流程：访客只读，不能占用服务端存储。
+		ok, err := s.canCreateTask(u)
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		if !ok {
+			writeErr(w, 403, "当前账号没有创建任务的权限（需要是某个部门的所有者，或管理员）")
+			return
+		}
 	}
 	dir := filepath.Join(s.m.dir, sub, id, "uploads")
 	if err := os.MkdirAll(dir, 0o755); err != nil {

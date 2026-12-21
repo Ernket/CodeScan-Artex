@@ -11,20 +11,33 @@ import {
   ScanSearchIcon,
   SearchIcon,
   ShieldAlertIcon,
+  ShieldCheckIcon,
 } from "lucide-react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { api } from "@/lib/api";
 import { CHAT_SEND_MODE_OPTIONS, type ChatSendMode, setChatSendMode, useChatSendMode } from "@/lib/chat-send-mode";
-import type { Settings } from "@/lib/types";
+import type { Severity, Settings } from "@/lib/types";
 
 import { UpdateCard } from "./_components/update-card";
+
+// 漏洞自动复核的严重等级范围：与后端 findings.severity 的四档取值一一对应，
+// 顺序按严重程度从高到低，界面展示、提交与后端回显保持一致。
+const FINDING_REVIEW_SEVERITY_OPTIONS: ReadonlyArray<{ value: Severity; label: string }> = [
+  { value: "critical", label: "严重" },
+  { value: "high", label: "高危" },
+  { value: "medium", label: "中危" },
+  { value: "low", label: "低危" },
+];
+const ALL_FINDING_REVIEW_SEVERITIES: Severity[] = FINDING_REVIEW_SEVERITY_OPTIONS.map((option) => option.value);
+const FINDING_REVIEW_MAX_AGENTS = 32;
 
 export default function SystemSettingsPage() {
   const [trafficCapture, setTrafficCapture] = React.useState(false);
@@ -63,6 +76,14 @@ export default function SystemSettingsPage() {
   // 拷打次数：目标被规划者标记完成后，后台「拷打」agent 复核几轮（0=关闭）。
   const [interrogationRounds, setInterrogationRounds] = React.useState("1");
   const [savingInterrogation, setSavingInterrogation] = React.useState(false);
+  // 漏洞自动复核：总开关（即时生效）、同时运行的复核 Agent 上限、按严重等级筛选的范围。
+  const [findingReviewEnabled, setFindingReviewEnabled] = React.useState(true);
+  const [findingReviewMaxAgents, setFindingReviewMaxAgents] = React.useState("3");
+  const [findingReviewSeverities, setFindingReviewSeverities] = React.useState<Severity[]>([
+    ...ALL_FINDING_REVIEW_SEVERITIES,
+  ]);
+  const [savingFindingReviewEnabled, setSavingFindingReviewEnabled] = React.useState(false);
+  const [savingFindingReviewConfig, setSavingFindingReviewConfig] = React.useState(false);
   // 操作约束注入范围(默认都开)。
   const [injectPlanner, setInjectPlanner] = React.useState(true);
   const [injectWorker, setInjectWorker] = React.useState(true);
@@ -93,6 +114,13 @@ export default function SystemSettingsPage() {
     setSemgrepEffectiveRulesDir(s.semgrep_effective_rules_dir ?? "");
     setWorkers(String(s.workers ?? 3));
     setInterrogationRounds(String(s.interrogation_rounds ?? 1));
+    setFindingReviewEnabled(s.finding_review_enabled !== false);
+    setFindingReviewMaxAgents(String(s.finding_review_max_agents ?? 3));
+    // 只保留四档合法等级；旧后端没返回该字段或返回空集合时回落到默认全选。
+    const scopes = Array.isArray(s.finding_review_severities)
+      ? ALL_FINDING_REVIEW_SEVERITIES.filter((value) => s.finding_review_severities?.includes(value))
+      : [];
+    setFindingReviewSeverities(scopes.length > 0 ? scopes : [...ALL_FINDING_REVIEW_SEVERITIES]);
     setInjectPlanner(s.constraints_inject_planner !== false);
     setInjectWorker(s.constraints_inject_worker !== false);
     setNoaCompaction(!!s.noa_compaction);
@@ -131,6 +159,57 @@ export default function SystemSettingsPage() {
       })
       .catch((e) => toast.error("保存失败：" + (e as Error).message))
       .finally(() => setSavingInterrogation(false));
+  };
+
+  const toggleFindingReview = (v: boolean) => {
+    setFindingReviewEnabled(v); // optimistic
+    setSavingFindingReviewEnabled(true);
+    api
+      .setSettings({ finding_review_enabled: v })
+      .then((s) => {
+        // 只回写开关，保留并发数/范围里尚未保存的编辑。
+        setFindingReviewEnabled(s.finding_review_enabled !== false);
+        toast.success(v ? "已开启漏洞自动复核" : "已关闭漏洞自动复核（不再自动发起，手动复核不受影响）");
+      })
+      .catch((e) => {
+        setFindingReviewEnabled(!v); // revert on failure
+        toast.error(`保存失败：${(e as Error).message}`);
+      })
+      .finally(() => setSavingFindingReviewEnabled(false));
+  };
+
+  const toggleFindingReviewSeverity = (value: Severity, checked: boolean) => {
+    setFindingReviewSeverities((prev) => {
+      if (checked) return prev.includes(value) ? prev : [...prev, value];
+      return prev.filter((item) => item !== value);
+    });
+  };
+
+  const saveFindingReviewConfig = () => {
+    const raw = findingReviewMaxAgents.trim();
+    const n = Number(raw);
+    if (raw === "" || !Number.isInteger(n) || n < 1 || n > FINDING_REVIEW_MAX_AGENTS) {
+      toast.error(`最大并发复核 Agent 数必须是 1 到 ${FINDING_REVIEW_MAX_AGENTS} 之间的整数`);
+      return;
+    }
+    // 按固定顺序提交，和后端规范化后的回显一致。
+    const scopes = ALL_FINDING_REVIEW_SEVERITIES.filter((value) => findingReviewSeverities.includes(value));
+    if (scopes.length === 0) {
+      toast.error("至少选择一个自动复核范围（严重等级）");
+      return;
+    }
+    setSavingFindingReviewConfig(true);
+    api
+      .setSettings({ finding_review_max_agents: n, finding_review_severities: scopes })
+      .then((s) => {
+        apply(s);
+        const labels = FINDING_REVIEW_SEVERITY_OPTIONS.filter((option) => scopes.includes(option.value)).map(
+          (option) => option.label,
+        );
+        toast.success(`已保存漏洞复核配置：最多 ${n} 个并发 Agent，范围：${labels.join("、")}`);
+      })
+      .catch((e) => toast.error("保存失败：" + (e as Error).message))
+      .finally(() => setSavingFindingReviewConfig(false));
   };
 
   const savePython = () => {
@@ -367,6 +446,94 @@ export default function SystemSettingsPage() {
           column-gap 只管列间距，行间距要由子元素自己给。 */}
       <div className="columns-1 gap-4 md:gap-6 lg:columns-2">
         <UpdateCard />
+
+        <Card className="mb-4 break-inside-avoid md:mb-6">
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2 text-base">
+              <ShieldCheckIcon className="size-4" />
+              漏洞自动复核
+            </CardTitle>
+            <CardDescription>
+              漏洞落库后，平台会另起独立的「漏洞自动复核」Agent，加载 PUA 方法对原报告做蓝军自攻击，
+              按黑盒攻击链是否闭合判定真实性与危害等级，可改等级、确认漏洞或标记误报。
+              <br />
+              这里控制全局配置：<b>关闭后不再自动发起新的复核</b>，已在进行的复核会继续完成，手动复核不受影响；
+              并发上限控制同时运行的自动复核 Agent 数量（默认 3）；范围按漏洞严重等级筛选，
+              只自动复核勾选的等级。开关即时生效，数量与范围保存后立即生效，无需重启。
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="flex flex-col gap-4">
+            <div className="flex items-center justify-between gap-4">
+              <Label htmlFor="finding-review-enabled" className="text-sm font-normal text-muted-foreground">
+                {findingReviewEnabled ? "已开启 · 漏洞落库后自动发起复核" : "已关闭 · 不再自动发起复核"}
+              </Label>
+              <Switch
+                id="finding-review-enabled"
+                checked={findingReviewEnabled}
+                disabled={!loaded || savingFindingReviewEnabled}
+                onCheckedChange={toggleFindingReview}
+              />
+            </div>
+            <div className="flex flex-col gap-2 border-t pt-4">
+              <Label htmlFor="finding-review-max-agents" className="text-sm font-normal">
+                最大并发复核 Agent 数
+              </Label>
+              <Input
+                id="finding-review-max-agents"
+                type="number"
+                min={1}
+                max={FINDING_REVIEW_MAX_AGENTS}
+                className="w-32 font-mono text-sm"
+                placeholder="3"
+                value={findingReviewMaxAgents}
+                disabled={!loaded || savingFindingReviewConfig}
+                onChange={(e) => setFindingReviewMaxAgents(e.target.value)}
+              />
+              <p className="text-muted-foreground text-xs leading-relaxed">
+                默认 3（最多同时运行 3 条复核），可设 1–{FINDING_REVIEW_MAX_AGENTS}；设为 1 即逐条串行。调大后
+                多条漏洞可同时复核，Token 消耗与模型限流压力也会随之上升；调小后已在进行的复核会继续完成，新复核等待空位。
+              </p>
+            </div>
+            <div className="flex flex-col gap-2 border-t pt-4">
+              <Label className="text-sm font-normal">自动复核范围（按漏洞严重等级）</Label>
+              <div className="flex flex-wrap items-center gap-x-6 gap-y-2 py-1">
+                {FINDING_REVIEW_SEVERITY_OPTIONS.map((option) => (
+                  <div key={option.value} className="flex items-center gap-2">
+                    <Checkbox
+                      id={`finding-review-severity-${option.value}`}
+                      checked={findingReviewSeverities.includes(option.value)}
+                      disabled={!loaded || savingFindingReviewConfig}
+                      onCheckedChange={(checked) => toggleFindingReviewSeverity(option.value, checked === true)}
+                    />
+                    <Label
+                      htmlFor={`finding-review-severity-${option.value}`}
+                      className="cursor-pointer text-sm font-normal"
+                    >
+                      {option.label}
+                    </Label>
+                  </div>
+                ))}
+              </div>
+              <p className="text-muted-foreground text-xs leading-relaxed">
+                只自动复核勾选等级的漏洞，默认全选。例如只保留「严重 / 高危 / 中危」三类时，低危漏洞落库后不会自动复核；
+                范围外的漏洞仍可在漏洞详情手动发起复核。复核范围按漏洞的严重等级判断。
+              </p>
+            </div>
+            <div className="flex items-center justify-between gap-4 border-t pt-4">
+              <p className="text-muted-foreground text-xs">
+                并发数与复核范围一起保存，保存后立即对之后发起的自动复核生效。
+              </p>
+              <Button
+                type="button"
+                onClick={saveFindingReviewConfig}
+                disabled={!loaded || savingFindingReviewConfig}
+                className="shrink-0"
+              >
+                保存
+              </Button>
+            </div>
+          </CardContent>
+        </Card>
 
         <Card className="mb-4 break-inside-avoid md:mb-6">
           <CardHeader>

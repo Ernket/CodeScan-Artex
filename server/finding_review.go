@@ -7,10 +7,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"runtime/debug"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
@@ -46,6 +48,127 @@ func (r findingReviewRecorder) Record(ctx context.Context, in db.RecordFindingIn
 	return out, nil
 }
 
+// 自动复核的系统配置。三项都落在 settings 表，每次入队/调度/开跑时现读，
+// 因此保存后立即生效，无需重启或重建 Agent：
+//   - finding_review_enabled：总开关，默认开（保持引入配置前的行为）；
+//   - finding_review_max_agents：同时运行的自动复核 Agent 上限，默认 3（最多同时三条）；
+//   - finding_review_severities：允许自动复核的严重等级，逗号分隔，默认全部四档。
+const (
+	settingFindingReviewEnabled    = "finding_review_enabled"
+	settingFindingReviewMaxAgents  = "finding_review_max_agents"
+	settingFindingReviewSeverities = "finding_review_severities"
+
+	defaultFindingReviewMaxAgents = 3
+	maxFindingReviewAgents        = 32
+)
+
+// findingReviewAllSeverities 是合法的自动复核范围，按严重程度从高到低排列。
+// 配置、接口回显与日志都使用这一顺序，避免不同入口给出不同排列。
+var findingReviewAllSeverities = []string{
+	db.SeverityCritical, db.SeverityHigh, db.SeverityMedium, db.SeverityLow,
+}
+
+// findingReviewEnabled 读自动复核总开关。缺省为开；只有明确写入关闭值才关闭，
+// 读配置出错也按默认开启处理——不能把一次读库抖动解释成"功能被关掉了"。
+func (s *Server) findingReviewEnabled() bool {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return false
+	}
+	v, ok, err := s.m.pg.GetSetting(settingFindingReviewEnabled)
+	if err != nil || !ok {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "false", "0", "off", "no":
+		return false
+	default:
+		return true
+	}
+}
+
+// findingReviewMaxAgents 读同时运行的自动复核 Agent 上限。缺省或写坏时回落到 3
+// （默认最多同时三条），超过硬上限时按硬上限截断，避免手改数据库把并发打穿。
+func (s *Server) findingReviewMaxAgents() int {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return defaultFindingReviewMaxAgents
+	}
+	v, ok, err := s.m.pg.GetSetting(settingFindingReviewMaxAgents)
+	if err != nil || !ok {
+		return defaultFindingReviewMaxAgents
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(v))
+	if err != nil || n < 1 {
+		return defaultFindingReviewMaxAgents
+	}
+	if n > maxFindingReviewAgents {
+		return maxFindingReviewAgents
+	}
+	return n
+}
+
+// findingReviewSeverities 读自动复核范围（严重等级）。未配置或整行都写坏时回落到
+// 全部四档：范围配置损坏不应让自动复核静默消失。
+func (s *Server) findingReviewSeverities() []string {
+	all := slices.Clone(findingReviewAllSeverities)
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return all
+	}
+	v, ok, err := s.m.pg.GetSetting(settingFindingReviewSeverities)
+	if err != nil || !ok || strings.TrimSpace(v) == "" {
+		return all
+	}
+	selected := map[string]bool{}
+	for _, raw := range strings.Split(v, ",") {
+		sev := strings.ToLower(strings.TrimSpace(raw))
+		if db.ValidSeverity(sev) {
+			selected[sev] = true
+		}
+	}
+	out := make([]string, 0, len(selected))
+	for _, sev := range findingReviewAllSeverities {
+		if selected[sev] {
+			out = append(out, sev)
+		}
+	}
+	if len(out) == 0 {
+		return all
+	}
+	return out
+}
+
+// normalizeFindingReviewSeverities 校验并规范化接口传入的复核范围：只接受四档
+// 合法等级，去重并按固定顺序返回；空集合或未知等级直接拒绝，避免"保存成功但
+// 永远不复核"的歧义配置。
+func normalizeFindingReviewSeverities(in []string) ([]string, error) {
+	selected := map[string]bool{}
+	for _, raw := range in {
+		sev := strings.ToLower(strings.TrimSpace(raw))
+		if !db.ValidSeverity(sev) {
+			if sev == "" {
+				return nil, errors.New("严重等级不能为空")
+			}
+			return nil, fmt.Errorf("未知的严重等级 %q", raw)
+		}
+		selected[sev] = true
+	}
+	if len(selected) == 0 {
+		return nil, errors.New("至少选择一个严重等级")
+	}
+	out := make([]string, 0, len(selected))
+	for _, sev := range findingReviewAllSeverities {
+		if selected[sev] {
+			out = append(out, sev)
+		}
+	}
+	return out, nil
+}
+
+// findingReviewSeverityAllowed 判断某个严重等级是否在自动复核范围内。
+func (s *Server) findingReviewSeverityAllowed(severity string) bool {
+	sev := strings.ToLower(strings.TrimSpace(severity))
+	return slices.Contains(s.findingReviewSeverities(), sev)
+}
+
 // findingReviewQueueDepth 是自动复核队列的容量。满了直接丢弃并记日志——丢掉一条
 // 复核只是漏复核一次（还能人工发起），而阻塞 report_finding 会把 agent 的写回链路
 // 卡死在最不该卡的地方。
@@ -57,10 +180,11 @@ func (s *Server) enqueueFindingReview(findingID int64) {
 	if findingID <= 0 || s == nil || s.ctx == nil || s.ctx.Err() != nil {
 		return
 	}
-	s.reviewOnce.Do(func() {
-		s.reviewQ = make(chan int64, findingReviewQueueDepth)
-		go s.drainFindingReviews(s.reviewQ)
-	})
+	// 总开关关闭时不入队、不建会话；已在跑的复核不会被中断。
+	if !s.findingReviewEnabled() {
+		return
+	}
+	s.ensureFindingReviewScheduler()
 	select {
 	case s.reviewQ <- findingID:
 	default:
@@ -68,19 +192,93 @@ func (s *Server) enqueueFindingReview(findingID int64) {
 	}
 }
 
-// drainFindingReviews 是**串行**消费者：一条复核跑完才拿下一个。
+// ensureFindingReviewScheduler 懒初始化自动复核队列、唤醒信号与调度协程。
+// 没有任何漏洞被发现时零开销。
+func (s *Server) ensureFindingReviewScheduler() {
+	s.reviewOnce.Do(func() {
+		s.reviewQ = make(chan int64, findingReviewQueueDepth)
+		s.reviewWake = make(chan struct{}, 1)
+		go s.drainFindingReviews(s.reviewQ)
+	})
+}
+
+// wakeFindingReviewScheduler 叫醒正在等空位的调度协程。保存并发数/开关后调用，
+// 让"调大上限立即补位、关闭后立即停止派发"无需等下一次轮询。
+func (s *Server) wakeFindingReviewScheduler() {
+	if s == nil || s.ctx == nil || s.ctx.Err() != nil {
+		return
+	}
+	s.ensureFindingReviewScheduler()
+	select {
+	case s.reviewWake <- struct{}{}:
+	default:
+	}
+}
+
+// drainFindingReviews 是自动复核的调度协程：从队列取漏洞，拿到并发名额后
+// 另起 goroutine 执行，从而最多同时运行 findingReviewMaxAgents 条复核。
 //
-// 这里刻意不开并发。一个任务动辄几十条漏洞，每条都触发一次完整 Agent 会话；如果
-// 并发起会话，几十个请求几秒内就能把 provider 的额度/限流打穿，整批复核集体失败
-// ——而失败的那批还会因为 automatic 记录而无法自动重试。串行是这里唯一能接受的形态。
+// 默认上限为 3：允许少量漏洞并行复核以缩短排队等待，同时用硬上限兜住并发——一个任务
+// 动辄几十条漏洞，每条都触发一次完整 Agent 会话，无节制并发会把 provider 的额度/限流
+// 打穿。需要更高吞吐时由管理员在系统配置里显式调大上限，并自行承担额度消耗；设为 1
+// 即逐条串行。上限调小时不打断在跑的会话，只是不再派发新任务，直到在跑数量回落到新上限以下。
 func (s *Server) drainFindingReviews(q chan int64) {
 	for {
 		select {
 		case <-s.ctx.Done():
 			return
 		case id := <-q:
-			s.runFindingReviewSafely(id)
+			if !s.acquireFindingReviewSlot() {
+				// 服务关闭或自动复核已关闭：丢弃尚未开始的排队项。
+				continue
+			}
+			go func(id int64) {
+				defer s.releaseFindingReviewSlot()
+				s.runFindingReviewSafely(id)
+			}(id)
 		}
+	}
+}
+
+// acquireFindingReviewSlot 阻塞等待一个并发名额。返回 false 表示服务正在关闭或
+// 自动复核被关闭，调用方应丢弃当前排队项。开关与上限每次现读，配置修改即时生效。
+func (s *Server) acquireFindingReviewSlot() bool {
+	for {
+		if s.ctx == nil || s.ctx.Err() != nil {
+			return false
+		}
+		if !s.findingReviewEnabled() {
+			return false
+		}
+		limit := s.findingReviewMaxAgents()
+		s.reviewMu.Lock()
+		if s.reviewActive < limit {
+			s.reviewActive++
+			s.reviewMu.Unlock()
+			return true
+		}
+		s.reviewMu.Unlock()
+		select {
+		case <-s.ctx.Done():
+			return false
+		case <-s.reviewWake:
+			// 有名额释放或配置变更，回到循环重新读取上限/开关。
+		case <-time.After(500 * time.Millisecond):
+			// 兜底：外部直接改库（绕过系统配置接口）时也能在短时间内感知。
+		}
+	}
+}
+
+// releaseFindingReviewSlot 归还并发名额并唤醒调度协程补位。
+func (s *Server) releaseFindingReviewSlot() {
+	s.reviewMu.Lock()
+	if s.reviewActive > 0 {
+		s.reviewActive--
+	}
+	s.reviewMu.Unlock()
+	select {
+	case s.reviewWake <- struct{}{}:
+	default:
 	}
 }
 
@@ -139,7 +337,7 @@ func (s *Server) reviewAgentReady(agentKey string) (string, bool) {
 	return "", true
 }
 
-// runFindingReview 真正跑一轮自动复核。串行队列已保证同一时刻只有一个在本函数里。
+// runFindingReview 真正跑一轮自动复核。调度器已保证同时运行的数量不超过配置上限。
 func (s *Server) runFindingReview(findingID int64) {
 	ctx := s.ctx
 	if ctx == nil || ctx.Err() != nil {
@@ -151,6 +349,17 @@ func (s *Server) runFindingReview(findingID int64) {
 		return
 	}
 	if f == nil {
+		return
+	}
+	// 总开关与范围在这里再判一次：从入队到真正开跑之间，管理员可能已经关掉开关或
+	// 收窄了范围，排队中的漏洞不能绕过最新配置。已在跑的复核不受影响。
+	if !s.findingReviewEnabled() {
+		log.Printf("[review] 漏洞 #%d 跳过自动复核：自动复核已在系统配置中关闭", findingID)
+		return
+	}
+	if !s.findingReviewSeverityAllowed(f.Severity) {
+		log.Printf("[review] 漏洞 #%d 跳过自动复核：严重等级 %s 不在当前复核范围（%s）内",
+			findingID, f.Severity, strings.Join(s.findingReviewSeverities(), ","))
 		return
 	}
 	// 区间模式的证据是「两个固定提交之间的改动」，而复核 Agent 只能看到期末 tip 那棵树。
@@ -190,7 +399,7 @@ func (s *Server) runFindingReview(findingID int64) {
 	s.chatMu.Lock()
 	s.chatBusy[busyKey] = true
 	s.chatMu.Unlock()
-	// 同步跑：drainFindingReviews 是单 worker，天然串行，这正是我们要的节流形态。
+	// 同步跑完本轮；并发上限由调度器按配置控制，每个名额对应一个这样的 goroutine。
 	s.runConversationSync(conv, retest.InitialMessage(), busyKey)
 }
 
@@ -424,9 +633,10 @@ const settingReviewerTurnBudget = "finding_reviewer_turn_budget_v1"
 
 // applyReviewerTurnBudget 把复核 Agent 的 max_turns 从「不设上限」收到 32。
 //
-// 复核链路是单 worker 串行队列：max_turns=0 的 SDK 语义是不设限，配 run_seconds=1200，
-// 一条漏洞最坏能把队列占满 20 分钟，几十条漏洞就是几小时队头阻塞。32 轮足够"读证据 +
-// 看报文 + 交结论"。只做一次：之后用户改成别的值（包括改回 0）都保留，不再覆盖。
+// 复核链路默认最多同时运行 3 条（并发上限默认 3）：max_turns=0 的 SDK 语义是不设限，
+// 配 run_seconds=1200，一条漏洞最坏能占住一个名额 20 分钟，几十条漏洞就会长期堵在队列里。
+// 32 轮足够"读证据 + 看报文 + 交结论"。只做一次：之后用户改成别的值（包括改回 0）都保留，
+// 不再覆盖。
 func (s *Server) applyReviewerTurnBudget() error {
 	if v, ok, err := s.m.pg.GetSetting(settingReviewerTurnBudget); err == nil && ok && v == "1" {
 		return nil
@@ -463,13 +673,18 @@ func (s *Server) ResumePendingFindingReviews() {
 	now := time.Now().UTC()
 	if prev, ok, err := s.m.pg.GetSetting(settingReviewBootAt); err == nil && ok && prev != "" {
 		if since, perr := time.Parse(time.RFC3339, prev); perr == nil {
-			ids, err := s.m.pg.ListFindingsNeedingAutomaticReview(since, reviewBacklogLimit)
-			if err != nil {
-				log.Printf("[review] 读取待补跑漏洞失败：%v", err)
-			} else if len(ids) > 0 {
-				log.Printf("[review] 启动补跑自动复核 %d 条（自 %s 起）", len(ids), since.Format(time.RFC3339))
-				for _, id := range ids {
-					s.enqueueFindingReview(id)
+			if !s.findingReviewEnabled() {
+				log.Printf("[review] 自动复核已在系统配置中关闭，跳过启动补跑")
+			} else {
+				// 范围在查询里就过滤掉：补跑名额有限，不能让范围外的漏洞把名额占满。
+				ids, err := s.m.pg.ListFindingsNeedingAutomaticReview(since, reviewBacklogLimit, s.findingReviewSeverities()...)
+				if err != nil {
+					log.Printf("[review] 读取待补跑漏洞失败：%v", err)
+				} else if len(ids) > 0 {
+					log.Printf("[review] 启动补跑自动复核 %d 条（自 %s 起）", len(ids), since.Format(time.RFC3339))
+					for _, id := range ids {
+						s.enqueueFindingReview(id)
+					}
 				}
 			}
 		}

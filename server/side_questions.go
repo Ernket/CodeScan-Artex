@@ -228,12 +228,25 @@ func (s *Server) sideParent(w http.ResponseWriter, r *http.Request, kind string)
 			writeErr(w, 404, "conversation not found")
 			return p, false
 		}
+		// 旁问的创建、取消与清空都是写操作：只读访客不能借旁问通道继续对话，
+		// 也不能清空共享会话的旁问历史。读取历史仍按会话的共享只读语义放行。
+		if isWriteMethod(r.Method) && !s.requireChatCapability(w, r) {
+			return p, false
+		}
 		p.ConversationID = id
 		return p, true
 	}
 	t, ok := s.m.Task(r.PathValue("id"))
 	if !ok {
 		writeErr(w, 404, "task not found")
+		return p, false
+	}
+	// handler 内兜底：任务旁问继承任务权限，不可见 404、只读访客写 403。
+	if access := s.taskAccessFor(currentUser(r), t); !access.View {
+		writeErr(w, 404, "task not found")
+		return p, false
+	} else if isWriteMethod(r.Method) && !access.Write {
+		writeErr(w, 403, "只读权限：部门访客不能发起或清空旁路提问")
 		return p, false
 	}
 	pt, err := s.m.pg.GetTask(id)
@@ -395,7 +408,7 @@ func (s *Server) handleSideQuestions(w http.ResponseWriter, r *http.Request, p s
 		writeErr(w, 429, "旁路请求已达并发上限，请稍后重试")
 		return
 	}
-	agentQuestion, ok := s.prepareChatMentionMessage(w, in.Question)
+	agentQuestion, ok := s.prepareChatMentionMessage(w, r, in.Question)
 	if !ok {
 		return
 	}
@@ -507,7 +520,56 @@ func (s *Server) runSide(ctx context.Context, cancel context.CancelFunc, e sideq
 	}
 }
 
+// authorizeSideRequestAccess 是全局旁问事件/取消入口的对象级授权：按 requestID
+// 反查其父会话/任务，读事件继承父对象可见性，取消还要求写权限。requestID 是
+// UUID，但 UUID 只用于定位对象，不能替代授权；不存在与不可见统一按 404 处理。
+func (s *Server) authorizeSideRequestAccess(w http.ResponseWriter, r *http.Request, id string, write bool) bool {
+	u := currentUser(r)
+	if u == nil {
+		writeErr(w, 401, "未授权")
+		return false
+	}
+	parent, err := s.m.pg.SideRequestParent(r.Context(), id)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return false
+	}
+	if parent.ConversationID > 0 {
+		if write && !s.permissionsFor(u).CanChat {
+			writeErr(w, 403, "只读权限：部门访客不能取消旁路提问")
+			return false
+		}
+		return true
+	}
+	if parent.TaskID <= 0 {
+		writeErr(w, 404, "side question not found")
+		return false
+	}
+	t, ok := s.m.Task(strconv.FormatInt(parent.TaskID, 10))
+	if !ok || t == nil {
+		// 任务已归档/删除或尚未加载时无法判定部门归属：对齐任务守卫，非管理员默认拒绝。
+		if u.IsAdmin {
+			return true
+		}
+		writeErr(w, 404, "side question not found")
+		return false
+	}
+	access := s.taskAccessFor(u, t)
+	if !access.View {
+		writeErr(w, 404, "side question not found")
+		return false
+	}
+	if write && !access.Write {
+		writeErr(w, 403, "只读权限：部门访客不能取消旁路提问")
+		return false
+	}
+	return true
+}
+
 func (s *Server) cancelSideRequest(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizeSideRequestAccess(w, r, r.PathValue("requestID"), true) {
+		return
+	}
 	e, err := s.m.pg.SideRequest(r.Context(), r.PathValue("requestID"))
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -532,6 +594,9 @@ func (s *Server) sideEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("requestID")
+	if !s.authorizeSideRequestAccess(w, r, id, false) {
+		return
+	}
 	first, err := s.m.pg.SideRequest(r.Context(), id)
 	if err != nil {
 		writeErr(w, 500, err.Error())

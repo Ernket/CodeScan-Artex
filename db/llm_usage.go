@@ -3,6 +3,7 @@ package db
 import (
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -119,17 +120,29 @@ type ProfileUsage struct {
 	CacheWriteTokens int    `json:"cache_write_tokens"`
 }
 
-// UsageByProfile returns global token spend grouped by profile name, most-used
-// first. profile_name may be empty for calls made on env/non-persisted configs.
-func (d *DB) UsageByProfile() ([]ProfileUsage, error) {
-	rows, err := d.Query(`
-SELECT COALESCE(profile_name,'') AS profile_name, COUNT(*) AS calls,
-       COUNT(DISTINCT task_id) AS tasks,
-       COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
-       COALESCE(SUM(cache_read),0), COALESCE(SUM(cache_write),0)
-FROM llm_usage
-GROUP BY profile_name
-ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC`)
+// UsageByProfile returns token spend grouped by profile name, most-used first,
+// restricted to the tasks visible under scope. Administrators (scope.All) keep
+// the original whole-ledger view including non-task and archived usage; other
+// accounts only aggregate live tasks in their departments or created by them.
+func (d *DB) UsageByProfile(scope FindingScope) ([]ProfileUsage, error) {
+	query := `
+SELECT COALESCE(u.profile_name,'') AS profile_name, COUNT(*) AS calls,
+       COUNT(DISTINCT u.task_id) AS tasks,
+       COALESCE(SUM(u.input_tokens),0), COALESCE(SUM(u.output_tokens),0),
+       COALESCE(SUM(u.cache_read),0), COALESCE(SUM(u.cache_write),0)
+FROM llm_usage u`
+	var args []any
+	if !scope.All {
+		conds, scopedArgs := scope.apply(nil, args)
+		args = scopedArgs
+		query += `
+JOIN tasks t ON t.id::text = u.task_id
+WHERE ` + strings.Join(conds, " AND ")
+	}
+	query += `
+GROUP BY u.profile_name
+ORDER BY SUM(u.input_tokens) + SUM(u.output_tokens) DESC`
+	rows, err := d.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -146,9 +159,12 @@ ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC`)
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	archived, err := d.archivedTaskAggregates()
-	if err != nil {
-		return nil, err
+	var archived []taskArchiveAggregate
+	if scope.All {
+		archived, err = d.archivedTaskAggregates()
+		if err != nil {
+			return nil, err
+		}
 	}
 	byName := make(map[string]ProfileUsage, len(out))
 	for _, current := range out {
@@ -194,19 +210,32 @@ type ProfileDayUsage struct {
 }
 
 // UsageDaily returns per-(profile, day) token buckets for the past `days` days
-// (default 365 when days<=0), so the dashboard can slice by profile + range.
-func (d *DB) UsageDaily(days int) ([]ProfileDayUsage, error) {
+// (default 365 when days<=0), restricted to the tasks visible under scope.
+// Administrators keep the whole-ledger view including archived aggregates;
+// other accounts only aggregate live tasks visible to them.
+func (d *DB) UsageDaily(days int, scope FindingScope) ([]ProfileDayUsage, error) {
 	if days <= 0 {
 		days = 365
 	}
-	rows, err := d.Query(`
-SELECT COALESCE(profile_name,'') AS profile_name,
-       to_char(ts AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day,
-       COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(cache_read),0)
-FROM llm_usage
-WHERE ts >= now() - ($1 * interval '1 day')
-GROUP BY profile_name, day
-ORDER BY day`, days)
+	args := []any{days}
+	query := `
+SELECT COALESCE(u.profile_name,'') AS profile_name,
+       to_char(u.ts AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day,
+       COALESCE(SUM(u.input_tokens),0), COALESCE(SUM(u.output_tokens),0), COALESCE(SUM(u.cache_read),0)
+FROM llm_usage u`
+	where := `u.ts >= now() - ($1 * interval '1 day')`
+	if !scope.All {
+		conds, scopedArgs := scope.apply(nil, args)
+		args = scopedArgs
+		query += `
+JOIN tasks t ON t.id::text = u.task_id`
+		where = strings.Join(conds, " AND ") + " AND " + where
+	}
+	query += `
+WHERE ` + where + `
+GROUP BY u.profile_name, day
+ORDER BY day`
+	rows, err := d.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -222,9 +251,12 @@ ORDER BY day`, days)
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	archived, err := d.archivedTaskAggregates()
-	if err != nil {
-		return nil, err
+	var archived []taskArchiveAggregate
+	if scope.All {
+		archived, err = d.archivedTaskAggregates()
+		if err != nil {
+			return nil, err
+		}
 	}
 	cutoff := time.Now().UTC().AddDate(0, 0, -days).Format("2006-01-02")
 	byKey := make(map[string]ProfileDayUsage, len(out))

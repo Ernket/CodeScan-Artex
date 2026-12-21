@@ -274,7 +274,7 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 			"plan_heartbeat_seconds": map[string]any{"type": "integer", "description": "可选：planner 心跳触发间隔(秒)。距上轮规划结束/任务开始满该值且期间无触发 → 触发一轮规划(兜底死锁 + 唤醒去监督飞行中的 worker)。留空或 0 = 默认 600(10min)；"},
 			"seed_first_intent":      map[string]any{"type": "boolean", "description": "可选：对于简单任务可开启，创建时直接下发一条种子意图(内容=描述+目标)让 worker 免等首轮 planner 直接开跑测试；默认 false(走标准先规划再执行)。"},
 		}, "description", "goal"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
 				Description          string          `json:"description"`
 				Goal                 string          `json:"goal"`
@@ -297,9 +297,22 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 			if a.TimeoutSeconds < 0 {
 				a.TimeoutSeconds = 0
 			}
-			// 只读继承来源任务：数量上限 + 每个 id 有效/去重/存在，校验规则与 HTTP 建任务一致。
+			// 只读继承来源任务：数量上限 + 每个 id 有效/去重/存在 + 对当前运行任务的
+			// 所属账号校验来源任务可见性，口径与 HTTP 建任务一致。Agent 工具没有 HTTP
+			// 用户上下文，因此从 RunInfo.TaskID 反查当前任务及其创建者；无归属/会话型
+			// 运行无法判定可见性时对 source_task_ids 采取 fail-closed（空列表不受影响）。
 			if len(a.SourceTaskIDs) > db.MaxTaskSourceCount {
 				return actool.Errorf(fmt.Sprintf("关联任务最多选择 %d 个", db.MaxTaskSourceCount)), nil
+			}
+			var sourceActor *db.User
+			if len(a.SourceTaskIDs) > 0 {
+				if ri := agent.RunInfoFrom(ctx); ri.TaskID > 0 && s.m != nil && s.m.pg != nil {
+					if current, ok := s.m.Task(strconv.FormatInt(ri.TaskID, 10)); ok && current != nil && current.CreatedBy != nil {
+						if u, err := s.m.pg.Users().GetUserByID(*current.CreatedBy); err == nil {
+							sourceActor = u
+						}
+					}
+				}
 			}
 			sourceIDs := make([]int64, 0, len(a.SourceTaskIDs))
 			seenSources := map[int64]bool{}
@@ -308,7 +321,8 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 				if err != nil || id <= 0 || seenSources[id] {
 					return actool.Errorf("关联任务 id 无效或重复"), nil
 				}
-				if _, ok := s.m.Task(strconv.FormatInt(id, 10)); !ok {
+				sourceTask, ok := s.m.Task(strconv.FormatInt(id, 10))
+				if !ok || sourceTask == nil || sourceActor == nil || !s.taskAccessFor(sourceActor, sourceTask).View {
 					return actool.Errorf(fmt.Sprintf("关联任务 #%d 不存在", id)), nil
 				}
 				seenSources[id] = true

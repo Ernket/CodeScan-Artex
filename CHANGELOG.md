@@ -6,6 +6,23 @@
 
 ## [Unreleased]
 
+## [0.4.4] - 2026-12-21
+
+### 压缩包解压兼容性
+
+- **源码包与依赖包上传补齐 bzip2 / Zstandard 解压**：把技能包上传已有的纯 Go ZIP 兼容解压器抽成共用实现，源码包上传（含 GitHub / GitLab 导入与历史快照）及任务依赖包上传现在除 Store / Deflate 外，也支持 ZIP 内的 bzip2（method 12）与 Zstandard（method 20 / 93）。仍拒绝加密 ZIP 及 Deflate64 / LZMA / XZ / PPMd 等不支持的方法，并在解压前给出中文提示；原有体积、文件数、路径穿越与符号链接防护不变。
+
+### 对外 MCP 只读接入
+
+新增独立于审计 Agent 入站 MCP 的**只读数据服务**：`POST /mcp`，只实现 Streamable HTTP 的无状态 JSON 响应模式，`initialize` / `tools/list` / `tools/call` 一问一答，不需要 SSE 或会话保持。
+
+- **默认关闭、显式授权**：管理员的「功能 → MCP 接入」里打开「对外服务」开关；个人访问令牌可选有效期与「仅限指定项目」，明文只显示一次，库里只存 SHA-256 摘要
+- **不泄露令牌存在性**：未知、过期、吊销统一返回同一种错误，不能用错误差异探测令牌
+- **凭据边界**：只接受 `Authorization: Bearer <个人访问令牌>`；浏览器登录 JWT、Cookie 与查询参数令牌都不能用于 `/mcp`
+- **工具集**：`list_projects` / `get_project` / `search_findings` / `get_finding`，按令牌与账号权限交集过滤；搜索结果带接口权限画像与 AI 推演报文计数但不返回报文正文，详情返回明确标注「非证据」的推演报文
+- **受控词表**：新增接口权限五档（`public` / `registered_user` / `authenticated_user` / `admin` / `internal`）与问题类型词表；认不出的自由文本保留原文并归为 `unknown`，绝不把「没标清楚」当成「公开」
+- 接入步骤见仓库根目录的 [MCP只读接入说明.md](MCP只读接入说明.md)
+
 ## [0.4.2] - 2026-12-18
 
 ### 静态扫描线索（Semgrep）

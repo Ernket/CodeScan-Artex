@@ -35,7 +35,7 @@ func TestChatMentionParsing(t *testing.T) {
 	if _, err := parseChatMentions(msg.String()); err == nil {
 		t.Fatal("accepted more than 10 references")
 	}
-	if actual, err := composeChatMentionMessage(nil, "普通消息 user@example.com @漏洞"); err != nil || actual != "普通消息 user@example.com @漏洞" {
+	if actual, err := composeChatMentionMessage(nil, "普通消息 user@example.com @漏洞", db.FindingScope{All: true}); err != nil || actual != "普通消息 user@example.com @漏洞" {
 		t.Fatalf("plain chat changed: %s %v", actual, err)
 	}
 }
@@ -66,7 +66,7 @@ func TestChatMentionPagination(t *testing.T) {
 		if pageNum > 3 {
 			t.Fatal("pagination did not terminate")
 		}
-		page, err := pg.SearchChatMentionsPage(t.Context(), "", query, cursor)
+		page, err := pg.SearchChatMentionsPage(t.Context(), "", query, cursor, db.FindingScope{All: true})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -84,7 +84,7 @@ func TestChatMentionPagination(t *testing.T) {
 			if page.NextCursor == "" {
 				t.Fatal("missing next page")
 			}
-			if _, err := pg.SearchChatMentionsPage(t.Context(), "", "changed", page.NextCursor); !errors.Is(err, db.ErrInvalidChatMentionCursor) {
+			if _, err := pg.SearchChatMentionsPage(t.Context(), "", "changed", page.NextCursor, db.FindingScope{All: true}); !errors.Is(err, db.ErrInvalidChatMentionCursor) {
 				t.Fatalf("accepted stale cursor: %v", err)
 			}
 		}
@@ -96,11 +96,11 @@ func TestChatMentionPagination(t *testing.T) {
 	if len(seen) != 45 {
 		t.Fatalf("lost records: %d", len(seen))
 	}
-	page, err := pg.SearchChatMentionsPage(t.Context(), "finding", fmt.Sprint(fid), "")
+	page, err := pg.SearchChatMentionsPage(t.Context(), "finding", fmt.Sprint(fid), "", db.FindingScope{All: true})
 	if err != nil || len(page.Items) == 0 || page.Items[0].ID != fid {
 		t.Fatalf("exact id not first: %+v %v", page, err)
 	}
-	next, err := pg.SearchChatMentionsPage(t.Context(), "finding", fmt.Sprint(fid), page.NextCursor)
+	next, err := pg.SearchChatMentionsPage(t.Context(), "finding", fmt.Sprint(fid), page.NextCursor, db.FindingScope{All: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -158,6 +158,7 @@ func TestChatMentionWorkerReceivesServerDetails(t *testing.T) {
 		r := httptest.NewRequest("POST", "/", strings.NewReader(string(body)))
 		r.SetPathValue("id", task.ID)
 		r.SetPathValue("iid", fmt.Sprint(iid))
+		r = r.WithContext(context.WithValue(r.Context(), authCtxKey{}, &db.User{ID: 1, IsAdmin: true}))
 		w := httptest.NewRecorder()
 		s.sendWorkerMessage(w, r)
 		return w
@@ -250,15 +251,15 @@ func TestChatMentionCatalogAndContext(t *testing.T) {
 			}
 		}
 		fmt.Fprintf(&refs, "@[%s#%d 条目] ", label, id)
-		items, err := pg.SearchChatMentions(t.Context(), kind, fmt.Sprint(id))
+		items, err := pg.SearchChatMentions(t.Context(), kind, fmt.Sprint(id), db.FindingScope{All: true})
 		if err != nil || len(items) == 0 || items[0].ID != id || items[0].Kind != kind {
 			t.Fatalf("search %s: %+v %v", kind, items, err)
 		}
 		if kind == "ip" {
-			if _, err := composeChatMentionMessage(pg, fmt.Sprintf("@[应用#%d]", id)); err == nil {
+			if _, err := composeChatMentionMessage(pg, fmt.Sprintf("@[应用#%d]", id), db.FindingScope{All: true}); err == nil {
 				t.Fatal("accepted mismatched type")
 			}
-			if data, err := loadChatMention(pg, chatMentionRef{"asset", id, "资产"}); err != nil || data == nil {
+			if data, err := loadChatMention(pg, chatMentionRef{"asset", id, "资产"}, db.FindingScope{All: true}); err != nil || data == nil {
 				t.Fatalf("generic asset: %v", err)
 			}
 		}
@@ -266,7 +267,7 @@ func TestChatMentionCatalogAndContext(t *testing.T) {
 	if _, err := pg.Exec(`UPDATE findings SET report='完整报告内容',summary='最新摘要' WHERE id=$1`, fid); err != nil {
 		t.Fatal(err)
 	}
-	msg, err := composeChatMentionMessage(pg, refs.String())
+	msg, err := composeChatMentionMessage(pg, refs.String(), db.FindingScope{All: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -275,7 +276,7 @@ func TestChatMentionCatalogAndContext(t *testing.T) {
 			t.Errorf("context missing %s", want)
 		}
 	}
-	if _, err := composeChatMentionMessage(pg, "@[漏洞#9223372036854775807]"); err == nil {
+	if _, err := composeChatMentionMessage(pg, "@[漏洞#9223372036854775807]", db.FindingScope{All: true}); err == nil {
 		t.Fatal("accepted missing record")
 	}
 	for _, kind := range []string{"finding", "company", "asset", ""} {
@@ -294,7 +295,7 @@ func TestChatMentionCatalogAndContext(t *testing.T) {
 		}
 	}
 	// Wildcards are literal input; no whole-table match for a '%' query.
-	items, err := pg.SearchChatMentions(t.Context(), "company", "%")
+	items, err := pg.SearchChatMentions(t.Context(), "company", "%", db.FindingScope{All: true})
 	if err != nil || len(items) != 0 {
 		t.Fatalf("literal wildcard: %+v %v", items, err)
 	}

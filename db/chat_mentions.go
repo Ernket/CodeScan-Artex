@@ -40,16 +40,20 @@ func ValidChatMentionKind(kind string) bool {
 	return false
 }
 
-// SearchChatMentions searches the shared catalog, just like the asset/finding
-// pages. Values remain SQL parameters; %, _ and backslash are literal search text.
-func (d *DB) SearchChatMentions(ctx context.Context, kind, query string) ([]ChatMention, error) {
-	page, err := d.SearchChatMentionsPage(ctx, kind, query, "")
+// SearchChatMentions searches the catalog visible to the caller. Assets and
+// companies remain shared; findings are restricted by the caller's FindingScope
+// exactly like the findings list/detail pages. Values remain SQL parameters;
+// %, _ and backslash are literal search text.
+func (d *DB) SearchChatMentions(ctx context.Context, kind, query string, scope FindingScope) ([]ChatMention, error) {
+	page, err := d.SearchChatMentionsPage(ctx, kind, query, "", scope)
 	return page.Items, err
 }
 
 // SearchChatMentionsPage uses the last result's stable sort key rather than an
 // offset, so loading later pages does not repeatedly skip all earlier results.
-func (d *DB) SearchChatMentionsPage(ctx context.Context, kind, query, cursor string) (ChatMentionPage, error) {
+// scope is required: a zero FindingScope hides every finding (fail-closed)
+// while assets/companies keep their shared-read behavior.
+func (d *DB) SearchChatMentionsPage(ctx context.Context, kind, query, cursor string, scope FindingScope) (ChatMentionPage, error) {
 	page := ChatMentionPage{Items: make([]ChatMention, 0)}
 	if kind != "" && !ValidChatMentionKind(kind) {
 		return page, fmt.Errorf("不支持的引用类型")
@@ -66,14 +70,22 @@ func (d *DB) SearchChatMentionsPage(ctx context.Context, kind, query, cursor str
 		}
 	}
 	pattern := "%" + strings.NewReplacer(`\`, `\\`, "%", `\%`, "_", `\_`).Replace(query) + "%"
-	rows, err := d.QueryContext(ctx, `
+	args := []any{kind, query, pattern, after.ID, after.Kind, after.Exact}
+	scopeConds, args := scope.apply(nil, args)
+	scopeSQL := ""
+	if len(scopeConds) > 0 {
+		scopeSQL = " AND " + strings.Join(scopeConds, " AND ")
+	}
+	rows, err := d.QueryContext(ctx, fmt.Sprintf(`
 SELECT kind, id, left(label, 160), left(description, 240) FROM (
- (SELECT 'finding' AS kind, id, COALESCE(NULLIF(name,''), vulnclass) AS label,
-         concat_ws(' · ', severity, status, left(summary, 160)) AS description
-  FROM findings WHERE ($1='' OR $1='finding') AND
-    ($2='' OR id::text=$2 OR concat_ws(' ',name,vulnclass,summary) ILIKE $3)
-    AND ($4::bigint=0 OR (id::text=$2)<$6 OR ((id::text=$2)=$6 AND (id<$4 OR (id=$4 AND 'finding'>$5))))
-  ORDER BY (id::text=$2) DESC, id DESC LIMIT 21)
+ (SELECT 'finding' AS kind, f.id AS id, COALESCE(NULLIF(f.name,''), f.vulnclass) AS label,
+         concat_ws(' · ', f.severity, f.status, left(f.summary, 160)) AS description
+  FROM findings f
+  LEFT JOIN tasks t ON t.id = f.task_id
+  WHERE ($1='' OR $1='finding') AND
+    ($2='' OR f.id::text=$2 OR concat_ws(' ',f.name,f.vulnclass,f.summary) ILIKE $3)
+    AND ($4::bigint=0 OR (f.id::text=$2)<$6 OR ((f.id::text=$2)=$6 AND (f.id<$4 OR (f.id=$4 AND 'finding'>$5))))%s
+  ORDER BY (f.id::text=$2) DESC, f.id DESC LIMIT 21)
  UNION ALL
  (SELECT 'company', id, name, nkey FROM companies
   WHERE ($1='' OR $1='company') AND ($2='' OR id::text=$2 OR name ILIKE $3 OR nkey ILIKE $3)
@@ -88,7 +100,7 @@ SELECT kind, id, left(label, 160), left(description, 240) FROM (
     ($2='' OR id::text=$2 OR concat_ws(' ',domain,root_domain,ip,url,app_name,bundle_id,page_title,service_name,method) ILIKE $3)
     AND ($4::bigint=0 OR (id::text=$2)<$6 OR ((id::text=$2)=$6 AND (id<$4 OR (id=$4 AND type>$5))))
   ORDER BY (id::text=$2) DESC, id DESC LIMIT 21)
-) matches ORDER BY (id::text=$2) DESC, id DESC, kind LIMIT 21`, kind, query, pattern, after.ID, after.Kind, after.Exact)
+ ) matches ORDER BY (id::text=$2) DESC, id DESC, kind LIMIT 21`, scopeSQL), args...)
 	if err != nil {
 		return page, err
 	}

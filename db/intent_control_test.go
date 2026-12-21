@@ -78,7 +78,7 @@ func TestCancelIntentPreservesTokenMeteringWithoutDoubleCount(t *testing.T) {
 		t.Fatalf("claim: claimed=%v err=%v", claimed, err)
 	}
 
-	baselineDaily, err := d.TokenDailyAll(30)
+	baselineDaily, err := d.TokenDailyAll(30, FindingScope{All: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,7 +126,7 @@ func TestCancelIntentPreservesTokenMeteringWithoutDoubleCount(t *testing.T) {
 	i, o, r, w = values(30, 31, 32, 33)
 	appendUsage("usage", trailingDay, i, o, r, w)
 
-	beforeCancelDaily, err := d.TokenDailyAll(30)
+	beforeCancelDaily, err := d.TokenDailyAll(30, FindingScope{All: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,7 +150,7 @@ func TestCancelIntentPreservesTokenMeteringWithoutDoubleCount(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertTokenUsage(t, total, 60, 63, 66, 69)
-	afterCancelDaily, err := d.TokenDailyAll(30)
+	afterCancelDaily, err := d.TokenDailyAll(30, FindingScope{All: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,7 +186,7 @@ func TestCancelIntentPreservesTokenMeteringWithoutDoubleCount(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertTokenUsage(t, afterRetry, 60, 63, 66, 69)
-	afterRetryDaily, err := d.TokenDailyAll(30)
+	afterRetryDaily, err := d.TokenDailyAll(30, FindingScope{All: true})
 	if err != nil {
 		t.Fatal(err)
 	}

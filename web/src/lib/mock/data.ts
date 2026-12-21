@@ -3415,6 +3415,10 @@ export const settings: Settings = {
   noa_compaction: false,
   // 目标被标完成后的自动「拷打」轮数（0=关闭，1..5）。任务可用同名字段覆盖。
   interrogation_rounds: 1,
+  // 漏洞自动复核：默认开启、最多同时 3 个 Agent、覆盖全部严重等级。
+  finding_review_enabled: true,
+  finding_review_max_agents: 3,
+  finding_review_severities: ["critical", "high", "medium", "low"],
 };
 
 // ── LLM 轮询（故障转移）──────────────────────────────────────────────────────

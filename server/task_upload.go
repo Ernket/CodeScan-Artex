@@ -425,6 +425,7 @@ func extractZipArchiveOpts(src, dest string, opt extractOptions) (zipStats, erro
 	if maxFiles > 0 && len(zr.File) > maxFiles {
 		return stats, fmt.Errorf("%w（%d 个）", errTooManyFiles, maxFiles)
 	}
+	registerZipDecompressors(&zr.Reader)
 
 	// 先解到同级 raw/ 再整体改名：剥包裹目录只需要一次 rename，不必逐文件判断。
 	raw := dest + ".raw"
@@ -455,6 +456,10 @@ func extractZipArchiveOpts(src, dest string, opt extractOptions) (zipStats, erro
 		// 符号链接/设备文件一律跳过：源码审计不需要它们，解压出来只会有风险。
 		if f.Mode()&os.ModeSymlink != 0 || f.Mode()&os.ModeDevice != 0 || f.Mode()&os.ModeNamedPipe != 0 {
 			continue
+		}
+		if err := checkZipEntrySupported(f, f.Name); err != nil {
+			cleanupRaw()
+			return stats, err
 		}
 		target := filepath.Join(raw, filepath.FromSlash(rel))
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {

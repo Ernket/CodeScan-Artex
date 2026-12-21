@@ -83,6 +83,7 @@ export const sidebarItems: NavGroup[] = [
       { id: "chat", title: "对话", url: "/chat", icon: MessageSquare, requires: "can_chat" },
       { id: "tasks", title: "任务", url: "/function/tasks", icon: Target },
       { id: "findings", title: "发现", url: "/function/findings", icon: Bug },
+      { id: "mcp-access", title: "MCP 接入", url: "/function/mcp-access", icon: Plug },
       { id: "llm-records", title: "LLM 录制", url: "/function/llm-records", icon: Radio, adminOnly: true },
       { id: "assets", title: "测试资产", url: "/function/assets", icon: Network },
       { id: "sync", title: "资产同步", url: "/function/sync", icon: FolderSync, adminOnly: true },

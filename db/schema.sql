@@ -1665,6 +1665,76 @@ DROP TRIGGER IF EXISTS trg_task_dependencies_upd ON task_dependencies;
 CREATE TRIGGER trg_task_dependencies_upd BEFORE UPDATE ON task_dependencies
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 
+-- =====================================================================
+-- MCP 对外只读服务（独立于审计 Agent 的入站 MCP 客户端配置）
+--
+-- 1. findings.issue_types：可检索的问题类型标签，例如 access_control.idor /
+--    authentication.missing。由报告写入时生成，旧数据按同一规则补标；原始
+--    vulnclass 仍是模型自由文本，不直接作为分类统计依据。
+-- 2. endpoint_access_assessments：按任务保存的接口权限判断。assets.permission
+--    是全局可变字段，同一接口被多个任务复用时会被后来的标注覆盖，不能拿来回答
+--    “这个项目里的接口需要什么权限”。这里追加保存每次有来源的判断，不覆盖历史。
+--    state=ai_recorded 只表示模型登记过，不是已验证结论。
+-- 3. mcp_tokens：个人访问令牌，只存 SHA-256 哈希；mcp_token_projects 为空表示
+--    不额外限定项目，实际可见范围仍每次按账号当前部门/创建者权限计算。
+-- 4. mcp_audit_logs：工具调用审计，只存元数据，不存令牌、报告正文或证据。
+-- =====================================================================
+
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS issue_types TEXT[] NOT NULL DEFAULT '{}';
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS issue_types_origin TEXT NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS idx_findings_issue_types ON findings USING GIN(issue_types);
+
+CREATE TABLE IF NOT EXISTS endpoint_access_assessments (
+    id              BIGSERIAL PRIMARY KEY,
+    task_id         BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    asset_id        BIGINT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+    required_access TEXT NOT NULL,
+    raw_label       TEXT NOT NULL DEFAULT '',
+    origin          TEXT NOT NULL,
+    state           TEXT NOT NULL DEFAULT 'ai_recorded',
+    basis           TEXT NOT NULL DEFAULT '',
+    source_file     TEXT NOT NULL DEFAULT '',
+    source_line     INTEGER NOT NULL DEFAULT 0,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_endpoint_access_latest
+    ON endpoint_access_assessments(task_id, asset_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS mcp_tokens (
+    id           BIGSERIAL PRIMARY KEY,
+    user_id      BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name         TEXT NOT NULL,
+    token_prefix TEXT NOT NULL,
+    token_hash   TEXT NOT NULL UNIQUE,
+    expires_at   TIMESTAMPTZ NOT NULL,
+    revoked_at   TIMESTAMPTZ,
+    last_used_at TIMESTAMPTZ,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_mcp_tokens_user ON mcp_tokens(user_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS mcp_token_projects (
+    token_id BIGINT NOT NULL REFERENCES mcp_tokens(id) ON DELETE CASCADE,
+    task_id  BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    PRIMARY KEY (token_id, task_id)
+);
+CREATE INDEX IF NOT EXISTS idx_mcp_token_projects_task ON mcp_token_projects(task_id);
+
+CREATE TABLE IF NOT EXISTS mcp_audit_logs (
+    id           BIGSERIAL PRIMARY KEY,
+    token_id     BIGINT REFERENCES mcp_tokens(id) ON DELETE SET NULL,
+    user_id      BIGINT REFERENCES users(id) ON DELETE SET NULL,
+    tool         TEXT NOT NULL,
+    project_id   BIGINT,
+    success      BOOLEAN NOT NULL DEFAULT true,
+    error_code   TEXT NOT NULL DEFAULT '',
+    duration_ms  INTEGER NOT NULL DEFAULT 0,
+    result_count INTEGER NOT NULL DEFAULT 0,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_mcp_audit_token ON mcp_audit_logs(token_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_mcp_audit_user ON mcp_audit_logs(user_id, created_at DESC);
+
 
 -- ---------------------------------------------------------------------------
 -- 静态扫描（Semgrep 线索层，见 semgrep/README.md）

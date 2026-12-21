@@ -67,7 +67,8 @@ func (s *Server) guardTaskAccess(next http.Handler) http.Handler {
 				return
 			}
 		}
-		// 对话：访客不能发起/继续任何对话（任务内对话按该任务的写权限判定）。
+		// 对话：访客不能发起/继续任何对话，也不能新建/改名/删除/停止会话或发起旁问；
+		// 任务内对话带 ?task= 时按该任务的写权限判定（保留创建者对自己任务的写权限）。
 		if write && (r.URL.Path == "/api/chat" || r.URL.Path == "/api/conversations" ||
 			strings.HasPrefix(r.URL.Path, "/api/conversations/")) {
 			if tid := strings.TrimSpace(r.URL.Query().Get("task")); tid != "" {
@@ -88,15 +89,30 @@ func (s *Server) guardTaskAccess(next http.Handler) http.Handler {
 					writeErr(w, 404, "task not found")
 					return
 				}
-			} else if strings.HasSuffix(r.URL.Path, "/messages") || r.URL.Path == "/api/chat" {
-				if !s.permissionsFor(u).CanChat {
-					writeErr(w, 403, "只读权限：部门访客不能发起对话")
-					return
-				}
+			} else if !s.permissionsFor(u).CanChat {
+				writeErr(w, 403, "只读权限：部门访客不能发起、修改或控制对话")
+				return
 			}
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// requireChatCapability 是对话写操作的统一能力闸：管理员或至少一个部门的
+// owner 才能新建/修改/停止/删除会话、发消息或发起旁路提问；纯部门访客只读。
+// 路由层的 guardTaskAccess 已按路径拦截，这里在 handler 内再做一次兜底，
+// 避免以后新增会话写路由时只靠前缀判断而漏掉。
+func (s *Server) requireChatCapability(w http.ResponseWriter, r *http.Request) bool {
+	u := currentUser(r)
+	if u == nil {
+		writeErr(w, 401, "未授权")
+		return false
+	}
+	if !s.permissionsFor(u).CanChat {
+		writeErr(w, 403, "只读权限：部门访客不能发起、修改或控制对话")
+		return false
+	}
+	return true
 }
 
 // requireBatchTaskWrite 是批量接口的权限闸：批量暂停/分类/归档走的是

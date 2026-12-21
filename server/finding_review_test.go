@@ -475,10 +475,15 @@ func TestReviewRecorderTriggersOnlyOnNewFinding(t *testing.T) {
 	}
 }
 
-// TestReviewQueueIsSerial 队列必须一次只跑一条：并发起会话会把额度打穿，而失败的
-// 那批复核没法自动补。这里用 LLM 调用计数验证"最大同时在跑 1 条"。
+// TestReviewQueueIsSerial 显式把并发上限设为 1 时必须一次只跑一条（默认上限是 3，
+// 需要更高吞吐时由管理员调大，但绝不能越过配置值）。这里用 LLM 调用计数验证
+// "最大同时在跑 1 条"。
 func TestReviewQueueIsSerial(t *testing.T) {
 	s, fid := newReviewServer(t)
+	resetFindingReviewSettings(t, s)
+	if err := s.m.pg.SetSetting(settingFindingReviewMaxAgents, "1"); err != nil {
+		t.Fatal(err)
+	}
 	var inFlight, peak int
 	done := make(chan struct{}, 4)
 	setRetestProvider(s, retestProvider{complete: func(context.Context, llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {

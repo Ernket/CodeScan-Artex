@@ -3,6 +3,7 @@ package db
 import (
 	"database/sql"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -86,17 +87,27 @@ type GlobalActivity struct {
 	TaskDescription string `json:"task_description"`
 }
 
-// RecentActivity returns the newest activity rows across ALL tasks, newest first.
+// RecentActivity returns the newest activity rows across the tasks visible to
+// the caller, newest first. scope follows the same rule as the finding/task
+// scope: administrators see all tasks; other accounts only see tasks in their
+// departments or created by themselves. A zero scope matches no task.
+//
 // This is the opposite end of ActivityList's forward scan: ActivityList pages a
 // single exploration forward from sinceID (oldest first), which is correct for an
 // agent resuming a stream but wrong for a "recent events" feed — with sinceID=0 it
 // returns the OLDEST rows and the dashboard shows hour-old events forever.
-func (d *DB) RecentActivity(limit int) ([]GlobalActivity, error) {
+func (d *DB) RecentActivity(limit int, scope FindingScope) ([]GlobalActivity, error) {
 	if limit <= 0 {
 		limit = 30
 	}
 	if limit > 200 {
 		limit = 200
+	}
+	args := []any{limit}
+	scopeConds, args := scope.apply(nil, args)
+	where := "WHERE t.deleted_at IS NULL"
+	if len(scopeConds) > 0 {
+		where += " AND (" + strings.Join(scopeConds, " AND ") + ")"
 	}
 	rows, err := d.Query(`
 SELECT a.id, a.node_id, COALESCE(a.worker,''), COALESCE(a.kind,''), COALESCE(a.tool,''), COALESCE(a.tool_use_id,''),
@@ -105,9 +116,9 @@ SELECT a.id, a.node_id, COALESCE(a.worker,''), COALESCE(a.kind,''), COALESCE(a.t
        t.id, COALESCE(t.description,'')
 FROM activity a
 JOIN tasks t ON t.exploration_id = a.exploration_id
-WHERE t.deleted_at IS NULL
+`+where+`
 ORDER BY a.id DESC
-LIMIT $1`, limit)
+LIMIT $1`, args...)
 	if err != nil {
 		return nil, err
 	}

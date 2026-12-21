@@ -128,6 +128,7 @@ func (d *DB) AddFinding(taskID, nodeID int64, vulnclass, name, severity, summary
 	if assetIDs == nil {
 		aidsJSON = []byte("[]")
 	}
+	issueTypes, issueOrigin := ResolveFindingIssueTypes(nil, vulnclass, name, summary)
 	var tid, nid *int64
 	if taskID > 0 {
 		tid = &taskID
@@ -138,9 +139,9 @@ func (d *DB) AddFinding(taskID, nodeID int64, vulnclass, name, severity, summary
 	var id int64
 	severity, severityRaw := NormalizeSeverity(severity)
 	err := d.QueryRow(
-		`INSERT INTO findings (task_id, node_id, vulnclass, name, severity, severity_raw, summary, evidence, worker, asset_ids)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id`,
-		tid, nid, vulnclass, name, severity, severityRaw, summary, evidence, worker, string(aidsJSON),
+		`INSERT INTO findings (task_id, node_id, vulnclass, name, severity, severity_raw, summary, evidence, worker, asset_ids, issue_types, issue_types_origin)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::text[], $12) RETURNING id`,
+		tid, nid, vulnclass, name, severity, severityRaw, summary, evidence, worker, string(aidsJSON), issueTypes, issueOrigin,
 	).Scan(&id)
 	return id, err
 }
@@ -994,12 +995,20 @@ func (d *DB) SetFindingSeverity(id int64, severity string) (int64, error) {
 // SetFindingName updates one finding's 漏洞名称 (+ node payload sync). Empty name is
 // allowed — the frontend falls back to the vuln class for display.
 func (d *DB) SetFindingName(id int64, name string) (int64, error) {
-	return d.setFindingCol(id, "name", "name", name)
+	n, err := d.setFindingCol(id, "name", "name", name)
+	if err == nil && n > 0 {
+		err = d.refreshFindingIssueTypes(id, IssueOriginRechecked)
+	}
+	return n, err
 }
 
 // SetFindingVulnClass updates one finding's 漏洞类别 (+ node payload sync).
 func (d *DB) SetFindingVulnClass(id int64, vulnclass string) (int64, error) {
-	return d.setFindingCol(id, "vulnclass", "vulnclass", vulnclass)
+	n, err := d.setFindingCol(id, "vulnclass", "vulnclass", vulnclass)
+	if err == nil && n > 0 {
+		err = d.refreshFindingIssueTypes(id, IssueOriginRechecked)
+	}
+	return n, err
 }
 
 // FindingMeta is the standalone-row data (id, triage state, anchored assets) the

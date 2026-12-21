@@ -331,6 +331,9 @@ type RecordFindingInput struct {
 	TaskID, ExplorationID, IntentID                      int64
 	VulnClass, Name, Severity, Summary, Evidence, Worker string
 	AssetIDs                                             []int64
+	// IssueTypes 是审计模型可选提供的受控问题类型（见 issue_types.go）。缺失或
+	// 不合法时按标题/原始类别/摘要做确定性补标；显式提供的合法标签优先。
+	IssueTypes []string
 	// DedupeKey 是可选的幂等键（由调用方按"漏洞类别 + 证据"算好）。非空时同一任务内
 	// 同键只保留一条漏洞：重复上报返回已有记录（RecordedFinding.Deduped=true），
 	// 并把这次带来的新资产锚点补并进去。
@@ -376,6 +379,8 @@ func RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput, pre
 	// 列表排序把未知值当 0（见 findings.go 的 ORDER BY CASE），不收敛就等于让乱填的
 	// 高危漏洞沉到报告末尾。原始值留在 severity_raw 里备查。
 	in.Severity, in.SeverityRaw = NormalizeSeverity(in.Severity)
+	issueTypes, issueOrigin := ResolveFindingIssueTypes(in.IssueTypes, in.VulnClass, in.Name, in.Summary)
+	in.IssueTypes = issueTypes
 	// 幂等：同一任务 + 同一 DedupeKey 只留一条漏洞。重复上报不新建节点、不再发推送，
 	// 但会把这次带来的新资产锚点补并进去（同一缺陷在更多接口可达时，覆盖面不会因为
 	// 被判定为重复而缩小）。
@@ -392,7 +397,7 @@ func RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput, pre
 			return existing, nil
 		}
 	}
-	fields := map[string]any{"vulnclass": in.VulnClass, "name": in.Name, "severity": in.Severity, "summary": in.Summary, "evidence": map[string]any{"by": in.Worker, "poc": in.Evidence}}
+	fields := map[string]any{"vulnclass": in.VulnClass, "name": in.Name, "severity": in.Severity, "summary": in.Summary, "evidence": map[string]any{"by": in.Worker, "poc": in.Evidence}, "issue_types": issueTypes, "issue_types_origin": issueOrigin}
 	var impactJSON any
 	if in.HistoryImpact != nil {
 		fields["history_impact"] = in.HistoryImpact
@@ -423,8 +428,8 @@ VALUES($1,'finding',$2,9,'confirmed',$3) RETURNING id`, in.ExplorationID, string
 		assets = []int64{}
 	}
 	raw, _ := json.Marshal(assets)
-	if err := tx.QueryRow(`INSERT INTO findings(task_id,node_id,vulnclass,name,severity,severity_raw,summary,evidence,worker,asset_ids,dedupe_key,history_impact)
-VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,$10,NULLIF($11,''),$12) RETURNING id`, in.TaskID, out.NodeID, in.VulnClass, in.Name, in.Severity, in.SeverityRaw, in.Summary, in.Evidence, in.Worker, string(raw), strings.TrimSpace(in.DedupeKey), impactJSON).Scan(&out.FindingID); err != nil {
+	if err := tx.QueryRow(`INSERT INTO findings(task_id,node_id,vulnclass,name,severity,severity_raw,summary,evidence,worker,asset_ids,dedupe_key,history_impact,issue_types,issue_types_origin)
+VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,$10,NULLIF($11,''),$12,$13::text[],$14) RETURNING id`, in.TaskID, out.NodeID, in.VulnClass, in.Name, in.Severity, in.SeverityRaw, in.Summary, in.Evidence, in.Worker, string(raw), strings.TrimSpace(in.DedupeKey), impactJSON, issueTypes, issueOrigin).Scan(&out.FindingID); err != nil {
 		// 并发下同一键会撞唯一索引（idx_findings_dedupe）。整个事务（含刚建的节点）随之
 		// 回滚，不留半条记录；调用方拿到明确原因，可用 list_findings 确认已有那条。
 		if strings.Contains(err.Error(), "idx_findings_dedupe") {

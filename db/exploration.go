@@ -128,7 +128,7 @@ type SessionTokenUsage struct {
 	CacheWriteTokens int    `json:"cache_write_tokens"`
 }
 
-// DailyTokenBucket is one day's global token aggregate across all tasks.
+// DailyTokenBucket is one day's token aggregate across the tasks visible to the caller.
 type DailyTokenBucket struct {
 	Day             string `json:"day"` // "YYYY-MM-DD"
 	InputTokens     int    `json:"input_tokens"`
@@ -137,22 +137,31 @@ type DailyTokenBucket struct {
 }
 
 // TokenDailyAll aggregates token consumption by calendar day (UTC) for the
-// past `days` days across all explorations. Only kind='result' rows carry token
-// counts (the terminal per-run summary), so there is no double-counting.
-func (d *DB) TokenDailyAll(days int) ([]DailyTokenBucket, error) {
+// past `days` days across the explorations visible under scope. Administrators
+// see every task; other accounts only see tasks in their departments or created
+// by themselves (zero scope matches nothing). Only kind='result' rows carry
+// token counts (the terminal per-run summary), so there is no double-counting.
+func (d *DB) TokenDailyAll(days int, scope FindingScope) ([]DailyTokenBucket, error) {
 	if days <= 0 {
 		days = 30
 	}
+	args := []any{days}
+	scopeConds, args := scope.apply(nil, args)
+	scopeSQL := ""
+	if len(scopeConds) > 0 {
+		scopeSQL = " AND (" + strings.Join(scopeConds, " AND ") + ")"
+	}
 	rows, err := d.Query(`
-		SELECT TO_CHAR(DATE_TRUNC('day', created_at AT TIME ZONE 'UTC'), 'YYYY-MM-DD') AS day,
-		       COALESCE(SUM(input_tokens), 0),
-		       COALESCE(SUM(output_tokens), 0),
-		       COALESCE(SUM(cache_read_tokens), 0)
-		FROM activity
-		WHERE kind = 'result'
-		  AND created_at >= NOW() - ($1 * INTERVAL '1 day')
+		SELECT TO_CHAR(DATE_TRUNC('day', a.created_at AT TIME ZONE 'UTC'), 'YYYY-MM-DD') AS day,
+		       COALESCE(SUM(a.input_tokens), 0),
+		       COALESCE(SUM(a.output_tokens), 0),
+		       COALESCE(SUM(a.cache_read_tokens), 0)
+		FROM activity a
+		JOIN tasks t ON t.exploration_id = a.exploration_id
+		WHERE a.kind = 'result'
+		  AND a.created_at >= NOW() - ($1 * INTERVAL '1 day')`+scopeSQL+`
 		GROUP BY day
-		ORDER BY day`, days)
+		ORDER BY day`, args...)
 	if err != nil {
 		return nil, err
 	}
