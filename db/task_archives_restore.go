@@ -138,6 +138,14 @@ WHERE relation.source_task_id=$1 LIMIT 1`, taskID).Scan(&dependent)
 	if _, err := tx.Exec(`DELETE FROM findings WHERE task_id=$1`, taskID); err != nil {
 		return err
 	}
+	// task_versions are task-owned metadata for uploaded source snapshots (the
+	// version files themselves move with the task directory into the package).
+	// findings were deleted first, so their fixed_version_id references are gone;
+	// finding_retests were cascaded with findings. Restore recreates this table
+	// before findings so fixed@version annotations survive archive/restore.
+	if _, err := tx.Exec(`DELETE FROM task_versions WHERE task_id=$1`, taskID); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(`DELETE FROM endpoint_access_assessments WHERE task_id=$1`, taskID); err != nil {
 		return err
 	}
@@ -334,6 +342,13 @@ FROM task_archives a WHERE a.id=$1 AND a.task_id=s.task_id AND a.aggregate_stats
 	if err != nil {
 		return nil, err
 	}
+	// A conversation may have been deleted while the task was archived. The
+	// retest history must survive that, so detach the optional conversation link
+	// instead of failing the foreign key on restore.
+	remappedTables["finding_retests"], err = normalizeArchivedFindingRetests(tx, remappedTables["finding_retests"])
+	if err != nil {
+		return nil, err
+	}
 	// Insert graph rows in foreign-key order. The archived stub has no graph rows,
 	// so an ID conflict signals external corruption and must stop the restore.
 	for _, table := range []string{"exploration_nodes", "exploration_edges", "exploration_anchors", "task_constraints", "activity"} {
@@ -362,9 +377,22 @@ FROM task_archives a WHERE a.id=$1 AND a.task_id=s.task_id AND a.aggregate_stats
 		warnings = append(warnings, warning...)
 	}
 	for _, table := range []string{"task_asset_links", "findings", "endpoint_access_assessments"} {
+		if table == "findings" {
+			// Version rows must exist before findings.fixed_version_id is restored.
+			// v1..v3 archives predate the table: absent/nil raw means nothing to restore.
+			if err := insertArchiveRows(tx, "task_versions", remappedTables["task_versions"]); err != nil {
+				return nil, fmt.Errorf("restore task_versions: %w", err)
+			}
+		}
 		if err := insertArchiveRows(tx, table, remappedTables[table]); err != nil {
 			return nil, fmt.Errorf("restore %s: %w", table, err)
 		}
+	}
+	// finding_retests references findings, task_versions and conversations; all
+	// three are present at this point. Older archives without this table are a
+	// no-op through insertArchiveRows.
+	if err := insertArchiveRows(tx, "finding_retests", remappedTables["finding_retests"]); err != nil {
+		return nil, fmt.Errorf("restore finding_retests: %w", err)
 	}
 	if err := restoreFindingTrafficTx(tx, snapshot); err != nil {
 		return nil, fmt.Errorf("restore finding traffic: %w", err)
@@ -455,6 +483,46 @@ func rowExists(tx *sql.Tx, table string, id int64) bool {
 	return exists
 }
 
+func normalizeArchivedFindingRetests(tx *sql.Tx, raw json.RawMessage) (json.RawMessage, error) {
+	if len(raw) == 0 {
+		return raw, nil
+	}
+	rows, err := decodeArchiveRows(raw)
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return raw, nil
+	}
+	for _, row := range rows {
+		// A retest in flight when the task was archived has no runner after a
+		// restore. Seal it as stopped instead of resurrecting a zombie running row
+		// that would block both new reviews and target-version deletion.
+		if status, _ := row["status"].(string); status == "pending" || status == "running" {
+			row["status"] = "stopped"
+			row["error"] = "任务归档时复核尚未完成，恢复后已停止，请重新发起复核"
+			row["finished_at"] = time.Now().UTC().Format(time.RFC3339Nano)
+		}
+		value, present := row["conversation_id"]
+		if !present || value == nil {
+			continue
+		}
+		id, ok := jsonInt64(value)
+		if !ok || id <= 0 {
+			row["conversation_id"] = nil
+			continue
+		}
+		var exists bool
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM conversations WHERE id=$1)`, id).Scan(&exists); err != nil {
+			return nil, err
+		}
+		if !exists {
+			row["conversation_id"] = nil
+		}
+	}
+	return json.Marshal(rows)
+}
+
 func insertArchiveRows(tx *sql.Tx, table string, raw json.RawMessage) error {
 	// json_populate_recordset inserts NULL for absent columns, bypassing SQL
 	// defaults. Preserve compatibility with v3 archives predating side memory.
@@ -481,6 +549,8 @@ func insertArchiveRows(tx *sql.Tx, table string, raw json.RawMessage) error {
 	allowed := map[string]bool{
 		"exploration_nodes": true, "exploration_edges": true, "exploration_anchors": true,
 		"task_constraints": true, "activity": true, "task_asset_links": true, "findings": true,
+		"task_versions":               true,
+		"finding_retests":             true,
 		"endpoint_access_assessments": true,
 		"llm_records":                 true, "llm_usage": true, "skill_usage": true, "tool_usage": true,
 		"side_question_sessions": true, "side_question_requests": true,

@@ -10,6 +10,7 @@ import (
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/internal/greptool"
 	"github.com/Autumn-27/artex/internal/sourcehistory"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/llm"
@@ -232,8 +233,8 @@ func interrogatorSystem(req InterrogationRequest) string {
 
 // readOnlyFileTools 是拷打能用的本地文件工具：只有读，没有 Write/Edit/MultiEdit。
 // 拷打者一旦能写文件，就会开始"帮你修"，而它的职责是只验收。
-func readOnlyFileTools() []actool.CoreTool {
-	return []actool.CoreTool{actool.NewRead(), actool.NewLS(), actool.NewGlob(), actool.NewGrep()}
+func readOnlyFileTools(allowedRoots ...string) []actool.CoreTool {
+	return []actool.CoreTool{actool.NewRead(), actool.NewLS(), actool.NewGlob(), greptool.New(allowedRoots...)}
 }
 
 // Interrogate 跑一轮拷打。emit 收到每一步（思考/工具/结论），以 worker="interrogator"
@@ -259,7 +260,9 @@ func (x *Interrogator) Interrogate(ctx context.Context, taskID int64, as *db.Ass
 	if origin, _ := ts.OriginFactID(); origin > 0 {
 		tsx.SetOwnerNode(origin)
 	}
-	base := append(tsx.InterrogatorTools(), readOnlyFileTools()...)
+	// 本任务的工作目录 <workDir>/tasks/<taskID>，先建好；Grep 只能搜索这里。
+	taskDir := ensureRunDir(x.workDir, taskID, 0)
+	base := append(tsx.InterrogatorTools(), readOnlyFileTools(taskDir)...)
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts)})
 	historyMode := tsx.prepareSourceHistory(x.workDir)
 	historyGuidance := interrogatorHistoryGuidance(historyMode, tsx.historyTaskDir)
@@ -267,7 +270,6 @@ func (x *Interrogator) Interrogate(ctx context.Context, taskID int64, as *db.Ass
 	tools, def, cleanup := AugmentTools(ctx, db.InterrogatorAgentKey, base)
 	defer cleanup()
 
-	taskDir := ensureRunDir(x.workDir, taskID, 0)
 	ctx = intercept.WithReviewContext(ctx, taskDir, intercept.ReviewBackground{})
 	sysBody := interrogatorSystem(req)
 	sysBody += historyGuidance

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -100,5 +101,22 @@ func TestIsCodeAuditDenied(t *testing.T) {
 		if isCodeAuditDenied(n) {
 			t.Fatalf("%q 不应被判为禁止工具", n)
 		}
+	}
+}
+
+func TestRetesterBaseToolsAreReadOnly(t *testing.T) {
+	got := toolNames(chatBaseTools(db.FindingRetestAgentKey))
+	for _, want := range []string{"Read", "LS", "Glob", "Grep"} {
+		if !containsName(got, want) {
+			t.Fatalf("复核 Agent 缺少只读工具 %q（实际: %v）", want, got)
+		}
+	}
+	for _, forbidden := range []string{"Write", "Edit", "MultiEdit"} {
+		if containsName(got, forbidden) {
+			t.Fatalf("复核 Agent 不应拿到文件写工具 %q（实际: %v）", forbidden, got)
+		}
+	}
+	if other := toolNames(chatBaseTools("worker")); !containsName(other, "Write") {
+		t.Fatalf("普通代码审计 Agent 的文件工具集不应受影响: %v", other)
 	}
 }

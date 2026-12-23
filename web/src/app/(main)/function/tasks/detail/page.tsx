@@ -71,6 +71,7 @@ import { READ_ONLY_TITLE, writeTitle } from "./_tabs/read-only";
 import { ReportTab } from "./_tabs/report-tab";
 import { RetestsTab } from "./_tabs/retests-tab";
 import { SessionsTab } from "./_tabs/sessions-tab";
+import { VersionsTab } from "./_tabs/versions-tab";
 
 // 归属部门下拉里「不指定」的哨兵值：Radix Select 的 value 只能是字符串，
 // 而 api.setTaskDepartment(id, null) 才是移出部门的语义。
@@ -83,6 +84,7 @@ const FOLLOW_SYSTEM = "__follow__";
 const TABS = [
   { value: "sessions", label: "会话" },
   { value: "overview", label: "总览" },
+  { value: "versions", label: "版本" },
   { value: "graph", label: "探索链路" },
   { value: "broadcast", label: "播报板" },
   { value: "dreamer", label: "Dreamer" },
@@ -800,6 +802,9 @@ function TaskDetailInner() {
         </TabsContent>
         <TabsContent value="overview" className="mt-0">
           <OverviewTab taskId={id} canWrite={canWrite} />
+        </TabsContent>
+        <TabsContent value="versions" className="mt-0">
+          <VersionsTab key={`${id}-versions`} taskId={id} canWrite={canWrite} />
         </TabsContent>
         <TabsContent value="graph" className="mt-0">
           <GraphTab taskId={id} />

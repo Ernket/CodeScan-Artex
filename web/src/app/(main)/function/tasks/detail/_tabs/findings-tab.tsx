@@ -14,7 +14,7 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger } from "@/components/ui/select";
 import { api } from "@/lib/api";
 import { useStoredSortPreference } from "@/lib/sort-preference";
-import { statusMeta } from "@/lib/status";
+import { fixedVersionSuffix, statusMeta } from "@/lib/status";
 import type { Finding, FindingStatus } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -99,10 +99,20 @@ function Row({
           <Select value={f.status} onValueChange={(v) => onStatus(f, v as FindingStatus)}>
             <SelectTrigger
               size="sm"
-              className="h-7 w-28 shrink-0 border-none px-1 shadow-none focus-visible:ring-0"
+              className="h-auto min-h-7 w-32 shrink-0 border-none px-1 py-1 shadow-none focus-visible:ring-0"
               title={writeTitle(canWrite, "修改漏洞状态")}
             >
-              <StatusBadge domain="finding" value={f.status} dot />
+              <span className="flex min-w-0 flex-col items-start gap-0.5">
+                <StatusBadge domain="finding" value={f.status} dot />
+                {fixedVersionSuffix(f) ? (
+                  <span
+                    className="max-w-full truncate text-[10px] leading-none font-medium text-emerald-700 dark:text-emerald-400"
+                    title={`已修复于${fixedVersionSuffix(f)}`}
+                  >
+                    {fixedVersionSuffix(f)}
+                  </span>
+                ) : null}
+              </span>
             </SelectTrigger>
             <SelectContent position="popper" align="end">
               <SelectGroup>
@@ -115,7 +125,17 @@ function Row({
             </SelectContent>
           </Select>
         ) : (
-          <StatusBadge domain="finding" value={f.status} dot />
+          <span className="flex min-w-0 flex-col items-start gap-0.5">
+            <StatusBadge domain="finding" value={f.status} dot />
+            {fixedVersionSuffix(f) ? (
+              <span
+                className="max-w-full truncate text-[10px] leading-none font-medium text-emerald-700 dark:text-emerald-400"
+                title={`已修复于${fixedVersionSuffix(f)}`}
+              >
+                {fixedVersionSuffix(f)}
+              </span>
+            ) : null}
+          </span>
         )}
         <span className="hidden shrink-0 text-xs text-muted-foreground md:block">
           {new Date(f.ts).toLocaleString("zh-CN")}
@@ -181,7 +201,18 @@ export function FindingsTab({ taskId, canWrite = true, range = false, notStarted
       if (!canWrite) return;
       if (f.inherited || !f.finding_id || next === f.status) return;
       const prev = f.status;
-      setFindings((cur) => cur.map((x) => (x.id === f.id ? { ...x, status: next } : x)));
+      setFindings((cur) =>
+        cur.map((x) =>
+          x.id === f.id
+            ? {
+                ...x,
+                status: next,
+                fixed_version_label: next === "fixed" ? x.fixed_version_label : "",
+                fixed_version_id: next === "fixed" ? x.fixed_version_id : undefined,
+              }
+            : x,
+        ),
+      );
       try {
         await api.setFindingStatus(f.finding_id, next);
         toast.success(`已标记为「${statusMeta("finding", next).label}」`);
@@ -229,7 +260,7 @@ export function FindingsTab({ taskId, canWrite = true, range = false, notStarted
                 <div className="flex min-w-0 flex-wrap items-center gap-2">
                   <StatusBadge domain="severity" value={finding.severity} />
                   <h3 className="text-sm font-medium">{findingLabel(finding)}</h3>
-                  <StatusBadge domain="finding" value={finding.status} />
+                  <StatusBadge domain="finding" value={finding.status} suffix={fixedVersionSuffix(finding)} />
                 </div>
                 {finding.finding_id && (
                   <Link

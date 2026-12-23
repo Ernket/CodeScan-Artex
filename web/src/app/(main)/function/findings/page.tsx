@@ -604,7 +604,18 @@ export default function FindingsPage() {
     async (f: Finding, next: FindingStatus) => {
       if (!f.finding_id || next === f.status) return;
       const prev = f.status;
-      setFindings((cur) => cur.map((x) => (isSameFinding(x, f) ? { ...x, status: next } : x)));
+      setFindings((cur) =>
+        cur.map((x) =>
+          isSameFinding(x, f)
+            ? {
+                ...x,
+                status: next,
+                fixed_version_label: next === "fixed" ? x.fixed_version_label : "",
+                fixed_version_id: next === "fixed" ? x.fixed_version_id : undefined,
+              }
+            : x,
+        ),
+      );
       try {
         await api.setFindingStatus(f.finding_id, next);
         toast.success(`已标记为「${statusMeta("finding", next).label}」`);
@@ -1132,6 +1143,7 @@ export default function FindingsPage() {
         <FindingRetestDialog
           key={retestFinding.finding_id}
           findingId={retestFinding.finding_id}
+          taskId={retestFinding.task_id}
           findingName={retestFinding.name || retestFinding.vulnclass || retestFinding.summary}
           onStarted={(retest) => {
             const findingId = retestFinding.finding_id;

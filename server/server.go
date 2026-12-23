@@ -37,7 +37,7 @@ import (
 // startup (which in turn gets it from -ldflags "-X main.version=<tag>").
 // Defaults to the current release so a plain `go build` still reports a
 // comparable version. Exposed to the frontend via GET /api/health.
-var BuildVersion = "0.4.4"
+var BuildVersion = "0.4.6"
 
 // Server exposes the ARTEX backend over a JSON HTTP API for the shadcn/ui
 // frontend.
@@ -278,6 +278,18 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		}
 		if err := s.migrateRetesterPromptPackets(); err != nil {
 			log.Printf("[retester] 报文修订提示词迁移: %v", err)
+		}
+		if err := s.migrateRetesterPromptVersions(); err != nil {
+			log.Printf("[retester] 版本修复核验提示词迁移: %v", err)
+		}
+		if err := s.migrateRetesterPromptDiffPagination(); err != nil {
+			log.Printf("[retester] 版本差异分页提示词迁移: %v", err)
+		}
+		if err := s.migrateRetesterVersionTools(); err != nil {
+			log.Printf("[retester] 版本修复核验工具迁移: %v", err)
+		}
+		if err := s.migrateVersionDiffPaginationTool(); err != nil {
+			log.Printf("[retester] 版本差异分页工具迁移: %v", err)
 		}
 		// 自动黑盒复核 Agent（finding_reviewer）：agent 行 + 提示词 + 工具绑定 + pua skill。
 		// 必须在 seedOrchestrationTools 之后：它依赖 tools 行已存在才能追加绑定。
@@ -781,6 +793,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/task-uploads/{id}/confirm", s.confirmTaskUpload)
 	mux.HandleFunc("DELETE /api/tasks/uploads/{id}", s.deleteTaskUpload)
 	mux.HandleFunc("POST /api/tasks/{id}/start", s.startTask)
+	// 任务级多源码版本：上传新版本 / 查看版本库 / 删除候选版本释放空间。
+	// 基线（原上传源码）只读且不可删除；版本只用于漏洞复核时显式选择的修复核验。
+	mux.HandleFunc("GET /api/tasks/{id}/versions", s.listTaskVersions)
+	mux.HandleFunc("POST /api/tasks/{id}/versions", s.uploadTaskVersion)
+	mux.HandleFunc("DELETE /api/tasks/{id}/versions/{versionID}", s.deleteTaskVersion)
 	mux.HandleFunc("POST /api/tasks/{id}/department", s.requireAdmin(s.setTaskDepartment))
 	mux.HandleFunc("GET /api/task-categories", s.pgListTaskCategories)
 	mux.HandleFunc("POST /api/task-categories", s.pgCreateTaskCategory)

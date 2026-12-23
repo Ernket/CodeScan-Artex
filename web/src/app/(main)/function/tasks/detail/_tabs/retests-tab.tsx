@@ -15,6 +15,7 @@ import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/u
 import { Separator } from "@/components/ui/separator";
 import { Skeleton } from "@/components/ui/skeleton";
 import { api } from "@/lib/api";
+import { fixedVersionSuffix } from "@/lib/status";
 import type { Finding, FindingsPage } from "@/lib/types";
 
 const PAGE_SIZE = 20;
@@ -101,7 +102,7 @@ export function RetestsTab({ taskId }: { taskId: string }) {
                   <span className="line-clamp-2 break-words">{findingLabel(finding)}</span>
                   <span className="flex flex-wrap items-center gap-2">
                     <StatusBadge domain="severity" value={finding.severity} dot />
-                    <StatusBadge domain="finding" value={finding.status} dot />
+                    <StatusBadge domain="finding" value={finding.status} dot suffix={fixedVersionSuffix(finding)} />
                   </span>
                 </Button>
               </React.Fragment>
@@ -157,6 +158,7 @@ export function RetestsTab({ taskId }: { taskId: string }) {
             <FindingRetestPanel
               key={selected.id}
               findingId={selected.finding_id || selected.id}
+              taskId={taskId}
               findingName={findingLabel(selected)}
               onCompleted={refresh}
             />

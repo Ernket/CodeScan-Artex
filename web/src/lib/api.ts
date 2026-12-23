@@ -120,6 +120,8 @@ import type {
   DepartmentMembershipInput,
   Permissions,
   TaskUpload,
+  TaskVersion,
+  TaskVersionList,
   GithubHistoryCommitPage,
   GithubHistoryRangePreview,
   HistoryWindow,
@@ -324,6 +326,76 @@ export const api = {
   tasks: () =>
     get<{ tasks: Task[]; active: string }>("/tasks").then((r) => ({ tasks: arr(r.tasks), active: r.active ?? "" })),
   task: (id: string) => get<Task>(`/tasks/${encodeURIComponent(id)}`),
+  // 任务级源码版本：原始版本为受保护基线，versions 为用户上传的候选版本。
+  taskVersions: (taskId: string) =>
+    get<TaskVersionList>(`/tasks/${encodeURIComponent(taskId)}/versions`).then((r) => ({
+      baseline: r.baseline,
+      versions: arr(r.versions),
+    })),
+  // 上传新版本源码包（multipart：label + file）。用 XHR 取得真实上传进度；后端只解压、
+  // 计算摘要并登记版本，不覆盖原基线，也不自动全量扫描。
+  uploadTaskVersion: async (
+    taskId: string,
+    label: string,
+    file: File,
+    onProgress?: (percent: number) => void,
+  ): Promise<{ version: TaskVersion }> => {
+    if (MOCK) {
+      return {
+        version: {
+          id: "ver_mock0000000000",
+          label,
+          digest: "mock",
+          uploaded_filename: file.name,
+          file_count: 1,
+          size_bytes: file.size,
+          uploaded_by_name: "mock",
+          created_at: new Date().toISOString(),
+          source_purged: false,
+          in_use: false,
+          source_available: true,
+        },
+      };
+    }
+    return new Promise((resolve, reject) => {
+      const fd = new FormData();
+      fd.append("label", label);
+      fd.append("file", file);
+      const token = getToken();
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", `/api/tasks/${encodeURIComponent(taskId)}/versions`);
+      if (token) xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+      xhr.upload.onprogress = (e) => {
+        if (e.lengthComputable && onProgress) onProgress(Math.round((e.loaded / e.total) * 100));
+      };
+      xhr.onload = () => {
+        let body: Record<string, unknown> = {};
+        try {
+          body = JSON.parse(xhr.responseText || "{}");
+        } catch {
+          body = {};
+        }
+        if (xhr.status >= 200 && xhr.status < 300) {
+          resolve(body as unknown as { version: TaskVersion });
+          return;
+        }
+        if (xhr.status === 401) {
+          localStorage.removeItem("artex_token");
+          document.cookie = "artex_token=; path=/; max-age=0";
+          window.location.href = "/login";
+          reject(new Error("未授权"));
+          return;
+        }
+        reject(new Error(typeof body.error === "string" && body.error ? body.error : `上传失败(${xhr.status})`));
+      };
+      xhr.onerror = () => reject(new Error("上传失败：网络错误"));
+      xhr.send(fd);
+    });
+  },
+  deleteTaskVersion: (taskId: string, versionId: string) =>
+    del<{ deleted: string; label: string; released_bytes: number }>(
+      `/tasks/${encodeURIComponent(taskId)}/versions/${encodeURIComponent(versionId)}`,
+    ),
   // uploadTaskSource 上传源码压缩包：后端自动解压到 staging 目录，返回 upload_id。
   // 创建任务时带上 upload_id，后端把源码搬进该任务目录（data/tasks/<id>/source）。
   uploadTaskSource: async (file: File, onProgress?: (percent: number) => void): Promise<TaskUpload> => {
@@ -986,10 +1058,12 @@ export const api = {
     get<{ retests: ActiveFindingRetest[] }>("/exploration/findings/retests/active").then((r) => arr(r.retests)),
   taskFindingRetests: (taskId: string) =>
     get<{ retests: TaskFindingRetest[] }>(`/tasks/${encodeURIComponent(taskId)}/retests`).then((r) => arr(r.retests)),
-  startFindingRetest: (id: string, notes: string) =>
-    post<{ retest: FindingRetest; created: boolean }>(`/exploration/findings/${encodeURIComponent(id)}/retests`, {
-      notes,
-    }),
+  // versionId 省略或 "baseline" = 原基线真实性复核；传候选版本 id = 版本修复核验。
+  startFindingRetest: (id: string, notes: string, versionId?: string) =>
+    post<{ retest: FindingRetest; created: boolean }>(
+      `/exploration/findings/${encodeURIComponent(id)}/retests`,
+      versionId && versionId !== "baseline" ? { notes, version_id: versionId } : { notes },
+    ),
   deepenFinding: (id: string, description: string) =>
     post<FindingDeepenResponse>(`/exploration/findings/${id}/deepen`, { description }),
   intents: (task?: string) => get<TaskNode[]>(`/exploration/intents${tq(task)}`).then(arr),

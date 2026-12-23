@@ -37,7 +37,7 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { statusMeta, toneClasses } from "@/lib/status";
+import { fixedVersionSuffix, statusMeta, toneClasses } from "@/lib/status";
 import type { ActiveFindingRetest, Finding, FindingStatus, Severity } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -274,8 +274,21 @@ export function FindingsTable({
                 <TableCell onClick={(e) => e.stopPropagation()}>
                   {f.finding_id ? (
                     <Select value={f.status} onValueChange={(v) => onStatusChange(f, v as FindingStatus)}>
-                      <SelectTrigger size="sm" className="h-7 w-full border-none px-1 shadow-none focus-visible:ring-0">
-                        <StatusBadge domain="finding" value={f.status} dot />
+                      <SelectTrigger
+                        size="sm"
+                        className="h-auto min-h-7 w-full border-none px-1 py-1 shadow-none focus-visible:ring-0"
+                      >
+                        <span className="flex min-w-0 flex-col items-start gap-0.5">
+                          <StatusBadge domain="finding" value={f.status} dot />
+                          {fixedVersionSuffix(f) ? (
+                            <span
+                              className="max-w-full truncate text-[10px] leading-none font-medium text-emerald-700 dark:text-emerald-400"
+                              title={`已修复于${fixedVersionSuffix(f)}`}
+                            >
+                              {fixedVersionSuffix(f)}
+                            </span>
+                          ) : null}
+                        </span>
                       </SelectTrigger>
                       <SelectContent position="popper" align="end">
                         {FINDING_STATUSES.map((st) => (
@@ -286,7 +299,17 @@ export function FindingsTable({
                       </SelectContent>
                     </Select>
                   ) : (
-                    <StatusBadge domain="finding" value={f.status} dot />
+                    <span className="flex min-w-0 flex-col items-start gap-0.5">
+                      <StatusBadge domain="finding" value={f.status} dot />
+                      {fixedVersionSuffix(f) ? (
+                        <span
+                          className="max-w-full truncate text-[10px] leading-none font-medium text-emerald-700 dark:text-emerald-400"
+                          title={`已修复于${fixedVersionSuffix(f)}`}
+                        >
+                          {fixedVersionSuffix(f)}
+                        </span>
+                      ) : null}
+                    </span>
                   )}
                 </TableCell>
                 <TableCell>

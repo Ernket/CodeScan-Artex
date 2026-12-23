@@ -20,12 +20,20 @@ const FindingRetestAgentKey = "retester"
 // "finding-reviewer" 在种子化第一条就撞约束（这也是这套功能此前根本跑不起来的原因之一）。
 const FindingReviewAgentKey = "finding_reviewer"
 
-// 复核结论。这是「漏洞复核」（静态复核）的三态判定，取代渗透时代的
-// reproduced/fixed——本平台不发起任何请求，无法做运行时复现或修复验证。
+// 复核结论。
+//
+// 不选版本的原基线复核仍用三态（confirmed/refuted/inconclusive），取代渗透时代的
+// reproduced/fixed。用户选了任务下的候选源码版本时走「版本修复核验」：fixed 表示
+// 原漏洞在目标版本源码中已不成立，still_vulnerable 表示仍成立，partial 表示部分
+// 入口仍存在，inconclusive 表示源码不足等无法判断。这里验证的是源码事实，平台仍
+// 不发起任何请求、不执行目标程序。
 const (
-	VerdictConfirmed    = "confirmed"    // 漏洞真实：源码证据充分且可复核
-	VerdictRefuted      = "refuted"      // 漏洞不成立：证据被证伪或不足以支撑结论
-	VerdictInconclusive = "inconclusive" // 无法确认：缺少源码或证据
+	VerdictConfirmed       = "confirmed"        // 漏洞真实：源码证据充分且可复核
+	VerdictRefuted         = "refuted"          // 漏洞不成立：证据被证伪或不足以支撑结论
+	VerdictInconclusive    = "inconclusive"     // 无法确认：缺少源码或证据
+	VerdictFixed           = "fixed"            // 版本修复核验：目标版本中已修复
+	VerdictStillVulnerable = "still_vulnerable" // 版本修复核验：目标版本中仍存在
+	VerdictPartial         = "partial"          // 版本修复核验：部分入口已修、部分仍存在
 )
 
 var ErrRetestNotRunning = errors.New("本次复测已结束或尚未开始，请从漏洞详情发起新的复测")
@@ -46,13 +54,20 @@ type FindingRetest struct {
 	OriginalSeverity string          `json:"original_severity,omitempty"`
 	ReviewedSeverity string          `json:"reviewed_severity,omitempty"`
 	Error            string          `json:"error"`
-	CreatedAt        time.Time       `json:"created_at"`
-	StartedAt        *time.Time      `json:"started_at"`
-	FinishedAt       *time.Time      `json:"finished_at"`
+	// TargetVersion* 非空表示本轮是「版本修复核验」；为空是原基线真实性复核。
+	// 标签与摘要随记录快照保存，版本被删除后历史结论仍可完整展示。
+	TargetVersionID     string     `json:"target_version_id,omitempty"`
+	TargetVersionLabel  string     `json:"target_version_label,omitempty"`
+	TargetVersionDigest string     `json:"target_version_digest,omitempty"`
+	TargetVersionPurged bool       `json:"target_version_purged,omitempty"`
+	CreatedAt           time.Time  `json:"created_at"`
+	StartedAt           *time.Time `json:"started_at"`
+	FinishedAt          *time.Time `json:"finished_at"`
 }
 
 const retestCols = `id, finding_id, conversation_id, status, verdict, notes, summary, evidence, error, created_at, started_at, finished_at,
- automatic, COALESCE(snapshot #>> '{finding,severity}', ''), reviewed_severity`
+ automatic, COALESCE(snapshot #>> '{finding,severity}', ''), reviewed_severity,
+ COALESCE(target_version_id, ''), target_version_label, target_version_digest, target_version_purged`
 
 // HasFreshAutomaticReview 判断这条漏洞是否已经有一条「结论对当前证据仍然成立」的
 // 自动复核。
@@ -119,7 +134,8 @@ func scanRetest(row interface{ Scan(...any) error }) (*FindingRetest, error) {
 	r := &FindingRetest{}
 	err := row.Scan(&r.ID, &r.FindingID, &r.ConversationID, &r.Status, &r.Verdict, &r.Notes,
 		&r.Summary, &r.Evidence, &r.Error, &r.CreatedAt, &r.StartedAt, &r.FinishedAt,
-		&r.Automatic, &r.OriginalSeverity, &r.ReviewedSeverity)
+		&r.Automatic, &r.OriginalSeverity, &r.ReviewedSeverity,
+		&r.TargetVersionID, &r.TargetVersionLabel, &r.TargetVersionDigest, &r.TargetVersionPurged)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -130,14 +146,25 @@ func scanRetest(row interface{ Scan(...any) error }) (*FindingRetest, error) {
 // and persists the first message. A finding row lock deduplicates simultaneous
 // clicks across clients; an existing active run is returned without dispatching.
 func (d *DB) CreateFindingRetest(ctx context.Context, findingID int64, notes string) (*FindingRetest, *Conversation, bool, error) {
-	return d.createFindingRetest(ctx, findingID, notes, nil, false)
+	return d.createFindingRetest(ctx, findingID, notes, nil, false, "")
+}
+
+// CreateFindingRetestForVersion starts a manual review whose target is a
+// candidate source version owned by the finding's task. The version row is
+// share-locked in the same transaction as the retest insert, serializing this
+// creation against PurgeTaskVersion (which takes FOR UPDATE).
+func (d *DB) CreateFindingRetestForVersion(ctx context.Context, findingID int64, notes, versionID string) (*FindingRetest, *Conversation, bool, error) {
+	if !ValidTaskVersionID(versionID) {
+		return nil, nil, false, ErrTaskVersionNotFound
+	}
+	return d.createFindingRetest(ctx, findingID, notes, nil, false, versionID)
 }
 
 func (d *DB) CreateFindingReview(ctx context.Context, findingID int64, profileID *int64) (*FindingRetest, *Conversation, bool, error) {
-	return d.createFindingRetest(ctx, findingID, "", profileID, true)
+	return d.createFindingRetest(ctx, findingID, "", profileID, true, "")
 }
 
-func (d *DB) createFindingRetest(ctx context.Context, findingID int64, notes string, profileID *int64, automatic bool) (*FindingRetest, *Conversation, bool, error) {
+func (d *DB) createFindingRetest(ctx context.Context, findingID int64, notes string, profileID *int64, automatic bool, targetVersionID string) (*FindingRetest, *Conversation, bool, error) {
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, nil, false, err
@@ -145,16 +172,47 @@ func (d *DB) createFindingRetest(ctx context.Context, findingID int64, notes str
 	defer tx.Rollback()
 	var title string
 	var snapshot []byte
-	err = tx.QueryRowContext(ctx, `SELECT COALESCE(NULLIF(f.name,''), NULLIF(f.vulnclass,''), '未分类'),
+	var taskID sql.NullInt64
+	err = tx.QueryRowContext(ctx, `SELECT COALESCE(NULLIF(f.name,''), NULLIF(f.vulnclass,''), '未分类'), f.task_id,
 	jsonb_build_object('finding', to_jsonb(f),
 	 'assets', COALESCE((SELECT jsonb_agg(to_jsonb(a)) FROM assets a WHERE f.asset_ids @> to_jsonb(ARRAY[a.id])), '[]'::jsonb),
 	 -- 复测报文（按接口一份，asset_id 标明它属于哪个接口；0=未指定接口）。
 	 -- 这是模型依据源码推演的复测用例、不是抓包证据，但复测 Agent 必须能看到它才能照着复现。
 	 'packets', COALESCE((SELECT jsonb_agg(to_jsonb(p) ORDER BY (p.asset_id > 0), p.asset_id) FROM finding_packets p WHERE p.finding_id=f.id), '[]'::jsonb),
 	 'constraints', COALESCE((SELECT jsonb_agg(to_jsonb(c)) FROM task_constraints c JOIN tasks t ON t.exploration_id=c.exploration_id WHERE t.id=f.task_id), '[]'::jsonb))
-	FROM findings f WHERE f.id=$1 FOR UPDATE OF f`, findingID).Scan(&title, &snapshot)
+	FROM findings f WHERE f.id=$1 FOR UPDATE OF f`, findingID).Scan(&title, &taskID, &snapshot)
 	if err != nil {
 		return nil, nil, false, err
+	}
+	var (
+		targetLabel  string
+		targetDigest string
+	)
+	if targetVersionID != "" {
+		if !taskID.Valid {
+			return nil, nil, false, ErrTaskVersionNotFound
+		}
+		// FOR SHARE conflicts with PurgeTaskVersion's FOR UPDATE: a concurrent
+		// delete either commits first (we see no active row) or waits for this
+		// transaction and then sees our pending retest via the EXISTS probe.
+		err = tx.QueryRowContext(ctx, `SELECT label, digest FROM task_versions
+			WHERE id=$1 AND task_id=$2 AND deleted_at IS NULL FOR SHARE`, targetVersionID, taskID.Int64).Scan(&targetLabel, &targetDigest)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil, false, ErrTaskVersionNotFound
+		}
+		if err != nil {
+			return nil, nil, false, err
+		}
+		var snap map[string]any
+		if err := json.Unmarshal(snapshot, &snap); err != nil {
+			return nil, nil, false, fmt.Errorf("decode retest snapshot: %w", err)
+		}
+		snap["target_version"] = map[string]any{
+			"id": targetVersionID, "label": targetLabel, "digest": targetDigest,
+		}
+		if snapshot, err = json.Marshal(snap); err != nil {
+			return nil, nil, false, err
+		}
 	}
 	// 去重只针对**在飞**的复核（pending/running）：一个漏洞同时只能有一轮复核在跑，
 	// 人工和自动共用同一条约束（idx_finding_retests_active 也是这么建的）。
@@ -185,8 +243,10 @@ func (d *DB) createFindingRetest(ctx context.Context, findingID int64, notes str
 	if err != nil {
 		return nil, nil, false, err
 	}
-	r, err = scanRetest(tx.QueryRowContext(ctx, `INSERT INTO finding_retests(finding_id,conversation_id,notes,snapshot,automatic) VALUES ($1,$2,$3,$4,$5) RETURNING `+retestCols,
-		findingID, c.ID, strings.TrimSpace(notes), snapshot, automatic))
+	r, err = scanRetest(tx.QueryRowContext(ctx, `INSERT INTO finding_retests
+		(finding_id,conversation_id,notes,snapshot,automatic,target_version_id,target_version_label,target_version_digest)
+		VALUES ($1,$2,$3,$4,$5,NULLIF($6,''),$7,$8) RETURNING `+retestCols,
+		findingID, c.ID, strings.TrimSpace(notes), snapshot, automatic, targetVersionID, targetLabel, targetDigest))
 	if err != nil {
 		return nil, nil, false, err
 	}
@@ -205,6 +265,15 @@ func (d *DB) createFindingRetest(ctx context.Context, findingID int64, notes str
 func (r *FindingRetest) InitialMessage() string {
 	if r.Automatic {
 		return fmt.Sprintf("请复核漏洞 #%d。应用已加载的 PUA 方法审查原报告的证据、外部暴露面和影响分级，然后提交复核结论。", r.FindingID)
+	}
+	if r.TargetVersionLabel != "" {
+		msg := fmt.Sprintf("请对漏洞 #%d 做「版本修复核验」，目标版本：%s。\n"+
+			"先调用 get_finding_retest_context 读取原漏洞快照、原基线源码与目标版本源码位置，再调用 get_finding_version_changes 查看两版本的源码差异，回到目标版本源码逐项核对原漏洞是否仍然成立。\n"+
+			"只能保存以下结论之一：fixed（原漏洞在目标版本已不成立）、still_vulnerable（仍可达/仍存在）、partial（部分入口已修、部分仍存在）、inconclusive（缺源码或证据不足，无法判断）。不要修改原漏洞报告。", r.FindingID, r.TargetVersionLabel)
+		if r.Notes != "" {
+			msg += "\n\n本次核验补充说明：\n" + r.Notes
+		}
+		return msg
 	}
 	msg := fmt.Sprintf("请复核漏洞 #%d。先调用 get_finding_retest_context 读取本会话关联的漏洞快照（原证据、报告、锚定资产、推演报文与任务约束），再回到源码逐项核对这个漏洞是否真实成立，最后调用 record_finding_retest_result 保存结论。", r.FindingID)
 	if r.Notes != "" {
@@ -246,6 +315,7 @@ func (d *DB) ListTaskFindingRetests(taskID int64, limit int) ([]*TaskFindingRete
 	rows, err := d.Query(`SELECT r.id, r.finding_id, r.conversation_id, r.status, r.verdict, r.notes,
 		r.summary, r.evidence, r.error, r.created_at, r.started_at, r.finished_at, r.automatic,
 		COALESCE(r.snapshot #>> '{finding,severity}', ''), r.reviewed_severity,
+		COALESCE(r.target_version_id, ''), r.target_version_label, r.target_version_digest, r.target_version_purged,
 		COALESCE(NULLIF(f.name,''), NULLIF(f.vulnclass,''), '未分类'), f.severity
 		FROM finding_retests r JOIN findings f ON f.id = r.finding_id
 		WHERE f.task_id = $1
@@ -261,6 +331,7 @@ func (d *DB) ListTaskFindingRetests(taskID int64, limit int) ([]*TaskFindingRete
 		if err := rows.Scan(&r.ID, &r.FindingID, &r.ConversationID, &r.Status, &r.Verdict, &r.Notes,
 			&r.Summary, &r.Evidence, &r.Error, &r.CreatedAt, &r.StartedAt, &r.FinishedAt,
 			&r.Automatic, &r.OriginalSeverity, &r.ReviewedSeverity,
+			&r.TargetVersionID, &r.TargetVersionLabel, &r.TargetVersionDigest, &r.TargetVersionPurged,
 			&item.FindingName, &item.Severity); err != nil {
 			return nil, err
 		}
@@ -276,6 +347,12 @@ func (d *DB) FindingRetestForConversation(ctx context.Context, conversationID in
 	}
 	err = d.QueryRowContext(ctx, `SELECT snapshot FROM finding_retests WHERE id=$1`, r.ID).Scan(&r.Snapshot)
 	return r, err
+}
+
+// FindingRetestByID loads one retest without its snapshot for server-side
+// completion checks (for example verifying the reviewed version's digest).
+func (d *DB) FindingRetestByID(ctx context.Context, id int64) (*FindingRetest, error) {
+	return scanRetest(d.QueryRowContext(ctx, `SELECT `+retestCols+` FROM finding_retests WHERE id=$1`, id))
 }
 
 // FailPendingRetestForConversation seals a conversation's unfinished retest when
@@ -302,18 +379,30 @@ func (d *DB) StartFindingRetest(ctx context.Context, id int64) (bool, error) {
 // RecordFindingRetestResult never accepts a finding ID: ownership comes from the
 // runtime conversation. Identical retries are safe; a second verdict is refused.
 func (d *DB) RecordFindingRetestResult(ctx context.Context, conversationID int64, verdict, summary, evidence string) error {
-	return d.recordFindingRetestResult(ctx, conversationID, verdict, summary, evidence, "", false)
+	return d.recordFindingRetestResult(ctx, conversationID, verdict, summary, evidence, "", false, false)
+}
+
+// RecordFindingVersionRetestResult stores the verdict of a version repair check
+// (fixed / still_vulnerable / partial / inconclusive). Only rows created against
+// a candidate target version accept these values; baseline and automatic review
+// rows keep their original three-state vocabulary.
+func (d *DB) RecordFindingVersionRetestResult(ctx context.Context, conversationID int64, verdict, summary, evidence string) error {
+	return d.recordFindingRetestResult(ctx, conversationID, verdict, summary, evidence, "", false, true)
 }
 
 func (d *DB) RecordFindingReviewResult(ctx context.Context, conversationID int64, verdict, summary, evidence, severity string) error {
 	if (verdict == VerdictConfirmed && !ValidSeverity(severity)) || (verdict != VerdictConfirmed && severity != "") {
 		return errors.New("已确认的漏洞必须给出有效等级，其他结论须省略等级")
 	}
-	return d.recordFindingRetestResult(ctx, conversationID, verdict, summary, evidence, severity, true)
+	return d.recordFindingRetestResult(ctx, conversationID, verdict, summary, evidence, severity, true, false)
 }
 
-func (d *DB) recordFindingRetestResult(ctx context.Context, conversationID int64, verdict, summary, evidence, severity string, automatic bool) error {
-	if verdict != VerdictConfirmed && verdict != VerdictRefuted && verdict != VerdictInconclusive {
+func (d *DB) recordFindingRetestResult(ctx context.Context, conversationID int64, verdict, summary, evidence, severity string, automatic, versioned bool) error {
+	if versioned {
+		if verdict != VerdictFixed && verdict != VerdictStillVulnerable && verdict != VerdictPartial && verdict != VerdictInconclusive {
+			return errors.New("版本修复核验的 verdict 必须为 fixed / still_vulnerable / partial / inconclusive")
+		}
+	} else if verdict != VerdictConfirmed && verdict != VerdictRefuted && verdict != VerdictInconclusive {
 		return errors.New("verdict 必须为 confirmed / refuted / inconclusive")
 	}
 	summary, evidence = strings.TrimSpace(summary), strings.TrimSpace(evidence)
@@ -325,8 +414,9 @@ func (d *DB) recordFindingRetestResult(ctx context.Context, conversationID int64
 	}
 	res, err := d.ExecContext(ctx, `UPDATE finding_retests SET verdict=$2,summary=$3,evidence=$4,reviewed_severity=$5
 	WHERE conversation_id=$1 AND status='running' AND automatic=$6
+	AND (($7 AND target_version_label <> '') OR (NOT $7 AND target_version_label = ''))
 	AND (verdict='' OR (verdict=$2 AND summary=$3 AND evidence=$4 AND reviewed_severity=$5))`,
-		conversationID, verdict, summary, evidence, severity, automatic)
+		conversationID, verdict, summary, evidence, severity, automatic, versioned)
 	if err != nil {
 		return err
 	}
@@ -343,6 +433,21 @@ func (d *DB) recordFindingRetestResult(ctx context.Context, conversationID int64
 // confirmed. Only a newly completed confirmed/refuted verdict updates triage,
 // in the same transaction.
 func (d *DB) FinishFindingRetest(id int64, status, reason string) error {
+	return d.finishFindingRetest(id, status, reason, "")
+}
+
+// FinishFindingRetestUnapplied seals a completed version retest while keeping
+// its raw verdict for history and recording why triage was not updated. The
+// server uses this when the target source no longer matches its registered
+// digest, so a changed tree can never produce a "fixed" annotation.
+func (d *DB) FinishFindingRetestUnapplied(id int64, status, reason, unappliedReason string) error {
+	if strings.TrimSpace(unappliedReason) == "" {
+		return errors.New("未应用原因不能为空")
+	}
+	return d.finishFindingRetest(id, status, reason, unappliedReason)
+}
+
+func (d *DB) finishFindingRetest(id int64, status, reason, unappliedReason string) error {
 	if status != "completed" && status != "failed" && status != "stopped" {
 		return errors.New("invalid terminal retest status")
 	}
@@ -353,7 +458,9 @@ func (d *DB) FinishFindingRetest(id int64, status, reason string) error {
 	defer tx.Rollback()
 	// Lock the finding before the retest, matching creation and cascading deletion.
 	var findingID int64
-	err = tx.QueryRow(`SELECT f.id FROM findings f WHERE f.id=(SELECT finding_id FROM finding_retests WHERE id=$1) FOR UPDATE OF f`, id).Scan(&findingID)
+	var currentStatus string
+	err = tx.QueryRow(`SELECT f.id, COALESCE(f.status, '')
+		FROM findings f WHERE f.id=(SELECT finding_id FROM finding_retests WHERE id=$1) FOR UPDATE OF f`, id).Scan(&findingID, &currentStatus)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil // Finding/retest already deleted.
 	}
@@ -361,12 +468,16 @@ func (d *DB) FinishFindingRetest(id int64, status, reason string) error {
 		return err
 	}
 	var finalStatus, verdict, severity string
-	var automatic bool
+	var targetVersionID, targetVersionLabel, targetVersionDigest string
+	var automatic, targetVersionPurged bool
 	err = tx.QueryRow(`UPDATE finding_retests SET
 	status=CASE WHEN $2='completed' AND verdict='' THEN 'failed' ELSE $2 END,
 	error=CASE WHEN $2='completed' AND verdict='' THEN 'Agent 未保存复测结论，请查看会话后重新复测' ELSE $3 END,
-	finished_at=now() WHERE id=$1 AND status IN ('pending','running') RETURNING status,verdict,automatic,reviewed_severity`,
-		id, status, reason).Scan(&finalStatus, &verdict, &automatic, &severity)
+		finished_at=now() WHERE id=$1 AND status IN ('pending','running')
+		RETURNING status,verdict,automatic,reviewed_severity,
+		COALESCE(target_version_id,''),target_version_label,target_version_digest,target_version_purged`,
+		id, status, reason).Scan(&finalStatus, &verdict, &automatic, &severity,
+		&targetVersionID, &targetVersionLabel, &targetVersionDigest, &targetVersionPurged)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil // A replay must not overwrite a later manual triage decision.
 	}
@@ -374,6 +485,18 @@ func (d *DB) FinishFindingRetest(id int64, status, reason string) error {
 		return err
 	}
 	if finalStatus == "completed" {
+		if targetVersionLabel != "" {
+			if unappliedReason != "" {
+				if _, err := tx.Exec(`UPDATE finding_retests SET error=$2 WHERE id=$1`, id, unappliedReason); err != nil {
+					return err
+				}
+				return tx.Commit()
+			}
+			if err := finishVersionRetestTx(tx, id, findingID, verdict, currentStatus, targetVersionID, targetVersionLabel, targetVersionDigest, targetVersionPurged); err != nil {
+				return err
+			}
+			return tx.Commit()
+		}
 		// 复核结论联动处置状态：confirmed → 已确认；refuted → 误报。
 		// inconclusive 不动状态（无法判定就不该改处置）。
 		var triage string
@@ -424,6 +547,64 @@ func (d *DB) FinishFindingRetest(id int64, status, reason string) error {
 		}
 	}
 	return tx.Commit()
+}
+
+// finishVersionRetestTx applies a version repair verdict to the finding inside
+// the sealing transaction. The original report/evidence is never modified.
+//
+//   - fixed: status → fixed, with the target version recorded in structured columns;
+//   - still_vulnerable / partial: never fixed; status → confirmed and any previous
+//     "fixed at version X" annotation is cleared (e.g. regression in a newer version);
+//   - inconclusive: no triage change.
+//
+// A finding currently triaged as false positive / ignored / duplicate cannot be
+// declared fixed by a newer version: "absent in R1" would not prove a fix. In that
+// case the conclusion is kept for the record but triage is left untouched with an
+// explanatory error. Likewise a version whose source was purged mid-review cannot
+// be used to mark anything fixed.
+//
+// currentStatus is read from the locked findings row at sealing time, not from
+// the snapshot captured when the review started. A human may have triaged the
+// finding while the review was running; that newer decision must win.
+func finishVersionRetestTx(tx *sql.Tx, retestID, findingID int64, verdict, currentStatus, targetVersionID, targetVersionLabel, targetVersionDigest string, targetVersionPurged bool) error {
+	if verdict == VerdictInconclusive || verdict == "" {
+		return nil
+	}
+	unchangedReason := ""
+	switch currentStatus {
+	case FindingFalsePositive, FindingIgnored, FindingDuplicate:
+		unchangedReason = fmt.Sprintf("漏洞当前处置状态为「%s」，版本结论仅留存，未更新漏洞", currentStatus)
+	}
+	if unchangedReason == "" && verdict == VerdictFixed && (targetVersionPurged || targetVersionID == "") {
+		unchangedReason = "目标版本源码已清理，结论仅留存，未将漏洞标记为已修复"
+	}
+	if unchangedReason != "" {
+		_, err := tx.Exec(`UPDATE finding_retests SET error=$2 WHERE id=$1`, retestID, unchangedReason)
+		return err
+	}
+	switch verdict {
+	case VerdictFixed:
+		if _, _, _, _, err := SetFindingStatusTx(context.Background(), tx, findingID, FindingFixed); err != nil {
+			return err
+		}
+		// SetFindingStatusTx is a no-op when the finding was already fixed (for
+		// example manually, or by an earlier version). The annotation must still
+		// bind to the version that actually proved the fix.
+		if _, err := tx.Exec(`UPDATE findings SET fixed_version_id=$2, fixed_version_label=$3, fixed_version_digest=$4 WHERE id=$1`,
+			findingID, targetVersionID, targetVersionLabel, targetVersionDigest); err != nil {
+			return err
+		}
+	case VerdictStillVulnerable, VerdictPartial:
+		if _, _, _, _, err := SetFindingStatusTx(context.Background(), tx, findingID, FindingConfirmed); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`UPDATE findings SET fixed_version_id=NULL, fixed_version_label='', fixed_version_digest='' WHERE id=$1`, findingID); err != nil {
+			return err
+		}
+	default:
+		return fmt.Errorf("unsupported version retest verdict %q", verdict)
+	}
+	return nil
 }
 
 func (d *DB) RecoverFindingRetests() error {

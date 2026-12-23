@@ -3,6 +3,7 @@ package agent
 import (
 	"strings"
 
+	"github.com/Autumn-27/artex/internal/greptool"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -52,7 +53,11 @@ var codeAuditDeniedTools = []string{
 
 // CodeAuditTools returns the通用工具集 for every code-audit agent: file-oriented,
 // local-only tools. It deliberately mirrors a subset of the SDK DefaultTools().
-func CodeAuditTools() []actool.CoreTool {
+//
+// Grep is the project's confined implementation (internal/greptool), not
+// norma's built-in one: allowedRoots is the workspace this run may search.
+// Callers that omit roots fall back to the ToolContext working directory.
+func CodeAuditTools(allowedRoots ...string) []actool.CoreTool {
 	return []actool.CoreTool{
 		actool.NewRead(),
 		actool.NewWrite(),
@@ -60,7 +65,7 @@ func CodeAuditTools() []actool.CoreTool {
 		actool.NewMultiEdit(),
 		actool.NewLS(),
 		actool.NewGlob(),
-		actool.NewGrep(),
+		greptool.New(allowedRoots...),
 	}
 }
 

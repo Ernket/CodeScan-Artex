@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/internal/sourcehistory"
@@ -566,7 +567,14 @@ func sanitizeUploadFilename(name string) string {
 		out = "source.zip"
 	}
 	if len(out) > 120 {
-		out = out[len(out)-120:]
+		// Slice on a UTF-8 rune boundary. Cutting at an arbitrary byte offset can
+		// split a multi-byte filename character and make PostgreSQL reject the
+		// whole version registration as invalid UTF-8.
+		start := len(out) - 120
+		for start < len(out) && !utf8.RuneStart(out[start]) {
+			start++
+		}
+		out = out[start:]
 	}
 	return out
 }

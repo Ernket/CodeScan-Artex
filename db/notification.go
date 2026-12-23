@@ -501,7 +501,14 @@ FROM findings WHERE id=$1 FOR UPDATE`, id).
 		// 产生推送噪音。
 		return from, true, false, false, nil
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE findings SET status=$2 WHERE id=$1`, id, status); err != nil {
+	// 处置状态离开「已修复」时，旧的修复版本标注不再适用；手动把状态改为
+	// 「已修复」只表示人工处置，不伪造某个源码版本的验证结论（标注为空）。
+	// 版本复核判定 fixed 时再由 finishVersionRetestTx 写入版本标注。
+	if _, err := tx.ExecContext(ctx, `UPDATE findings SET status=$2,
+		fixed_version_id=CASE WHEN $2='fixed' THEN fixed_version_id ELSE NULL END,
+		fixed_version_label=CASE WHEN $2='fixed' THEN fixed_version_label ELSE '' END,
+		fixed_version_digest=CASE WHEN $2='fixed' THEN fixed_version_digest ELSE '' END
+		WHERE id=$1`, id, status); err != nil {
 		return from, true, false, false, err
 	}
 	var assets []int64

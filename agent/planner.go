@@ -407,9 +407,11 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	if origin, _ := ts.OriginFactID(); origin > 0 {
 		tsx.SetOwnerNode(origin) // planner-side anchors default to the task root (origin fact)
 	}
+	// 本任务的工作目录 <workDir>/tasks/<taskID>，先建好；Grep 的允许根就是它。
+	taskDir := ensureRunDir(p.workDir, taskID, 0)
 	// 领域工具 + 代码审计通用工具集（Read/Write/Edit/MultiEdit/LS/Glob/Grep；无 Bash/出网工具）
 	// 资产覆盖度功能关闭时剔除 add_task_scope/list_untested_assets（不入 prompt）。
-	base := append(tsx.DropCoverageTools(tsx.PlannerTools()), CodeAuditTools()...)
+	base := append(tsx.DropCoverageTools(tsx.PlannerTools()), CodeAuditTools(taskDir)...)
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts)})
 	historyGuidance := tsx.useSourceHistory(p.workDir)
 	ctx = withSourceHistory(ctx, historyGuidance, tsx)
@@ -432,8 +434,6 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	if tc.Final {
 		situational += "\n\n【任务终局收尾（本轮特殊指令，覆盖上面的常规规划流程）】：" + resolveTaskTimeoutWrapup("planner")
 	}
-	// 本任务的工作目录 <workDir>/tasks/<taskID>，先建好。
-	taskDir := ensureRunDir(p.workDir, taskID, 0)
 	ctx = intercept.WithReviewContext(ctx, taskDir, intercept.ReviewBackground{})
 	sysBody := plannerSystem(goal, p.workDir, taskDir) + historyGuidance
 	if p.wantConstraints() {

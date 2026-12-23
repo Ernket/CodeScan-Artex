@@ -16,25 +16,15 @@ import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/u
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { api } from "@/lib/api";
+import { isVersionRetest, retestDisplayLabel, retestDisplayTone } from "@/lib/retest";
 import { statusMeta } from "@/lib/status";
 import type { FindingRetest } from "@/lib/types";
+import { cn } from "@/lib/utils";
 
-const statusLabels = {
-  pending: "等待启动",
-  running: "复核中",
-  completed: "已完成",
-  failed: "复核失败",
-  stopped: "已停止",
-};
-// 复核结论：confirmed = 漏洞真实（红），refuted = 漏洞不成立/误报（中性）。
-// reproduced/fixed 是旧版「复测」的历史结论，保留原样展示，不追认为复核结论。
-const verdictLabels: Record<string, string> = {
-  confirmed: "漏洞真实",
-  refuted: "漏洞不成立",
-  inconclusive: "无法确认",
-  reproduced: "仍可复现（旧版复测）",
-  fixed: "已修复（旧版复测）",
-};
+const verdictToneClass = {
+  success: "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400",
+  warning: "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-400",
+} as const;
 
 function active(r: FindingRetest) {
   return r.status === "pending" || r.status === "running";
@@ -52,11 +42,13 @@ function severityShift(r: FindingRetest) {
 
 export function FindingRetestPanel({
   findingId,
+  taskId,
   findingName,
   readOnly = false,
   onCompleted,
 }: {
   findingId: string;
+  taskId?: string;
   findingName?: string;
   readOnly?: boolean;
   onCompleted?: () => void;
@@ -105,7 +97,7 @@ export function FindingRetestPanel({
         <div className="flex flex-col gap-1.5">
           <CardTitle>漏洞复核</CardTitle>
           <CardDescription>
-            自动复核在漏洞落库后由平台自行发起：加载 PUA 方法对原报告做蓝军自攻击，按黑盒攻击链是否闭合判定真实性与危害等级，可改等级、确认漏洞或标记误报。人工复核只给结论，不改等级。
+            自动复核在漏洞落库后由平台自行发起：加载 PUA 方法对原报告做蓝军自攻击，按黑盒攻击链是否闭合判定真实性与危害等级，可改等级、确认漏洞或标记误报。人工复核只给结论，不改等级；发起时还可选择任务下已上传的源码版本，核对漏洞在该版本中是否已修复、仍存在或部分修复。
           </CardDescription>
         </div>
         {running?.conversation_id != null ? (
@@ -139,7 +131,7 @@ export function FindingRetestPanel({
           <Empty>
             <EmptyHeader>
               <EmptyTitle>暂无复核记录</EmptyTitle>
-              <EmptyDescription>可发起复核，确认漏洞是否真实成立、证据与推演报文是否可靠。</EmptyDescription>
+              <EmptyDescription>可发起复核确认漏洞是否真实成立；若任务已上传新版本源码，也可选择目标版本核验修复情况。</EmptyDescription>
             </EmptyHeader>
           </Empty>
         ) : null}
@@ -148,19 +140,29 @@ export function FindingRetestPanel({
               <div key={item.id} className="flex min-w-0 flex-col gap-2 rounded-lg border p-3">
                 <div className="flex flex-wrap items-center gap-2">
                   <Badge
-                    variant={
-                      item.status === "completed" && (item.verdict === "confirmed" || item.verdict === "reproduced")
-                        ? "destructive"
-                        : "secondary"
-                    }
+                    variant={(() => {
+                      if (item.status !== "completed" || !item.verdict) return "secondary";
+                      const tone = retestDisplayTone(item);
+                      if (tone === "danger") return "destructive";
+                      if (tone === "neutral") return "secondary";
+                      return "outline";
+                    })()}
+                    className={cn(
+                      item.status === "completed" && item.verdict &&
+                        verdictToneClass[retestDisplayTone(item) as keyof typeof verdictToneClass],
+                    )}
                   >
-                    {item.status === "completed" && item.verdict
-                      ? verdictLabels[item.verdict]
-                      : statusLabels[item.status]}
+                    {retestDisplayLabel(item)}
                   </Badge>
                   {/* 自动复核是平台在漏洞落库后自己起的会话，有权改等级和处置状态；
                       人工复核只给结论。两类记录的权重完全不同，必须一眼分开。 */}
                   <Badge variant="outline">{item.automatic ? "自动复核" : "人工复核"}</Badge>
+                  {isVersionRetest(item) ? (
+                    <Badge variant="outline" title={item.target_version_digest ? `源码摘要 ${item.target_version_digest}` : undefined}>
+                      目标版本 {item.target_version_label}
+                      {item.target_version_purged ? " · 源码已清理" : ""}
+                    </Badge>
+                  ) : null}
                   {item.status === "completed" && !item.error && severityShift(item) ? (
                     <span className="text-muted-foreground text-xs">{severityShift(item)}</span>
                   ) : null}
@@ -201,6 +203,7 @@ export function FindingRetestPanel({
       {open ? (
         <FindingRetestDialog
           findingId={findingId}
+          taskId={taskId}
           findingName={findingName}
           onClose={() => setOpen(false)}
           onStarted={(retest) => {

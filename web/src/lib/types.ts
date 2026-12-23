@@ -134,6 +134,28 @@ export interface TaskCategory {
   updated_at: string;
 }
 
+// TaskVersion 是任务下用户上传的候选源码版本；baseline=true 表示受保护的原始版本。
+export interface TaskVersion {
+  id: string;
+  label: string;
+  digest: string;
+  uploaded_filename: string;
+  file_count: number;
+  size_bytes: number;
+  uploaded_by?: number;
+  uploaded_by_name: string;
+  created_at: string;
+  source_purged: boolean;
+  in_use: boolean;
+  source_available: boolean;
+  is_baseline?: boolean;
+}
+
+export interface TaskVersionList {
+  baseline: TaskVersion;
+  versions: TaskVersion[];
+}
+
 export interface TaskTemplate {
   id: number;
   name: string;
@@ -588,6 +610,10 @@ export interface Finding {
   name?: string; // 漏洞名称;为空时展示回退到 vulnclass
   severity: Severity;
   status: FindingStatus;
+  // fixed_version_* 只在版本修复核验判定已修复后出现；版本名与摘要是快照。
+  fixed_version_id?: string;
+  fixed_version_label?: string;
+  fixed_version_digest?: string;
   summary: string;
   evidence: string;
   report?: string; // 详细报告(Markdown);仅详情接口返回,列表为空
@@ -889,8 +915,22 @@ export interface FindingRetest {
   finding_id: number;
   conversation_id: number | null;
   status: "pending" | "running" | "completed" | "failed" | "stopped";
-  // confirmed/refuted/inconclusive = 漏洞复核三态；reproduced/fixed 是旧版复测的历史值。
-  verdict: "" | "confirmed" | "refuted" | "inconclusive" | "reproduced" | "fixed";
+  // 原基线复核三态：confirmed/refuted/inconclusive；reproduced/fixed 是旧版复测历史值。
+  // 版本修复核验四态：fixed/still_vulnerable/partial/inconclusive（target_version_label 非空）。
+  verdict:
+    | ""
+    | "confirmed"
+    | "refuted"
+    | "inconclusive"
+    | "reproduced"
+    | "fixed"
+    | "still_vulnerable"
+    | "partial";
+  // target_version_* 非空 = 本轮选择了任务下的候选源码版本进行修复核验。
+  target_version_id?: string;
+  target_version_label?: string;
+  target_version_digest?: string;
+  target_version_purged?: boolean;
   notes: string;
   summary: string;
   evidence: string;

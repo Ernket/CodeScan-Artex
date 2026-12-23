@@ -26,7 +26,7 @@ import (
 // version is the build version, injected at release time via
 // -ldflags "-X main.version=<tag>". Defaults to the current release so a plain
 // `go build` produces a binary that selfupdate can still compare against.
-var version = "0.4.4"
+var version = "0.4.6"
 
 const banner = `
  ___   ___   _        _    _   _  ___    ___  _____

@@ -147,3 +147,11 @@ export type StatusDomain = keyof typeof maps;
 export function statusMeta(domain: StatusDomain, key: string): StatusMeta {
   return maps[domain][key] ?? { label: key, tone: "neutral" };
 }
+
+// 版本修复核验判定已修复时，状态徽标追加「版本 xxx」。人工改成的已修复或
+// 手动改离已修复后不再展示旧标注（与后端 setFindingStatus 清理规则一致）。
+export function fixedVersionSuffix(f: { status?: string; fixed_version_label?: string }): string | undefined {
+  if (f.status !== "fixed") return undefined;
+  const label = f.fixed_version_label?.trim();
+  return label ? `版本 ${label}` : undefined;
+}

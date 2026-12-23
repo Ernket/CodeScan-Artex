@@ -30,7 +30,7 @@ import {
 import { toast } from "sonner";
 
 import { ApprovalExecutionFocus, useApprovalFocus, useApprovalHistory } from "@/components/approval-execution-focus";
-import { FindingReviewDialog, retestStatusLabel, retestVerdictLabel } from "@/components/finding-review-dialog";
+import { FindingReviewDialog } from "@/components/finding-review-dialog";
 import { MentionTextarea } from "@/components/mention-textarea";
 import { SideQuestionButton, SideQuestionWorkspace } from "@/components/side-question-workspace";
 import { TodoPopover } from "@/components/todo-popover";
@@ -56,6 +56,7 @@ import { useSideQuestions } from "@/hooks/use-side-questions";
 import { api, sseUrl } from "@/lib/api";
 import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
 import { MOCK } from "@/lib/mock/enabled";
+import { retestDisplayLabel, retestDisplayTone } from "@/lib/retest";
 import { isBtwCommand } from "@/lib/side-questions";
 import { taskAssetSourceLabel, taskAssetTypeLabel } from "@/lib/task-assets";
 import type {
@@ -1798,37 +1799,40 @@ export function SessionsTab({ taskId, canWrite = true }: { taskId: string; canWr
                     漏洞复核
                     <span className="tabular-nums">{taskRetests.length}</span>
                   </div>
-                  {taskRetests.map((item) => (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onClick={() => setReview(item)}
-                      title={`查看复核会话：${item.finding_name}`}
-                      className={cn(
-                        "flex w-full min-w-0 items-start gap-2 rounded-md px-2 py-1.5 text-left",
-                        "hover:bg-accent/60 focus-visible:bg-accent/60 focus-visible:outline-none",
-                      )}
-                    >
-                      <span className="min-w-0 flex-1">
-                        <span className="block truncate text-xs font-medium">{item.finding_name}</span>
-                        <span className="text-muted-foreground mt-0.5 block truncate text-[10px]">
-                          {new Date(item.finished_at || item.started_at || item.created_at).toLocaleString("zh-CN")}
-                        </span>
-                      </span>
-                      <Badge
-                        variant={
-                          item.verdict === "confirmed"
-                            ? "destructive"
-                            : item.verdict === "refuted"
-                              ? "secondary"
-                              : "outline"
-                        }
-                        className="mt-0.5 shrink-0"
+                  {taskRetests.map((item) => {
+                    const tone = retestDisplayTone(item);
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => setReview(item)}
+                        title={`查看复核会话：${item.finding_name}`}
+                        className={cn(
+                          "flex w-full min-w-0 items-start gap-2 rounded-md px-2 py-1.5 text-left",
+                          "hover:bg-accent/60 focus-visible:bg-accent/60 focus-visible:outline-none",
+                        )}
                       >
-                        {item.verdict ? retestVerdictLabel(item.verdict) : retestStatusLabel(item.status)}
-                      </Badge>
-                    </button>
-                  ))}
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate text-xs font-medium">{item.finding_name}</span>
+                          <span className="text-muted-foreground mt-0.5 block truncate text-[10px]">
+                            {new Date(item.finished_at || item.started_at || item.created_at).toLocaleString("zh-CN")}
+                          </span>
+                        </span>
+                        <Badge
+                          variant={tone === "danger" ? "destructive" : tone === "neutral" ? "secondary" : "outline"}
+                          className={cn(
+                            "mt-0.5 max-w-48 shrink-0",
+                            tone === "success" &&
+                              "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400",
+                            tone === "warning" &&
+                              "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-400",
+                          )}
+                        >
+                          {retestDisplayLabel(item)}
+                        </Badge>
+                      </button>
+                    );
+                  })}
                 </div>
               )}
               {mainLoaded && !workerSessions.length && (

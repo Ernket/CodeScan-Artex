@@ -47,6 +47,11 @@ type DBFinding struct {
 	Report          string // 详细报告(Markdown);仅 GetFinding 填充,列表查询不带
 	CreatedAt       time.Time
 	TaskDescription string // populated via LEFT JOIN on tasks
+	// FixedVersion* 在版本修复核验把漏洞标为已修复时记录目标版本；人工把状态
+	// 改成已修复时为空。Label/Digest 是快照，版本删除后仍可展示"已修复 · 版本 X"。
+	FixedVersionID     string
+	FixedVersionLabel  string
+	FixedVersionDigest string
 }
 
 // Finding triage states (findings.status).
@@ -151,7 +156,8 @@ func (d *DB) AddFinding(taskID, nodeID int64, vulnclass, name, severity, summary
 const findingSelectCols = `f.id, f.task_id, f.node_id, f.vulnclass, COALESCE(f.name, ''), f.severity, f.summary,
 	       f.evidence, f.worker, f.asset_ids, COALESCE(f.status, 'pending'), f.created_at,
 	       COALESCE(t.description, '') AS task_description, f.evidence_version, f.report_evidence_version,
- (SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=f.id)`
+ (SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=f.id),
+ COALESCE(f.fixed_version_id, ''), COALESCE(f.fixed_version_label, ''), COALESCE(f.fixed_version_digest, '')`
 
 // scanFindings materializes rows selected via findingSelectCols.
 func scanFindings(rows interface {
@@ -164,7 +170,8 @@ func scanFindings(rows interface {
 		f := &DBFinding{}
 		var aidsJSON string
 		if err := rows.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
-			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt, &f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount); err != nil {
+			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt, &f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount,
+			&f.FixedVersionID, &f.FixedVersionLabel, &f.FixedVersionDigest); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
@@ -683,7 +690,8 @@ func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64, withPacketBodie
 		var historyJSON []byte
 		if err := rows.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
 			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt,
-			&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &f.Report, &historyJSON); err != nil {
+			&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount,
+			&f.FixedVersionID, &f.FixedVersionLabel, &f.FixedVersionDigest, &f.Report, &historyJSON); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -888,7 +896,8 @@ func (d *DB) GetFinding(id int64) (*DBFinding, error) {
 		WHERE f.id = $1`, id).Scan(
 		&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
 		&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt,
-		&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &f.Report, &historyJSON)
+		&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount,
+		&f.FixedVersionID, &f.FixedVersionLabel, &f.FixedVersionDigest, &f.Report, &historyJSON)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -949,7 +958,11 @@ func (d *DB) DeleteFindingsByTask(taskID int64) (int64, error) {
 // SetFindingStatusWithNotify —— 直接调本函数会让「状态变更推送」静默失效。
 // 保留它是为了让不关心通知的用例（参数校验、复测流程）能单独驱动状态。
 func (d *DB) SetFindingStatus(id int64, status string) (int64, error) {
-	res, err := d.Exec(`UPDATE findings SET status=$1 WHERE id=$2`, status, id)
+	res, err := d.Exec(`UPDATE findings SET status=$1,
+		fixed_version_id=CASE WHEN $1='fixed' THEN fixed_version_id ELSE NULL END,
+		fixed_version_label=CASE WHEN $1='fixed' THEN fixed_version_label ELSE '' END,
+		fixed_version_digest=CASE WHEN $1='fixed' THEN fixed_version_digest ELSE '' END
+		WHERE id=$2`, status, id)
 	if err != nil {
 		return 0, err
 	}
@@ -1016,9 +1029,12 @@ func (d *DB) SetFindingVulnClass(id int64, vulnclass string) (int64, error) {
 type FindingMeta struct {
 	TrafficCount int
 
-	ID       int64
-	Status   string
-	AssetIDs []int64
+	ID                 int64
+	Status             string
+	AssetIDs           []int64
+	FixedVersionID     string
+	FixedVersionLabel  string
+	FixedVersionDigest string
 }
 
 // FindingMetaByNodeID maps a task's finding node ids to their standalone-row
@@ -1036,7 +1052,8 @@ func (d *DB) FindingMetaByNodeID(taskID int64) (map[int64]FindingMeta, error) {
 	if taskID <= 0 {
 		return out, nil
 	}
-	rows, err := d.Query(`SELECT node_id, id, COALESCE(status,'pending'), asset_ids, (SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=findings.id) FROM findings
+	rows, err := d.Query(`SELECT node_id, id, COALESCE(status,'pending'), asset_ids, (SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=findings.id),
+		COALESCE(fixed_version_id,''), COALESCE(fixed_version_label,''), COALESCE(fixed_version_digest,'') FROM findings
 		WHERE task_id=$1 AND node_id IS NOT NULL`, taskID)
 	if err != nil {
 		return out, err
@@ -1046,7 +1063,8 @@ func (d *DB) FindingMetaByNodeID(taskID int64) (map[int64]FindingMeta, error) {
 		var nid int64
 		var m FindingMeta
 		var aidsJSON string
-		if err := rows.Scan(&nid, &m.ID, &m.Status, &aidsJSON, &m.TrafficCount); err != nil {
+		if err := rows.Scan(&nid, &m.ID, &m.Status, &aidsJSON, &m.TrafficCount,
+			&m.FixedVersionID, &m.FixedVersionLabel, &m.FixedVersionDigest); err != nil {
 			return out, err
 		}
 		_ = json.Unmarshal([]byte(aidsJSON), &m.AssetIDs)

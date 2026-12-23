@@ -282,6 +282,9 @@ WHERE name = 'browser' AND command = 'npx' AND args->>0 = '@playwright/mcp'`); e
 	if err := d.migrateFindingRetestVerdicts(); err != nil {
 		return fmt.Errorf("widen finding_retests verdicts: %w", err)
 	}
+	if err := d.migrateFindingVersionVerdicts(); err != nil {
+		return fmt.Errorf("widen finding_retests version verdicts: %w", err)
+	}
 	if err := d.migrateFindingIssueTypes(); err != nil {
 		return fmt.Errorf("backfill finding issue types: %w", err)
 	}
@@ -295,7 +298,7 @@ WHERE name = 'browser' AND command = 'npx' AND args->>0 = '@playwright/mcp'`); e
 // 「漏洞复核」的三态（confirmed/refuted/inconclusive）能落库。
 //
 // 为什么需要：schema.sql 用的是 CREATE TABLE IF NOT EXISTS，对已存在的表不会改约束；
-// 老库的约束只允许 ('','reproduced','fixed','inconclusive')，新结论会直接撞约束
+// 老库的约束只允许 (”,'reproduced','fixed','inconclusive')，新结论会直接撞约束
 // （SQLSTATE 23514）——写入失败，复核永远存不下结论。
 //
 // 历史行保留 reproduced/fixed 原值：它们是渗透时代旧版复测的结论，改写成复核三态
@@ -312,6 +315,27 @@ CHECK (verdict IN ('','confirmed','refuted','inconclusive','reproduced','fixed')
 		return err
 	}
 	return d.SetSetting("finding_retests_verdict_review_v1", "done")
+}
+
+// migrateFindingVersionVerdicts 在复核三态之外加入版本修复核验的结论值。
+//
+// 这是独立于 finding_retests_verdict_review_v1 的一次性迁移：已经跑过上次迁移的
+// 库不会重新执行它，而 schema.sql 的 CREATE TABLE IF NOT EXISTS 也不会修改已有的
+// CHECK 约束。不补这一步，版本核验写入 fixed/still_vulnerable/partial 会直接撞
+// finding_retests_verdict_check（SQLSTATE 23514）。
+func (d *DB) migrateFindingVersionVerdicts() error {
+	const flag = "finding_retests_version_verdicts_v1"
+	if v, _, _ := d.GetSetting(flag); v == "done" {
+		return nil
+	}
+	if _, err := d.Exec(`ALTER TABLE finding_retests DROP CONSTRAINT IF EXISTS finding_retests_verdict_check`); err != nil {
+		return err
+	}
+	if _, err := d.Exec(`ALTER TABLE finding_retests ADD CONSTRAINT finding_retests_verdict_check
+CHECK (verdict IN ('','confirmed','refuted','inconclusive','reproduced','fixed','still_vulnerable','partial'))`); err != nil {
+		return err
+	}
+	return d.SetSetting(flag, "done")
 }
 
 // seedDefaultAssetInterceptRules inserts the built-in asset blocklist (fuzzy

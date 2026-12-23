@@ -1172,16 +1172,47 @@ CREATE INDEX IF NOT EXISTS idx_findings_status ON findings(status, created_at DE
 -- 「按资产」视图靠 asset_ids @> '[<id>]' 反查发现,没有这个 GIN 索引就是全表扫。
 CREATE INDEX IF NOT EXISTS idx_findings_asset_ids ON findings USING GIN(asset_ids jsonb_path_ops);
 
+-- 任务的源码版本库。原始源码（tasks/<id>/source）始终作为不可删除的基线，
+-- 用户上传的新版源码各占 versions/<id>/source，与该版本共存于同一任务。
+-- 删除是软删除：只清理磁盘上的源码树并记 deleted_at，版本行保留给历史复核记录
+-- 继续展示版本名与摘要（源码已清理，结论仍可追溯）。
+CREATE TABLE IF NOT EXISTS task_versions (
+    id                TEXT PRIMARY KEY,
+    task_id           BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    label             TEXT NOT NULL,
+    digest            TEXT NOT NULL DEFAULT '',
+    source_rel        TEXT NOT NULL,
+    uploaded_filename TEXT NOT NULL DEFAULT '',
+    file_count        BIGINT NOT NULL DEFAULT 0,
+    size_bytes        BIGINT NOT NULL DEFAULT 0,
+    created_by        BIGINT,
+    created_by_name   TEXT NOT NULL DEFAULT '',
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+    deleted_at        TIMESTAMPTZ,
+    deleted_by        BIGINT,
+    deleted_by_name   TEXT NOT NULL DEFAULT '',
+    source_purged     BOOLEAN NOT NULL DEFAULT false
+);
+-- 版本名只在未删除的版本间唯一，且不区分大小写（v1.2 / V1.2 视为同一个名字）。
+CREATE UNIQUE INDEX IF NOT EXISTS idx_task_versions_active_label
+    ON task_versions(task_id, lower(label)) WHERE deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_task_versions_task ON task_versions(task_id, created_at, id);
+-- 漏洞被某个版本验证为已修复时，处置状态与版本标注分开存；不把版本名拼进 status。
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS fixed_version_id TEXT REFERENCES task_versions(id) ON DELETE SET NULL;
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS fixed_version_label TEXT NOT NULL DEFAULT '';
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS fixed_version_digest TEXT NOT NULL DEFAULT '';
+
 -- 手动复测属于独立会话；结论与原漏洞处置状态分开保存。
 -- verdict 是「漏洞复核」的三态：confirmed=漏洞真实 / refuted=漏洞不成立 / inconclusive=无法确认。
 -- reproduced/fixed 是渗透时代旧版复测的结论，只为历史行保留（老库由
--- migrateFindingRetestVerdicts 放宽约束），新写入一律用三态。
+-- migrateFindingRetestVerdicts 放宽约束）；新写入的 fixed / still_vulnerable /
+-- partial 只属于「选了目标版本」的版本修复核验（target_version_label 非空）。
 CREATE TABLE IF NOT EXISTS finding_retests (
     id BIGSERIAL PRIMARY KEY,
     finding_id BIGINT NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
     conversation_id BIGINT UNIQUE REFERENCES conversations(id) ON DELETE SET NULL,
     status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','running','completed','failed','stopped')),
-    verdict TEXT NOT NULL DEFAULT '' CHECK (verdict IN ('','confirmed','refuted','inconclusive','reproduced','fixed')),
+    verdict TEXT NOT NULL DEFAULT '' CHECK (verdict IN ('','confirmed','refuted','inconclusive','reproduced','fixed','still_vulnerable','partial')),
     notes TEXT NOT NULL DEFAULT '',
     snapshot JSONB NOT NULL,
     summary TEXT NOT NULL DEFAULT '',
@@ -1195,6 +1226,13 @@ CREATE INDEX IF NOT EXISTS idx_finding_retests_history ON finding_retests(findin
 ALTER TABLE finding_retests ADD COLUMN IF NOT EXISTS automatic BOOLEAN NOT NULL DEFAULT false;
 ALTER TABLE finding_retests ADD COLUMN IF NOT EXISTS reviewed_severity TEXT NOT NULL DEFAULT ''
     CHECK (reviewed_severity IN ('','critical','high','medium','low'));
+-- 版本修复核验：target_version_id 为空且 target_version_label 为空 = 原基线真实性复核
+-- （与历史记录兼容）。非空表示这次复核回答的是「原漏洞在目标版本中是否仍成立」。
+-- 标签与摘要快照随复核记录保存，即使版本被删除、任务被清理，历史结论仍完整可读。
+ALTER TABLE finding_retests ADD COLUMN IF NOT EXISTS target_version_id TEXT REFERENCES task_versions(id) ON DELETE SET NULL;
+ALTER TABLE finding_retests ADD COLUMN IF NOT EXISTS target_version_label TEXT NOT NULL DEFAULT '';
+ALTER TABLE finding_retests ADD COLUMN IF NOT EXISTS target_version_digest TEXT NOT NULL DEFAULT '';
+ALTER TABLE finding_retests ADD COLUMN IF NOT EXISTS target_version_purged BOOLEAN NOT NULL DEFAULT false;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_finding_retests_active ON finding_retests(finding_id)
     WHERE status IN ('pending','running');
 -- 早期版本给 automatic 建过一条 UNIQUE(finding_id) 的全生命周期索引，含义是「一个漏洞

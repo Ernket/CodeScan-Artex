@@ -87,6 +87,16 @@ func chatSystem(agentKey, dataDir, workDir string) string {
 	return renderSystem(agentKey, DefaultAssistantPrompt, chatVars{DataDir: dataDir, Now: nowStr()}) + chatWorkDirSpec(workDir)
 }
 
+// chatBaseTools keeps the finding retester on a read-only file surface: its
+// verdict can mark a source snapshot as fixed, so it must not be able to edit
+// the audited baseline or a candidate version while verifying them.
+func chatBaseTools(agentKey string, allowedRoots ...string) []actool.CoreTool {
+	if agentKey == db.FindingRetestAgentKey {
+		return readOnlyFileTools(allowedRoots...)
+	}
+	return CodeAuditTools(allowedRoots...)
+}
+
 // chatVars carries the runtime variables a custom agent's prompt may reference.
 // DataDir (server data root) + Now (server wall-clock, refreshed each turn) are the
 // universal ones; any other {{.X}} fails to render and falls back to
@@ -130,7 +140,17 @@ func (c *ChatAgent) chat(ctx context.Context, agentKey, sessionID, message strin
 	var tools []actool.CoreTool
 	if allowedTools == nil {
 		var cleanup func()
-		tools, def, cleanup = AugmentTools(ctx, agentKey, CodeAuditTools())
+		// Chat/review agents work from sessions/<id>, but legitimately read task
+		// sources under tasks/<id>. Retest/review runs get their specific task
+		// root via WithSearchRoots; generic chat agents may inspect any task
+		// source plus their own session files. Nothing outside these roots is
+		// searchable through Grep.
+		roots := searchRootsFrom(ctx)
+		if len(roots) == 0 {
+			roots = []string{filepath.Join(c.workDir, "tasks")}
+		}
+		roots = append(append([]string(nil), roots...), sessionWorkDir)
+		tools, def, cleanup = AugmentTools(ctx, agentKey, chatBaseTools(agentKey, roots...))
 		defer cleanup()
 		system = chatSystem(agentKey, c.workDir, sessionWorkDir)
 	} else {

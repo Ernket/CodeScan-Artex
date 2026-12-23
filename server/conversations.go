@@ -560,6 +560,14 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 				return
 			}
 		}
+		// Finding retest/review conversations may Grep the absolute source_root
+		// returned by their context tool, but only inside the finding's own task
+		// directory (baseline source, candidate versions, generated indexes).
+		if r != nil {
+			if f, ferr := s.m.pg.GetFinding(r.FindingID); ferr == nil && f != nil && f.TaskID != nil {
+				ctx = agent.WithSearchRoots(ctx, filepath.Join(s.m.dir, "tasks", strconv.FormatInt(*f.TaskID, 10)))
+			}
+		}
 	}
 	if ctx.Err() != nil {
 		return

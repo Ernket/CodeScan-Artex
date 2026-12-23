@@ -24,7 +24,7 @@ import { Separator } from "@/components/ui/separator";
 import { SidebarTrigger } from "@/components/ui/sidebar";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api } from "@/lib/api";
-import { statusMeta } from "@/lib/status";
+import { fixedVersionSuffix, statusMeta } from "@/lib/status";
 import type { Finding, FindingStatus, Severity } from "@/lib/types";
 import { FindingVersionImpact } from "@/components/source-history";
 
@@ -149,7 +149,7 @@ function FindingDetailInner() {
           <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground">#{finding.id}</code>
           <Separator orientation="vertical" className="mx-1 h-4" />
           <StatusBadge domain="severity" value={finding.severity} dot />
-          <StatusBadge domain="finding" value={finding.status} dot />
+          <StatusBadge domain="finding" value={finding.status} dot suffix={fixedVersionSuffix(finding)} />
           {finding.inherited && finding.source_task_id && (
             <Badge variant="outline">来源任务 #{finding.source_task_id} · 只读</Badge>
           )}
@@ -177,7 +177,14 @@ function FindingDetailInner() {
               </Card>
               {/* 历史审计先把影响链摆在摘要后面：读结论顺序是「怎么引入 → 影响哪里 → 是否修复」。 */}
               {finding.history_impact && <FindingVersionImpact impact={finding.history_impact} />}
-              <FindingRetestPanel key={id} findingId={id} readOnly={finding.inherited} onCompleted={load} />
+              <FindingRetestPanel
+                key={id}
+                findingId={id}
+                taskId={finding.task_id}
+                findingName={title}
+                readOnly={finding.inherited}
+                onCompleted={load}
+              />
               <Card>
                 <CardHeader>
                   <CardTitle className="text-sm">证据 / 代码位置</CardTitle>
@@ -261,11 +268,11 @@ function FindingDetailInner() {
                 {/* 处理状态 */}
                 <FieldRow label="处理状态">
                   {finding.inherited ? (
-                    <StatusBadge domain="finding" value={finding.status} dot />
+                    <StatusBadge domain="finding" value={finding.status} dot suffix={fixedVersionSuffix(finding)} />
                   ) : (
                     <Select value={finding.status} onValueChange={(v) => changeStatus(v as FindingStatus)}>
                       <SelectTrigger size="sm" className="h-7 w-auto border-none px-1 shadow-none focus-visible:ring-0">
-                        <StatusBadge domain="finding" value={finding.status} dot />
+                        <StatusBadge domain="finding" value={finding.status} dot suffix={fixedVersionSuffix(finding)} />
                       </SelectTrigger>
                       <SelectContent position="popper" align="end">
                         <SelectGroup>

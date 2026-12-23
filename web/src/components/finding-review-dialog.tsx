@@ -19,31 +19,11 @@ import {
 } from "@/components/ui/dialog";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { api } from "@/lib/api";
+import { retestDisplayLabel, retestDisplayTone, retestStatusLabel } from "@/lib/retest";
 import type { Activity, TaskFindingRetest } from "@/lib/types";
+import { cn } from "@/lib/utils";
 
-const statusLabels: Record<string, string> = {
-  pending: "等待启动",
-  running: "复核中",
-  completed: "已完成",
-  failed: "复核失败",
-  stopped: "已停止",
-};
-
-const verdictLabels: Record<string, string> = {
-  confirmed: "漏洞真实",
-  refuted: "漏洞不成立",
-  inconclusive: "无法确认",
-  reproduced: "仍可复现（旧版复测）",
-  fixed: "已修复（旧版复测）",
-};
-
-export function retestStatusLabel(status: string): string {
-  return statusLabels[status] ?? status;
-}
-
-export function retestVerdictLabel(verdict: string): string {
-  return verdictLabels[verdict] ?? verdict;
-}
+export { retestStatusLabel, retestVerdictLabel } from "@/lib/retest";
 
 function statusVariant(status: TaskFindingRetest["status"]): "secondary" | "outline" | "destructive" {
   if (status === "running" || status === "pending") return "secondary";
@@ -51,9 +31,10 @@ function statusVariant(status: TaskFindingRetest["status"]): "secondary" | "outl
   return "outline";
 }
 
-function verdictVariant(verdict: string): "secondary" | "outline" | "destructive" {
-  if (verdict === "confirmed") return "destructive";
-  if (verdict === "refuted") return "secondary";
+function retestDisplayVariant(review: TaskFindingRetest): "secondary" | "outline" | "destructive" {
+  const tone = retestDisplayTone(review);
+  if (tone === "danger") return "destructive";
+  if (tone === "neutral") return "secondary";
   return "outline";
 }
 
@@ -142,9 +123,19 @@ export function FindingReviewDialog({
         <DialogHeader className="border-b px-4 py-3">
           <DialogTitle className="flex flex-wrap items-center gap-2 pr-8 text-sm">
             <span className="min-w-0 break-words">漏洞复核 · {review?.finding_name || "未分类"}</span>
-            {review ? <Badge variant={statusVariant(review.status)}>{statusLabels[review.status]}</Badge> : null}
-            {review?.verdict ? (
-              <Badge variant={verdictVariant(review.verdict)}>{verdictLabels[review.verdict] ?? review.verdict}</Badge>
+            {review ? <Badge variant={statusVariant(review.status)}>{retestStatusLabel(review.status)}</Badge> : null}
+            {review?.status === "completed" && review.verdict ? (
+              <Badge
+                variant={retestDisplayVariant(review)}
+                className={cn(
+                  retestDisplayTone(review) === "success" &&
+                    "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400",
+                  retestDisplayTone(review) === "warning" &&
+                    "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-400",
+                )}
+              >
+                {retestDisplayLabel(review)}
+              </Badge>
             ) : null}
           </DialogTitle>
           <DialogDescription className="text-xs">
@@ -154,6 +145,12 @@ export function FindingReviewDialog({
             <p className="text-muted-foreground text-xs break-words">
               <span className="text-foreground font-medium">复核说明：</span>
               {review.notes}
+            </p>
+          ) : null}
+          {review?.error ? (
+            <p className="text-destructive text-xs break-words">
+              <span className="font-medium">复核记录：</span>
+              {review.error}
             </p>
           ) : null}
         </DialogHeader>

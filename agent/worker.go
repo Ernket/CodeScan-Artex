@@ -175,12 +175,12 @@ func NewWorker(prov llm.Provider, model, workDir string, tx *transcript.Store, w
 
 // defaultToolsExcept returns the code-audit通用工具集 minus the named tools (by
 // CoreTool.Name()). Used to trim tools an agent shouldn't have.
-func defaultToolsExcept(exclude ...string) []actool.CoreTool {
+func defaultToolsExcept(taskDir string, exclude ...string) []actool.CoreTool {
 	drop := make(map[string]bool, len(exclude))
 	for _, n := range exclude {
 		drop[n] = true
 	}
-	all := CodeAuditTools()
+	all := CodeAuditTools(taskDir)
 	out := make([]actool.CoreTool, 0, len(all))
 	for _, t := range all {
 		if !drop[t.Name()] {
@@ -419,11 +419,14 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// base = 本 worker 的领域工具 ∪ host 工具（traffic 等）∪ 代码审计通用文件工具；
 	// 之后再并入该 agent 可见的 skills。收尾阶段要禁用的工具走
 	// Settlement.DisabledTools（见下面的 wrapupSettlement），本地不再单独做门禁。
+	// 本任务的工作目录 <workDir>/tasks/<taskID>：Grep 只能在这里搜索
+	// （source/deps/sourceref/本次意图目录都在其下），不能越界到其他任务或宿主机。
+	taskDir := ensureRunDir(w.workDir, taskID, 0)
 	base := append(tsx.WorkerTools(), w.extraTools...)
 	// worker 与其它角色一样拿完整的代码审计通用工具集（Read/Write/Edit/MultiEdit/LS/Glob/Grep）：
 	// 代码审计全靠 Grep/Glob 定位入口与危险函数，缺了检索能力就只能整文件乱读；
 	// 出网/命令执行类工具已由 CodeAuditTools + stripCodeAuditDeniedTools 全局剔除。
-	base = append(base, defaultToolsExcept()...)
+	base = append(base, defaultToolsExcept(taskDir)...)
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID})
 	historyGuidance := tsx.useSourceHistory(w.workDir)
 	ctx = withSourceHistory(ctx, historyGuidance, tsx)

@@ -80,6 +80,17 @@ func normalizeArchivedFindingVersions(raw json.RawMessage) (json.RawMessage, err
 				row[key] = 0
 			}
 		}
+		// v1..v3 archives predate version-fix annotations. json_populate_recordset
+		// bypasses column defaults, so absent NOT NULL text columns must be filled
+		// explicitly or restoring an old archive fails on NULL.
+		for _, key := range []string{"fixed_version_label", "fixed_version_digest"} {
+			if row[key] == nil {
+				row[key] = ""
+			}
+		}
+		if _, ok := row["fixed_version_id"]; !ok {
+			row["fixed_version_id"] = nil
+		}
 	}
 	return json.Marshal(rows)
 }

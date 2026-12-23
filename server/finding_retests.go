@@ -104,14 +104,23 @@ func (s *Server) startFindingRetest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Notes string `json:"notes"`
+		Notes     string `json:"notes"`
+		VersionID string `json:"version_id"`
 	}
 	if !decodeConversationRequest(w, r, &req) {
 		return
 	}
 	req.Notes = strings.TrimSpace(req.Notes)
+	req.VersionID = strings.TrimSpace(req.VersionID)
 	if utf8.RuneCountInString(req.Notes) > 4000 {
 		writeErr(w, 400, "复测补充说明最多 4000 个字符")
+		return
+	}
+	// 版本可选：空 / baseline = 原任务基线（保持原「真实性复核」）。其它值必须是
+	// 本漏洞所属任务下仍可用（未删除、源码存在）的候选版本。
+	versioned := req.VersionID != "" && req.VersionID != "baseline"
+	if versioned && !db.ValidTaskVersionID(req.VersionID) {
+		writeErr(w, 404, "version not found")
 		return
 	}
 	// 部门访客只读：发起复测会写入复测记录并起会话，按写权限校验。
@@ -131,6 +140,43 @@ func (s *Server) startFindingRetest(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "区间发现只按固定提交的静态证据复核，不启动通用复测")
 		return
 	}
+	var targetVersion *db.TaskVersion
+	if versioned {
+		if f.TaskID == nil {
+			writeErr(w, 409, "该漏洞没有所属任务，不能选择源码版本进行核验")
+			return
+		}
+		task, ok := s.m.Task(strconv.FormatInt(*f.TaskID, 10))
+		if !ok || task == nil {
+			writeErr(w, 409, "所属任务当前未加载，无法选择源码版本")
+			return
+		}
+		release, admitted := s.beginTaskVersionMutation(task.ID)
+		if !admitted {
+			writeErr(w, 409, "任务正在归档或删除，暂时无法发起版本核验")
+			return
+		}
+		defer release()
+		v, verr := pg.GetTaskVersion(r.Context(), *f.TaskID, req.VersionID)
+		if verr != nil {
+			writeErr(w, 500, verr.Error())
+			return
+		}
+		if v == nil {
+			writeErr(w, 404, "所选源码版本不存在或已删除")
+			return
+		}
+		sourceAbs, exists := s.taskVersionSourceAbs(v)
+		if !exists {
+			writeErr(w, 409, "所选版本的源码目录不存在或已清理，无法核验")
+			return
+		}
+		if err := verifyTaskVersionDigest(v, sourceAbs); err != nil {
+			writeErr(w, 409, "所选版本完整性校验失败："+err.Error()+"，请重新上传该版本后再核验")
+			return
+		}
+		targetVersion = v
+	}
 	a, err := pg.GetAgentByKey(db.FindingRetestAgentKey)
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -140,7 +186,13 @@ func (s *Server) startFindingRetest(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "漏洞复测 Agent 不存在或未启用，请在 Agent 管理中配置 retester")
 		return
 	}
-	for _, key := range []string{"get_finding_retest_context", "record_finding_retest_result"} {
+	requiredTools := []string{"get_finding_retest_context", "record_finding_retest_result"}
+	if versioned {
+		// 版本核验用文件级差异摘要定位改动；未绑定该工具时如实拒绝，而不是让
+		// 会话跑到一半才发现自己拿不到差异。
+		requiredTools = append(requiredTools, "get_finding_version_changes")
+	}
+	for _, key := range requiredTools {
 		t, err := pg.GetTool(key)
 		if err != nil {
 			writeErr(w, 500, err.Error())
@@ -159,9 +211,22 @@ func (s *Server) startFindingRetest(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 503, "服务正在停止")
 		return
 	}
-	retest, conv, created, err := pg.CreateFindingRetest(r.Context(), id, req.Notes)
+	var (
+		retest  *db.FindingRetest
+		conv    *db.Conversation
+		created bool
+	)
+	if targetVersion != nil {
+		retest, conv, created, err = pg.CreateFindingRetestForVersion(r.Context(), id, req.Notes, targetVersion.ID)
+	} else {
+		retest, conv, created, err = pg.CreateFindingRetest(r.Context(), id, req.Notes)
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		writeErr(w, 404, "finding not found")
+		return
+	}
+	if errors.Is(err, db.ErrTaskVersionNotFound) {
+		writeErr(w, 404, "所选源码版本不存在或已删除")
 		return
 	}
 	if err != nil {
@@ -222,7 +287,38 @@ func (s *Server) findingRetestTools() []actool.CoreTool {
 				if f != nil && f.TaskID != nil {
 					if task, ok := s.m.Task(strconv.FormatInt(*f.TaskID, 10)); ok {
 						out["task_id"] = *f.TaskID
-						if abs, ok := s.taskSourceAbs(task); ok {
+						if r.TargetVersionLabel != "" {
+							// 版本修复核验：source_root 指向目标版本（被核验的新版源码）；
+							// 原基线单独给出，供对照原始证据。目标版本没有生成全量索引，
+							// 不把基线的 source_index 冒充成新版地图。
+							out["review_mode"] = "version_fix"
+							if baseAbs, ok := s.taskSourceAbs(task); ok {
+								out["baseline_source_root"] = baseAbs
+							}
+							targetInfo := map[string]any{
+								"id": r.TargetVersionID, "label": r.TargetVersionLabel, "digest": r.TargetVersionDigest,
+								"source_available": false, "source_purged": r.TargetVersionPurged,
+							}
+							if !r.TargetVersionPurged && r.TargetVersionID != "" {
+								if v, verr := s.m.pg.GetTaskVersion(ctx, *f.TaskID, r.TargetVersionID); verr == nil && v != nil {
+									if abs, ok := s.taskVersionSourceAbs(v); ok {
+										if integrityErr := verifyTaskVersionDigest(v, abs); integrityErr == nil {
+											out["source_root"] = abs
+											targetInfo["source_root"] = abs
+											targetInfo["source_available"] = true
+											out["source_hint"] = "本轮是版本修复核验。source_root 是目标版本源码根的绝对路径，核对漏洞必须用 Read/Grep 打开它：确认原证据所述的入口、可控输入与危险操作在目标版本中是否仍成立。baseline_source_root 是原始基线，仅供对照；原证据中的文件:行号属于原基线，目标版本行号可能偏移。先调用 get_finding_version_changes 查看两版本的文件级差异，再读取目标版本相关源码；变更列表只是导航，结论必须以目标版本源码为依据。"
+										} else {
+											targetInfo["integrity_error"] = integrityErr.Error()
+										}
+									}
+								}
+							}
+							if _, ok := out["source_root"]; !ok {
+								out["source_hint"] = "目标版本的源码已清理、不可读，或内容与登记摘要不一致，无法继续做源码核验。请如实说明阻塞原因并在可能时保存 inconclusive；历史结论不会因此被删除。"
+							}
+							out["target_version"] = targetInfo
+						} else if abs, ok := s.taskSourceAbs(task); ok {
+							// 原基线真实性复核：保持既有字段与行为不变。
 							out["source_root"] = abs
 							idx := filepath.Join(filepath.Dir(abs), SourceRefDirName, "INDEX.md")
 							if fi, err := os.Stat(idx); err == nil && !fi.IsDir() {
@@ -236,15 +332,15 @@ func (s *Server) findingRetestTools() []actool.CoreTool {
 				return jsonResult(out)
 			}),
 		wrTool("record_finding_retest_result",
-			"为当前复核会话保存唯一结论；原漏洞证据与报告正文保持不变。"+
-				"**自动复核**（漏洞落库后平台自动起的会话）必须额外给出 severity：verdict=confirmed 时它是复核后的等级，可以低于原报告——黑盒攻击链闭不上就该降级；"+
-				"系统随即把漏洞状态改为「已确认」并写入该等级，refuted 改为「误报」，inconclusive 保留原状态。"+
-				"人工发起的复核不接受 severity，等级只能由自动复核或人在详情页调整。"+
-				"必须提供基于源码的复核依据，无法确认时写明阻塞原因。",
+			"为当前复核会话保存唯一结论；原漏洞证据与报告正文保持不变。结论词表由会话模式决定："+
+				"① 未选择源码版本的原基线复核（人工）：verdict=confirmed 表示漏洞真实并置为已确认，refuted 表示不成立并置为误报，inconclusive 保留原状态。"+
+				"② 选择了任务源码版本的「版本修复核验」（人工）：verdict=fixed 表示原漏洞在目标版本中已不成立，系统将漏洞置为已修复并记录目标版本；still_vulnerable 表示仍存在、partial 表示部分入口仍存在，二者都把漏洞置为已确认并清除旧的修复版本标注；inconclusive 表示缺源码等无法判断并保留原状态。只做静态源码核验，不发起请求、不执行代码。"+
+				"③ **自动复核**（漏洞落库后平台自动起的会话）必须额外给出 severity：verdict=confirmed 时它是复核后的等级，可以低于原报告；confirmed 置为已确认并写入该等级，refuted 改为误报，inconclusive 保留原状态；只接受 confirmed/refuted/inconclusive。"+
+				"人工复核不接受 severity，等级只能由自动复核或人在详情页调整。必须提供基于源码的复核依据，无法确认时写明阻塞原因。",
 			objSchema(map[string]any{
-				"verdict":  map[string]any{"type": "string", "enum": []string{"confirmed", "refuted", "inconclusive"}},
+				"verdict":  map[string]any{"type": "string", "enum": []string{"confirmed", "refuted", "inconclusive", "fixed", "still_vulnerable", "partial"}},
 				"summary":  strParam("本次复核结论摘要"),
-				"evidence": strParam("Markdown：黑盒攻击链逐段判定（入口可达/输入可控/危害可达成）、复核过的文件:行号、原证据逐条核对结果、等级理由；无法确认则列出已检查内容和阻塞原因"),
+				"evidence": strParam("Markdown：复核过的文件:行号与核对结果、结论依据；原基线复核/自动复核写黑盒攻击链逐段判定与等级理由，版本修复核验写目标版本中原因果链是否成立、各锚定入口是否已阻断或仍有残留、是否发现等价绕过；无法判断则列出已检查内容和阻塞原因"),
 				"severity": map[string]any{"type": "string", "enum": []string{"critical", "high", "medium", "low"},
 					"description": "复核后的等级。自动复核且 verdict=confirmed 时必填（可与原等级不同，降级常见）；verdict=refuted/inconclusive 或人工复核时省略。"},
 			}, "verdict", "summary", "evidence"), func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
@@ -277,6 +373,12 @@ func (s *Server) findingRetestTools() []actool.CoreTool {
 				}
 				if severity != "" {
 					return actool.Errorf("人工复核不修改漏洞等级，请省略 severity；等级由自动复核或人在漏洞详情页调整"), nil
+				}
+				if r.TargetVersionLabel != "" {
+					if err := s.m.pg.RecordFindingVersionRetestResult(ctx, convID, a.Verdict, a.Summary, a.Evidence); err != nil {
+						return actool.Errorf(err.Error()), nil
+					}
+					return jsonResult(map[string]any{"saved": true, "verdict": a.Verdict, "mode": "version_fix", "target_version_label": r.TargetVersionLabel})
 				}
 				if err := s.m.pg.RecordFindingRetestResult(ctx, convID, a.Verdict, a.Summary, a.Evidence); err != nil {
 					return actool.Errorf(err.Error()), nil
@@ -373,6 +475,7 @@ func (s *Server) findingRetestTools() []actool.CoreTool {
 					"coverage": coverage,
 				})
 			}),
+		s.toolFindingVersionChanges(),
 	}
 }
 
@@ -457,6 +560,114 @@ func (s *Server) migrateRetesterPromptPackets() error {
 	return s.m.pg.SetSetting(settingRetesterPacketsMigrated, "1")
 }
 
+// settingRetesterVersionsMigrated marks the one-time upgrade of the built-in
+// retester prompt to the version-aware body (v3). Like the earlier migrations it
+// only replaces a prompt still owned by the system; a user-edited prompt stays.
+const settingRetesterVersionsMigrated = "retester.versions_v1"
+
+func (s *Server) migrateRetesterPromptVersions() error {
+	if v, ok, err := s.m.pg.GetSetting(settingRetesterVersionsMigrated); err == nil && ok && v == "1" {
+		return nil
+	}
+	a, err := s.m.pg.GetAgentByKey(db.FindingRetestAgentKey)
+	if err != nil {
+		return err
+	}
+	if a != nil {
+		var text string
+		var by sql.NullString
+		err = s.m.pg.QueryRow(`SELECT p.template_text, p.updated_by FROM agents a
+			JOIN agent_prompts p ON p.id=a.current_prompt_id WHERE a.id=$1`, a.ID).Scan(&text, &by)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			// No prompt yet: seedPrompts / SeedPromptIfEmpty owns initial creation.
+		case err != nil:
+			return err
+		case by.Valid && by.String == "system" && text != agent.RetesterDefaultPrompt:
+			if _, err := s.m.pg.SavePrompt(a.ID, agent.RetesterDefaultPrompt, "补充版本修复核验能力", "system"); err != nil {
+				return err
+			}
+		}
+	}
+	return s.m.pg.SetSetting(settingRetesterVersionsMigrated, "1")
+}
+
+const settingRetesterDiffPaginationPromptMigrated = "retester.versions_diff_pagination_v1"
+
+// migrateRetesterPromptDiffPagination upgrades the v3 system prompt with the
+// paginated diff contract. It is a separate one-time migration because databases
+// that already ran retester.versions_v1 would otherwise keep the old wording,
+// which incorrectly treated an omitted file as unchanged even on a truncated
+// page. User-edited prompts are preserved.
+func (s *Server) migrateRetesterPromptDiffPagination() error {
+	if v, ok, err := s.m.pg.GetSetting(settingRetesterDiffPaginationPromptMigrated); err == nil && ok && v == "1" {
+		return nil
+	}
+	a, err := s.m.pg.GetAgentByKey(db.FindingRetestAgentKey)
+	if err != nil {
+		return err
+	}
+	if a != nil {
+		var text string
+		var by sql.NullString
+		err = s.m.pg.QueryRow(`SELECT p.template_text, p.updated_by FROM agents a
+			JOIN agent_prompts p ON p.id=a.current_prompt_id WHERE a.id=$1`, a.ID).Scan(&text, &by)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			// No prompt yet: seedPrompts / SeedPromptIfEmpty owns initial creation.
+		case err != nil:
+			return err
+		case by.Valid && by.String == "system" && text != agent.RetesterDefaultPrompt:
+			if _, err := s.m.pg.SavePrompt(a.ID, agent.RetesterDefaultPrompt, "差异分页与截断语义修正", "system"); err != nil {
+				return err
+			}
+		}
+	}
+	return s.m.pg.SetSetting(settingRetesterDiffPaginationPromptMigrated, "1")
+}
+
+const settingRetesterVersionToolsMigrated = "retester.version_review_tools_v1"
+
+// migrateRetesterVersionTools widens the persisted verdict enum of
+// record_finding_retest_result and upgrades its still-system description. The
+// tools table overrides code-defined schemas at runtime, so editing only Go code
+// would leave existing installs without the new version verdicts.
+func (s *Server) migrateRetesterVersionTools() error {
+	if v, ok, err := s.m.pg.GetSetting(settingRetesterVersionToolsMigrated); err == nil && ok && v == "1" {
+		return nil
+	}
+	const toolKey = "record_finding_retest_result"
+	row, err := s.m.pg.GetTool(toolKey)
+	if err != nil {
+		return err
+	}
+	if row != nil && row.System {
+		enum, _ := json.Marshal([]string{"confirmed", "refuted", "inconclusive", "fixed", "still_vulnerable", "partial"})
+		if _, err := s.m.pg.Exec(`UPDATE tools SET
+			schema=jsonb_set(schema, ARRAY['properties','verdict','enum'], $1::jsonb, true), updated_at=now()
+			WHERE key=$2 AND system`, string(enum), toolKey); err != nil {
+			return err
+		}
+		if strings.HasPrefix(row.Description, "为当前复核会话保存唯一结论；原漏洞证据与报告正文保持不变。") &&
+			!strings.Contains(row.Description, "版本修复核验") {
+			var builtin actool.CoreTool
+			for _, t := range s.findingRetestTools() {
+				if t.Name() == toolKey {
+					builtin = t
+					break
+				}
+			}
+			if builtin != nil {
+				if _, err := s.m.pg.Exec(`UPDATE tools SET description=$1, updated_at=now()
+					WHERE key=$2 AND system AND description=$3`, builtin.Description(), toolKey, row.Description); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return s.m.pg.SetSetting(settingRetesterVersionToolsMigrated, "1")
+}
+
 // Seed the editable agent atomically, without an automatic discovery trigger.
 // Once seeded, user edits/deletion survive restarts; a pre-existing key is kept.
 func (s *Server) seedFindingRetester() error {
@@ -509,12 +720,60 @@ func (s *Server) seedFindingRetester() error {
 }
 
 func (s *Server) finishRetest(id int64, status, reason string) {
-	if err := s.m.pg.FinishFindingRetest(id, status, reason); err != nil {
+	unapplied := ""
+	if status == "completed" {
+		r, err := s.m.pg.FindingRetestByID(context.Background(), id)
+		if err != nil {
+			log.Printf("[retest %d] 读取目标版本校验信息失败：%v", id, err)
+			unapplied = "无法校验目标版本源码完整性，结论仅留存，未更新漏洞"
+		} else if r != nil && r.TargetVersionLabel != "" && r.Verdict != "" &&
+			r.Verdict != db.VerdictInconclusive && !r.TargetVersionPurged {
+			if err := s.verifyReviewTargetVersion(r); err != nil {
+				unapplied = "目标版本源码完整性校验失败（" + err.Error() + "），结论仅留存，未更新漏洞"
+			}
+		}
+	}
+	var err error
+	if unapplied != "" {
+		err = s.m.pg.FinishFindingRetestUnapplied(id, status, reason, unapplied)
+	} else {
+		err = s.m.pg.FinishFindingRetest(id, status, reason)
+	}
+	if err != nil {
 		// Surface failure to the conversation runner rather than inventing a result.
 		log.Printf("[retest %d] finish: %v", id, err)
+		return
+	}
+	if unapplied != "" {
+		log.Printf("[retest %d] %s", id, unapplied)
 		return
 	}
 	// 复核结论已封存：只有确实把漏洞置为已确认时才会回填知识库/派入库员
 	// （见 server/kb_curator_auto.go 的 afterFindingRetestFinished）。
 	s.afterFindingRetestFinished(id)
+}
+
+func (s *Server) verifyReviewTargetVersion(r *db.FindingRetest) error {
+	if r == nil || r.TargetVersionID == "" {
+		return errors.New("目标版本记录不存在")
+	}
+	f, err := s.m.pg.GetFinding(r.FindingID)
+	if err != nil {
+		return fmt.Errorf("读取所属漏洞失败：%w", err)
+	}
+	if f == nil || f.TaskID == nil {
+		return errors.New("漏洞或所属任务已不存在")
+	}
+	v, err := s.m.pg.GetTaskVersion(context.Background(), *f.TaskID, r.TargetVersionID)
+	if err != nil {
+		return fmt.Errorf("读取目标版本失败：%w", err)
+	}
+	if v == nil {
+		return errors.New("目标版本已删除或不存在")
+	}
+	abs, ok := s.taskVersionSourceAbs(v)
+	if !ok {
+		return errors.New("目标版本源码目录不存在或不可读")
+	}
+	return verifyTaskVersionDigest(v, abs)
 }

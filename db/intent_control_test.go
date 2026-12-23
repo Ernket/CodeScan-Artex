@@ -64,12 +64,14 @@ func TestCancelIntentPreservesTokenMeteringWithoutDoubleCount(t *testing.T) {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
 	defer d.Close()
-	expID, err := d.CreateExploration("cancel token rollup", "preserve consumed tokens")
+	// TokenDailyAll 按「调用者可见的任务」聚合（JOIN tasks 做权限收敛）；这里必须建
+	// 真实任务，而不是只建一个孤立的 exploration，否则令牌账本没有归属任务。
+	task, err := d.CreateTask("cancel token rollup", "preserve consumed tokens", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer d.Exec(`DELETE FROM explorations WHERE id=$1`, expID)
-	store := d.Exploration(expID)
+	defer func() { _ = d.DeleteTask(task.ID) }()
+	store := d.Exploration(task.ExplorationID)
 	intentID, err := store.AddIntent(map[string]any{"summary": "cancelled"}, 1, nil, "planner")
 	if err != nil {
 		t.Fatal(err)
@@ -172,7 +174,7 @@ func TestCancelIntentPreservesTokenMeteringWithoutDoubleCount(t *testing.T) {
 			WHERE metadata->>'token_day'=TO_CHAR(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD')
 		) FROM activity
 		WHERE exploration_id=$1 AND worker='token-ledger' AND kind='result'
-		  AND metadata->>'cancelled_intent_id'=$2`, expID, fmt.Sprint(intentID)).Scan(&rollups, &datedRollups); err != nil {
+		  AND metadata->>'cancelled_intent_id'=$2`, task.ExplorationID, fmt.Sprint(intentID)).Scan(&rollups, &datedRollups); err != nil {
 		t.Fatal(err)
 	}
 	if rollups != 3 || datedRollups != rollups {

@@ -16,7 +16,9 @@ import (
 )
 
 const (
-	TaskArchiveFormatVersion       = 3
+	// v4 adds task_versions and finding fixed-version annotations. Older packages
+	// (v1..v3) remain restorable: the table/columns are optional and normalized.
+	TaskArchiveFormatVersion       = 4
 	TaskArchiveLegacyFormatVersion = 1
 	TaskArchiveLLMRecordsPath      = "database/llm_records.ndjson"
 )
@@ -638,7 +640,12 @@ func (d *DB) snapshotTaskArchive(taskID int64, llmRecords io.Writer) (*TaskArchi
 		{"task_dreamer_activity", `SELECT * FROM task_dreamer_activity WHERE task_id=$1 ORDER BY activity_id`, []any{taskID}},
 		{"task_dreamer_batches", `SELECT * FROM task_dreamer_batches WHERE task_id=$1 ORDER BY id`, []any{taskID}},
 		{"task_scope", `SELECT * FROM task_scope WHERE task_id=$1 ORDER BY id`, []any{taskID}},
+		{"task_versions", `SELECT * FROM task_versions WHERE task_id=$1 ORDER BY created_at,id`, []any{taskID}},
 		{"findings", `SELECT * FROM findings WHERE task_id=$1 ORDER BY id`, []any{taskID}},
+		// Review history is task-owned through its finding. Archiving deletes
+		// findings (which cascades finding_retests), so the rows must travel in
+		// the package and be restored after findings/task_versions exist.
+		{"finding_retests", `SELECT r.* FROM finding_retests r JOIN findings f ON f.id=r.finding_id WHERE f.task_id=$1 ORDER BY r.id`, []any{taskID}},
 		// Project-scoped access judgements are part of the task's audit data.
 		// Older packages do not contain this table; restore treats it as optional.
 		{"endpoint_access_assessments", `SELECT * FROM endpoint_access_assessments WHERE task_id=$1 ORDER BY id`, []any{taskID}},
