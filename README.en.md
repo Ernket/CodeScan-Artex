@@ -399,7 +399,7 @@ flowchart TB
 
 ## Installation
 
-> Requires **PostgreSQL** and **Go >= 1.26**; embedding the frontend additionally requires **Node.js / npm**. An **LLM** must be configured (`ANTHROPIC_API_KEY` or `OPENAI_API_KEY`, or set it in the UI). Decompiling dependency source needs **Java (JRE 8+)** on the machine; the CFR decompiler is compiled into the binary, no extra download needed. **Semgrep and OWASP Noir are optional external tools and are not bundled**: install them yourself when needed and point the system settings or configuration at their executables to enable them.
+> Requires **PostgreSQL** and **Go >= 1.26**; embedding the frontend additionally requires **Node.js / npm**. An **LLM** must be configured (`ANTHROPIC_API_KEY` or `OPENAI_API_KEY`, or set it in the UI; for compatible endpoints, set `ARTEX_LLM_BASE_URL` / `ARTEX_LLM_MODEL` — see "Model configuration (LLM)"). Decompiling dependency source needs **Java (JRE 8+)** on the machine; the CFR decompiler is compiled into the binary, no extra download needed. **Semgrep and OWASP Noir are optional external tools and are not bundled**: install them yourself when needed and point the system settings or configuration at their executables to enable them.
 
 ### Build from source (the only installation method)
 
@@ -472,8 +472,7 @@ Or just run `./update.sh`: optional `git pull` → rebuild the frontend → rebu
 }
 ```
 
-**LLM**: `export ANTHROPIC_API_KEY=sk-...` (or `OPENAI_API_KEY`), or fill it in on the "LLM config" page in the UI.
-Optional: `ARTEX_LLM_PROVIDER` / `ARTEX_LLM_MODEL` / `ARTEX_LLM_BASE_URL` / `ARTEX_LLM_PROXY`.
+**LLM**: `export ANTHROPIC_API_KEY=sk-...` (or `OPENAI_API_KEY`), or fill it in on the "LLM config" page in the UI. For all fields, base URLs and precedence, see "Model configuration (LLM)" below.
 
 **Concurrency**: the number of work agents per task is configured in "System Settings" (default 3).
 
@@ -483,9 +482,33 @@ Optional: `ARTEX_LLM_PROVIDER` / `ARTEX_LLM_MODEL` / `ARTEX_LLM_BASE_URL` / `ART
 | --- | --- |
 | `ARTEX_PG_DSN` | Full Postgres DSN; takes precedence over `config.json` |
 | `ARTEX_SKILL_DIR` | Skill root directory (defaults to `skills/` next to the executable) |
-| `ARTEX_LLM_PROVIDER` / `ARTEX_LLM_MODEL` / `ARTEX_LLM_BASE_URL` | Override LLM provider / model / endpoint |
+| `ARTEX_LLM_PROVIDER` / `ARTEX_LLM_MODEL` / `ARTEX_LLM_BASE_URL` | Set LLM provider / model / endpoint (effective only when no UI profile is active) |
 
 **Common start flag**: `./start.sh -addr :7878` (`-addr` for frontend + API, default `:7878`). The start script passes arguments through to `artex` verbatim.
+
+### Model configuration (LLM)
+
+Two ways — use either:
+
+- **UI (recommended)**: open the "LLM config" page → "Model profiles", create a profile and mark it active. Multiple profiles are supported, with optional polling and failover; agents or tasks can also be bound to a specific profile.
+- **Environment variables**: suited to containers / headless deployments, read at startup.
+
+> **Precedence**: an active UI profile stored in the database takes precedence over the environment; `ARTEX_LLM_*` is only read when there is no active profile in the database. If you have already configured a profile in the UI, changing the environment variables has no effect.
+
+Environment variables (`FromEnv()` in `agent/provider.go`):
+
+| Variable | Purpose |
+| --- | --- |
+| `ARTEX_LLM_BASE_URL` | Endpoint base URL. For OpenAI format, include `/v1` (e.g. `https://your-host/v1`); the provider appends `/chat/completions` or `/responses`. For Anthropic format, use the host root; the provider appends `/v1/messages`. |
+| `ARTEX_LLM_MODEL` | Model ID |
+| `ARTEX_LLM_PROVIDER` | `anthropic` (default), `openai`, or `openai-responses`; inferred from the key that is set when left empty |
+| `ARTEX_LLM_PROXY` | Optional `http`/`https`/`socks5` proxy. Empty means direct — it does not fall back to `HTTP_PROXY` / `HTTPS_PROXY`. |
+| `ARTEX_LLM_STREAM` | Optional; `false` / `0` / `off` / `no` disables streaming and switches to non-streaming mode |
+| `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` | Credentials for the matching format (`anthropic` reads only the former; `openai` / `openai-responses` read only the latter) |
+
+**Compatible endpoints**: any service speaking an OpenAI- or Anthropic-compatible protocol works (self-hosted gateways or hosted third-party models); the model must support tool/function calling. With environment variables, set the base URL to the root path as listed above; in the UI, a full endpoint URL also works — the suffix (`/chat/completions`, `/responses`, `/v1/messages`) is stripped automatically.
+
+**UI profile fields**: format, model, base URL, API key, proxy, custom session header (per-session id for prompt caching / sticky routing), context window (K tokens), rate limits (per second / per minute), streaming / non-streaming, `max_tokens` and its field name (`max_tokens` / `max_completion_tokens`), `thinking` toggle, `reasoning_effort` level, retries and backoff. If a gateway's SSE implementation is incomplete, turn streaming off.
 
 ### Java dependency reading and decompilation (optional)
 

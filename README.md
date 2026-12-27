@@ -399,7 +399,7 @@ flowchart TB
 
 ## 安装
 
-> 依赖 **PostgreSQL**、**Go >= 1.26**；内嵌前端还需要 **Node.js / npm**。需配置 **LLM**（`ANTHROPIC_API_KEY` 或 `OPENAI_API_KEY`，也可在 UI 里配）。反编译依赖源码需要本机 **Java（JRE 8+）**；反编译器 CFR 已编进二进制，无需额外下载。**Semgrep 与 OWASP Noir 都是可选的外部工具，不随发布包分发**：需要时自行安装，并在系统设置或配置里指向可执行文件后才会启用。
+> 依赖 **PostgreSQL**、**Go >= 1.26**；内嵌前端还需要 **Node.js / npm**。需配置 **LLM**（`ANTHROPIC_API_KEY` 或 `OPENAI_API_KEY`，也可在 UI 里配；使用兼容端点时通过 `ARTEX_LLM_BASE_URL` / `ARTEX_LLM_MODEL` 指定，详见「模型配置（LLM）」）。反编译依赖源码需要本机 **Java（JRE 8+）**；反编译器 CFR 已编进二进制，无需额外下载。**Semgrep 与 OWASP Noir 都是可选的外部工具，不随发布包分发**：需要时自行安装，并在系统设置或配置里指向可执行文件后才会启用。
 
 ### 从源码编译（唯一安装方式）
 
@@ -472,8 +472,7 @@ CGO_ENABLED=0 go build -tags embedui -trimpath -o codescan-artex ./cmd/artex
 }
 ```
 
-**LLM**：`export ANTHROPIC_API_KEY=sk-...`（或 `OPENAI_API_KEY`），也可在 UI 的「LLM 配置」页填写。
-可选：`ARTEX_LLM_PROVIDER` / `ARTEX_LLM_MODEL` / `ARTEX_LLM_BASE_URL` / `ARTEX_LLM_PROXY`。
+**LLM**：`export ANTHROPIC_API_KEY=sk-...`（或 `OPENAI_API_KEY`），也可在 UI 的「LLM 配置」页填写。完整字段、Base URL 与优先级见下文「模型配置（LLM）」。
 
 **并发**：每个任务的 work agent 数在「系统设置」里配置（默认 3）。
 
@@ -483,9 +482,33 @@ CGO_ENABLED=0 go build -tags embedui -trimpath -o codescan-artex ./cmd/artex
 | --- | --- |
 | `ARTEX_PG_DSN` | 直接给出 Postgres 连接串，优先于 `config.json` |
 | `ARTEX_SKILL_DIR` | 技能根目录（默认可执行文件旁的 `skills/`） |
-| `ARTEX_LLM_PROVIDER` / `ARTEX_LLM_MODEL` / `ARTEX_LLM_BASE_URL` | 覆盖 LLM 供应商 / 模型 / 端点 |
+| `ARTEX_LLM_PROVIDER` / `ARTEX_LLM_MODEL` / `ARTEX_LLM_BASE_URL` | 设置 LLM 供应商 / 模型 / 端点（无激活的 UI 档位时生效） |
 
 **常用启动参数**：`./start.sh -addr :7878`（`-addr` 前端 + API，默认 `:7878`）。启动脚本会把参数原样透传给 `artex`。
+
+### 模型配置（LLM）
+
+两种方式任选其一：
+
+- **UI（推荐）**：进入「LLM 配置」页 →「模型配置」，新建档位并设为激活。支持多个档位，可开启轮询与故障转移；也可在 Agent 或任务上单独绑定档位。
+- **环境变量**：适合容器 / 无头部署，启动时读取。
+
+> **优先级**：数据库里已激活的 UI 档位优先于环境变量；只有数据库里没有激活档位时才会读取 `ARTEX_LLM_*`。已在 UI 配过的话，改环境变量不会生效。
+
+环境变量（`agent/provider.go` 的 `FromEnv()`）：
+
+| 变量 | 作用 |
+| --- | --- |
+| `ARTEX_LLM_BASE_URL` | 端点地址。OpenAI 格式填到 `/v1`（如 `https://your-host/v1`，程序会补 `/chat/completions` 或 `/responses`）；Anthropic 格式填根地址（程序会补 `/v1/messages`） |
+| `ARTEX_LLM_MODEL` | 模型 ID |
+| `ARTEX_LLM_PROVIDER` | `anthropic`（默认）/ `openai` / `openai-responses`；留空时按已设置的 Key 推断 |
+| `ARTEX_LLM_PROXY` | 可选，`http` / `https` / `socks5` 代理；留空为直连，不回退到 `HTTP_PROXY` / `HTTPS_PROXY` |
+| `ARTEX_LLM_STREAM` | 可选，设为 `false` / `0` / `off` / `no` 时关闭流式，改走非流式 |
+| `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` | 对应格式的密钥（`anthropic` 只读前者，`openai` / `openai-responses` 只读后者） |
+
+**兼容端点**：任何 OpenAI / Anthropic 兼容协议的服务都可以接入（自建网关、第三方托管模型均可），模型需支持工具调用（tool / function calling）。环境变量方式下 Base URL 按上表填根路径；在 UI 档位里填完整端点 URL 也可以，程序会自动去掉 `/chat/completions`、`/responses`、`/v1/messages` 后缀。
+
+**UI 档位字段**：格式、模型、Base URL、API Key、代理、自定义会话头（按会话 id 做提示缓存 / 粘性路由）、上下文窗口（K token）、限速（每秒 / 每分钟）、流式 / 非流式、`max_tokens` 及字段名（`max_tokens` / `max_completion_tokens`）、`thinking` 开关、`reasoning_effort` 强度、重试与退避。网关 SSE 实现不完整时，关闭流式即可。
 
 ### Java 依赖读取与反编译（可选）
 
