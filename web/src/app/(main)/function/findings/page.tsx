@@ -864,8 +864,8 @@ export default function FindingsPage() {
               type="search"
               value={search}
               onChange={(event) => setSearch(event.target.value)}
-              placeholder="检索漏洞内容"
-              aria-label="检索漏洞内容"
+              placeholder="检索漏洞内容 / 规则 / 来源线索"
+              aria-label="检索漏洞内容、规则或来源线索"
             />
             <InputGroupAddon>
               <SearchIcon aria-hidden="true" />

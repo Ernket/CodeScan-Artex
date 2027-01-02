@@ -334,10 +334,14 @@ type RecordFindingInput struct {
 	// IssueTypes 是审计模型可选提供的受控问题类型（见 issue_types.go）。缺失或
 	// 不合法时按标题/原始类别/摘要做确定性补标；显式提供的合法标签优先。
 	IssueTypes []string
-	// DedupeKey 是可选的幂等键（由调用方按"漏洞类别 + 证据"算好）。非空时同一任务内
+	// DedupeKey 是可选的幂等键（由调用方按位置或"漏洞类别 + 证据"算好）。非空时同一任务内
 	// 同键只保留一条漏洞：重复上报返回已有记录（RecordedFinding.Deduped=true），
 	// 并把这次带来的新资产锚点补并进去。
 	DedupeKey string
+	// SourceRuleID / SourceLead 记录漏洞来源的静态扫描线索（可选，旧调用方留空）。
+	// SourceLead 格式通常为 rule_id@path:line；仅用于溯源与复核，不影响漏洞结论。
+	SourceRuleID string
+	SourceLead   string
 	// SeverityRaw 由 RecordFindingTx 填写（模型原始等级，仅在 severity 被收敛时非空），
 	// 调用方不需要设置。
 	SeverityRaw string
@@ -385,19 +389,38 @@ func RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput, pre
 	// 但会把这次带来的新资产锚点补并进去（同一缺陷在更多接口可达时，覆盖面不会因为
 	// 被判定为重复而缩小）。
 	if key := strings.TrimSpace(in.DedupeKey); key != "" {
-		existing, hit, err := findingByDedupeKeyTx(tx, in.TaskID, key)
+		existing, existingStatus, hit, err := findingByDedupeKeyTx(tx, in.TaskID, key)
 		if err != nil {
 			return nil, err
 		}
 		if hit {
-			if err := mergeFindingAssetsTx(tx, existing.FindingID, existing.NodeID, in.AssetIDs); err != nil {
-				return nil, err
+			if findingStatusAllowsRereport(existingStatus) {
+				// 已有同键记录被人工/自动复核判为误报、忽略或重复：不能再去重到它，
+				// 否则真实缺陷永远无法重新上报。把旧行的 dedupe_key 摘掉（保留历史记录），
+				// 让本次继续走新建流程并占用该幂等键。
+				if _, err := tx.Exec(`UPDATE findings SET dedupe_key=NULL WHERE id=$1`, existing.FindingID); err != nil {
+					return nil, err
+				}
+			} else {
+				if err := mergeFindingAssetsTx(tx, existing.FindingID, existing.NodeID, in.AssetIDs); err != nil {
+					return nil, err
+				}
+				if err := mergeFindingSourceTx(tx, existing.FindingID, existing.NodeID, in.SourceRuleID, in.SourceLead); err != nil {
+					return nil, err
+				}
+				existing.Deduped = true
+				return existing, nil
 			}
-			existing.Deduped = true
-			return existing, nil
 		}
 	}
 	fields := map[string]any{"vulnclass": in.VulnClass, "name": in.Name, "severity": in.Severity, "summary": in.Summary, "evidence": map[string]any{"by": in.Worker, "poc": in.Evidence}, "issue_types": issueTypes, "issue_types_origin": issueOrigin}
+	if v := strings.TrimSpace(in.SourceRuleID); v != "" {
+		fields["source_rule_id"] = v
+	}
+	if v := strings.TrimSpace(in.SourceLead); v != "" {
+		fields["source_lead"] = v
+		fields["lead_ref"] = v // 结构化引用别名：与 source_lead 同值，便于按 lead_ref 检索
+	}
 	var impactJSON any
 	if in.HistoryImpact != nil {
 		fields["history_impact"] = in.HistoryImpact
@@ -428,8 +451,8 @@ VALUES($1,'finding',$2,9,'confirmed',$3) RETURNING id`, in.ExplorationID, string
 		assets = []int64{}
 	}
 	raw, _ := json.Marshal(assets)
-	if err := tx.QueryRow(`INSERT INTO findings(task_id,node_id,vulnclass,name,severity,severity_raw,summary,evidence,worker,asset_ids,dedupe_key,history_impact,issue_types,issue_types_origin)
-VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,$10,NULLIF($11,''),$12,$13::text[],$14) RETURNING id`, in.TaskID, out.NodeID, in.VulnClass, in.Name, in.Severity, in.SeverityRaw, in.Summary, in.Evidence, in.Worker, string(raw), strings.TrimSpace(in.DedupeKey), impactJSON, issueTypes, issueOrigin).Scan(&out.FindingID); err != nil {
+	if err := tx.QueryRow(`INSERT INTO findings(task_id,node_id,vulnclass,name,severity,severity_raw,summary,evidence,worker,asset_ids,dedupe_key,history_impact,issue_types,issue_types_origin,source_rule_id,source_lead)
+VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,$10,NULLIF($11,''),$12,$13::text[],$14,$15,$16) RETURNING id`, in.TaskID, out.NodeID, in.VulnClass, in.Name, in.Severity, in.SeverityRaw, in.Summary, in.Evidence, in.Worker, string(raw), strings.TrimSpace(in.DedupeKey), impactJSON, issueTypes, issueOrigin, strings.TrimSpace(in.SourceRuleID), strings.TrimSpace(in.SourceLead)).Scan(&out.FindingID); err != nil {
 		// 并发下同一键会撞唯一索引（idx_findings_dedupe）。整个事务（含刚建的节点）随之
 		// 回滚，不留半条记录；调用方拿到明确原因，可用 list_findings 确认已有那条。
 		if strings.Contains(err.Error(), "idx_findings_dedupe") {
@@ -461,22 +484,96 @@ VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,$10,NULLIF($11,''),$12,$13::text[],$
 
 // findingByDedupeKeyTx looks up an existing finding by (task, dedupe key) inside the
 // caller's transaction. task_id may be NULL (orphan findings), so the comparison is
-// NULL-safe via IS NOT DISTINCT FROM.
-func findingByDedupeKeyTx(tx *sql.Tx, taskID int64, key string) (*RecordedFinding, bool, error) {
+// NULL-safe via IS NOT DISTINCT FROM. The status is returned so callers can decide
+// whether a triaged false-positive/ignored/duplicate row may be superseded.
+func findingByDedupeKeyTx(tx *sql.Tx, taskID int64, key string) (*RecordedFinding, string, bool, error) {
 	if strings.TrimSpace(key) == "" {
-		return nil, false, nil
+		return nil, "", false, nil
 	}
 	var out RecordedFinding
+	var status string
 	err := tx.QueryRow(`
-SELECT id, COALESCE(node_id,0) FROM findings
-WHERE task_id IS NOT DISTINCT FROM NULLIF($1,0) AND dedupe_key = $2`, taskID, key).Scan(&out.FindingID, &out.NodeID)
+SELECT id, COALESCE(node_id,0), COALESCE(status,'') FROM findings
+WHERE task_id IS NOT DISTINCT FROM NULLIF($1,0) AND dedupe_key = $2
+ORDER BY id DESC LIMIT 1`, taskID, key).Scan(&out.FindingID, &out.NodeID, &status)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, false, nil
+		return nil, "", false, nil
 	}
 	if err != nil {
-		return nil, false, err
+		return nil, "", false, err
 	}
-	return &out, true, nil
+	return &out, status, true, nil
+}
+
+func findingStatusAllowsRereport(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case FindingFalsePositive, FindingIgnored, FindingDuplicate:
+		return true
+	}
+	return false
+}
+
+// mergeFindingSourceTx backfills source_rule_id/source_lead on an existing finding
+// (and its graph node payload) when the incoming report carries provenance the old
+// row lacked. Existing non-empty values are never overwritten.
+func mergeFindingSourceTx(tx *sql.Tx, findingID, nodeID int64, ruleID, lead string) error {
+	ruleID, lead = strings.TrimSpace(ruleID), strings.TrimSpace(lead)
+	if findingID <= 0 || (ruleID == "" && lead == "") {
+		return nil
+	}
+	var curRule, curLead string
+	if err := tx.QueryRow(`SELECT COALESCE(source_rule_id,''), COALESCE(source_lead,'') FROM findings WHERE id=$1`, findingID).Scan(&curRule, &curLead); err != nil {
+		return err
+	}
+	newRule, newLead := curRule, curLead
+	if strings.TrimSpace(curRule) == "" && ruleID != "" {
+		newRule = ruleID
+	}
+	if strings.TrimSpace(curLead) == "" && lead != "" {
+		newLead = lead
+	}
+	if newRule != curRule || newLead != curLead {
+		if _, err := tx.Exec(`UPDATE findings SET source_rule_id=$2, source_lead=$3 WHERE id=$1`, findingID, newRule, newLead); err != nil {
+			return err
+		}
+	}
+	if nodeID <= 0 || (newRule == "" && newLead == "") {
+		return nil
+	}
+	var raw []byte
+	if err := tx.QueryRow(`SELECT payload FROM exploration_nodes WHERE id=$1`, nodeID).Scan(&raw); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(raw, &payload); err != nil || payload == nil {
+		return nil
+	}
+	changed := false
+	fill := func(key, val string) {
+		if strings.TrimSpace(val) == "" {
+			return
+		}
+		if cur, _ := payload[key].(string); strings.TrimSpace(cur) != "" {
+			return
+		}
+		payload[key] = val
+		changed = true
+	}
+	fill("source_rule_id", newRule)
+	fill("source_lead", newLead)
+	fill("lead_ref", newLead)
+	if !changed {
+		return nil
+	}
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(`UPDATE exploration_nodes SET payload=$2::jsonb WHERE id=$1`, nodeID, string(encoded))
+	return err
 }
 
 // mergeFindingAssetsTx folds this submission's asset ids into an existing finding:

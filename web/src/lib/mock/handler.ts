@@ -77,6 +77,12 @@ const mockDreamerSettings = new Map<string, { enabled: boolean; revision: string
 const mockConversations = structuredClone(D.conversations);
 const mockRetests: FindingRetest[] = [];
 const mockRetestMessages: Record<number, Activity[]> = {};
+// demo 静态扫描状态机：POST rescan 后第一次 GET 返回 running，第二次 GET 恢复 ok。
+type MockLeadsRescanState = { phase: "pending" | "running" };
+const mockLeadsRescan = new Map<string, MockLeadsRescanState>();
+// 与后端一致的 5 秒重扫冷却：冷却期内再次 POST 返回 429。
+const mockLeadsRescanCooldownMs = 5000;
+const mockLeadsRescanAt = new Map<string, number>();
 
 // ── 性能压测数据：大量漏洞复核会话 ──────────────────────────────────────────
 // 只挂在 demo 任务 t-acme-web 的漏洞上，用来观察「会话」页在内容多时的表现；
@@ -662,7 +668,7 @@ function mockFilterFindings(q: URLSearchParams): (typeof mockFindings)[number][]
 function mockFindingMatchesQuery(finding: (typeof mockFindings)[number], query: string | null): boolean {
   const needle = query?.trim().toLowerCase();
   if (!needle) return true;
-  return [finding.name, finding.vulnclass, finding.summary, finding.evidence, finding.report].some((value) =>
+  return [finding.name, finding.vulnclass, finding.summary, finding.evidence, finding.report, finding.source_rule_id, finding.source_lead].some((value) =>
     String(value ?? "")
       .toLowerCase()
       .includes(needle),
@@ -1178,6 +1184,25 @@ function parseBody(body?: BodyInit | null): Record<string, unknown> {
   } catch {
     return {};
   }
+}
+
+// 与后端 semgrep 配置语义一致：未关闭且当前生效的可执行文件非空即视为可用。
+// 只从当前覆盖值（semgrep_bin）与 config.json/env 值（semgrep_config_bin）派生，
+// 不再回落到旧的 semgrep_effective_bin，避免清空 bin 后残留旧值。
+function mockSemgrepEffectiveBin(s: typeof D.settings): string {
+  if (s.semgrep_disabled) return "";
+  return (s.semgrep_bin || s.semgrep_config_bin || "").trim();
+}
+
+function mockSemgrepAvailable(s: typeof D.settings): boolean {
+  return Boolean(mockSemgrepEffectiveBin(s));
+}
+
+// 扫描线索 DTO 里的 disabled/configured/available 全部从当前 settings 派生，不硬编码。
+function mockSemgrepLeadsState(): { disabled: boolean; configured: boolean; available: boolean } {
+  const disabled = Boolean(D.settings.semgrep_disabled);
+  const configured = !disabled && Boolean(mockSemgrepEffectiveBin(D.settings));
+  return { disabled, configured, available: configured };
 }
 
 let historyUpload: ReturnType<typeof demoSourceHistory> | undefined;
@@ -2489,13 +2514,25 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       finding_id: f.id,
       traffic_count: mockTrafficCount(f.id),
     });
+    // 与真后端一致：列表带「已生成/应生成」的接口报文覆盖度，任务页签与全局发现同源。
+    const withCoverage = (f: (typeof mockFindings)[number]) => {
+      const { interfaces } = mockPacketCoverage(f.id);
+      if (interfaces.length === 0) return withFid(f);
+      return {
+        ...withFid(f),
+        packet_coverage: {
+          generated: interfaces.filter((item) => item.has_packet).length,
+          total: interfaces.length,
+        },
+      };
+    };
     if (task) {
       const owner = mockTasks.find((item) => item.id === task);
       const sources = new Set(owner?.source_task_ids ?? []);
       return mockFindings
         .filter((f) => f.task_id === task || (!!f.task_id && sources.has(f.task_id)))
         .map((f) => ({
-          ...withFid(f),
+          ...withCoverage(f),
           ...(f.task_id !== task ? { inherited: true, source_task_id: f.task_id } : {}),
         }));
     }
@@ -2513,18 +2550,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     const page = Number.isFinite(rawPage) && rawPage > 0 ? Math.floor(rawPage) : 1;
     const pageSize = Number.isFinite(rawPageSize) && rawPageSize > 0 ? Math.min(200, Math.floor(rawPageSize)) : 20;
     return {
-      items: list.slice((page - 1) * pageSize, page * pageSize).map((finding) => {
-        const { interfaces } = mockPacketCoverage(finding.id);
-        return {
-          ...withFid(finding),
-          packet_coverage: interfaces.length
-            ? {
-                generated: interfaces.filter((item) => item.has_packet).length,
-                total: interfaces.length,
-              }
-            : undefined,
-        };
-      }),
+      items: list.slice((page - 1) * pageSize, page * pageSize).map(withCoverage),
       total: list.length,
       page,
       page_size: pageSize,
@@ -2618,14 +2644,45 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (path === "/traffic/hosts") return { hosts: D.trafficHosts };
   if (path === "/traffic") return D.traffic;
   if (path === "/traffic/exchange") return D.trafficDetail;
-  if (path === "/settings" && m === "GET") return D.settings;
+  if (path === "/settings" && m === "GET") {
+    return {
+      ...D.settings,
+      semgrep_effective_bin: mockSemgrepEffectiveBin(D.settings),
+      semgrep_effective_rules_dir: D.settings.semgrep_disabled
+        ? ""
+        : D.settings.semgrep_rules_dir || D.settings.semgrep_config_rules_dir || "",
+      semgrep_available: mockSemgrepAvailable(D.settings),
+    };
+  }
   if (path === "/settings" && m === "PUT") {
+    // 与真实后端类似的轻量校验：拒绝明显无效的 semgrep 路径，给前端 400 文案演示。
+    if ("semgrep_bin" in b) {
+      if (typeof b.semgrep_bin !== "string") throw new ApiError("semgrep_bin 必须是字符串", 400);
+      const value = b.semgrep_bin.trim();
+      if (value.length > 512) throw new ApiError("semgrep 可执行文件路径过长（最多 512 字符）", 400);
+      if (/[\r\n\0]/.test(value)) throw new ApiError("semgrep 可执行文件路径包含非法字符", 400);
+      if (/\.(ya?ml)$/i.test(value)) {
+        throw new ApiError("semgrep_bin 应为可执行文件，不是规则文件（.yml/.yaml）", 400);
+      }
+    }
+    if ("semgrep_rules_dir" in b) {
+      if (typeof b.semgrep_rules_dir !== "string") throw new ApiError("semgrep_rules_dir 必须是字符串", 400);
+      const value = b.semgrep_rules_dir.trim();
+      if (value.length > 512) throw new ApiError("规则目录路径过长（最多 512 字符）", 400);
+      if (/[\r\n\0]/.test(value)) throw new ApiError("规则目录路径包含非法字符", 400);
+      if (/\.(ya?ml)$/i.test(value)) {
+        throw new ApiError("semgrep_rules_dir 应为目录，不是单个规则文件（.yml/.yaml）", 400);
+      }
+    }
     const next = { ...D.settings, ...b };
+    if (next.semgrep_disabled) next.semgrep_bin = "";
     next.noir_effective_bin = next.noir_bin || next.noir_config_bin || "";
-    next.semgrep_effective_bin = next.semgrep_disabled ? "" : next.semgrep_bin || next.semgrep_config_bin || "";
+    next.semgrep_effective_bin = mockSemgrepEffectiveBin(next);
     next.semgrep_effective_rules_dir = next.semgrep_disabled
       ? ""
       : next.semgrep_rules_dir || next.semgrep_config_rules_dir || "";
+    next.semgrep_available = mockSemgrepAvailable(next);
+    Object.assign(D.settings, next);
     return next;
   }
   if (path === "/settings/web-search/test") return { ok: true, count: 5, backend: D.settings.web_search_backend };
@@ -2893,8 +2950,46 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   // 必须显式实现：落到下面的读兜底会返回 {}，页面就卡在"既不是加载中也不是失败"。
   // demo 用固定样本，正好覆盖三种严重度与"截断"提示。
   if (seg[0] === "tasks" && seg[2] === "leads") {
-    if (seg[3] === "rescan" && m === "POST") return { status: "running" };
-    if (seg.length === 3 && m === "GET") return demoTaskLeads(seg[1] ?? "");
+    const leadsTaskID = seg[1] ?? "";
+    if (seg[3] === "rescan" && m === "POST") {
+      const state = mockSemgrepLeadsState();
+      if (state.disabled) {
+        throw new ApiError("静态扫描已在配置中关闭（semgrep.disabled / ARTEX_SEMGREP=off）", 409);
+      }
+      if (!state.configured) {
+        throw new ApiError("静态扫描未启用：请先在系统设置或 config.json 中配置 semgrep 可执行文件", 409);
+      }
+      if (mockLeadsRescan.has(leadsTaskID)) {
+        throw new ApiError("该任务已有扫描在进行中", 409);
+      }
+      const lastAt = mockLeadsRescanAt.get(leadsTaskID) ?? 0;
+      const remaining = lastAt ? mockLeadsRescanCooldownMs - (Date.now() - lastAt) : 0;
+      if (remaining > 0) {
+        throw new ApiError(`重新扫描过于频繁，请稍后再试（约 ${Math.ceil(remaining / 1000)} 秒）`, 429);
+      }
+      mockLeadsRescanAt.set(leadsTaskID, Date.now());
+      mockLeadsRescan.set(leadsTaskID, { phase: "pending" });
+      return { status: "running" };
+    }
+    if (seg.length === 3 && m === "GET") {
+      const base = demoTaskLeads(leadsTaskID);
+      const state = mockLeadsRescan.get(leadsTaskID);
+      if (state?.phase === "pending") {
+        // 第一次 GET：模拟扫描进行中；下一次 GET 再恢复 ok。
+        state.phase = "running";
+        return {
+          ...base,
+          run: {
+            ...base.run,
+            status: "running",
+            started_at: new Date().toISOString(),
+            updated_at: new Date().toISOString(),
+          },
+        };
+      }
+      if (state?.phase === "running") mockLeadsRescan.delete(leadsTaskID);
+      return base;
+    }
   }
 
   // ── 写操作兜底：成功但不落库 ──
@@ -2915,7 +3010,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
  * - hint 为空的一条，验证"没有判定提示"时的兜底文案。
  */
 function demoTaskLeads(taskId: string) {
-  const leads = [
+  const rawLeads = [
     {
       rule: "audit.java.sql-concat-taint",
       severity: "ERROR",
@@ -3026,6 +3121,37 @@ function demoTaskLeads(taskId: string) {
       message: "源码中出现疑似硬编码凭证",
     },
   ];
+  const leads = rawLeads.map((lead) => ({
+    ...lead,
+    key: `${lead.rule}@${lead.path}:${lead.line}`,
+  }));
+  // 演示处置台账：一条已确认（关联 finding）、一条已否定，其余未处置。
+  const dispositions = [
+    {
+      key: "audit.java.sql-concat-taint@src/main/java/com/acme/order/OrderController.java:88",
+      status: "confirmed" as const,
+      finding_id: 1,
+    },
+    {
+      key: "audit.php.request-to-sink@app/Http/Controllers/ExportController.php:41",
+      status: "refuted" as const,
+    },
+  ];
+  const disposedKeys = new Set(dispositions.map((d) => d.key));
+  const unseenBySeverity = { ERROR: 0, WARNING: 0, INFO: 0 } as Record<string, number>;
+  for (const lead of leads) {
+    if (!disposedKeys.has(lead.key)) unseenBySeverity[lead.severity] = (unseenBySeverity[lead.severity] ?? 0) + 1;
+  }
+  const stats = {
+    disposed: dispositions.length,
+    unseen_error: unseenBySeverity.ERROR ?? 0,
+    unseen_warning: unseenBySeverity.WARNING ?? 0,
+    unseen_info: unseenBySeverity.INFO ?? 0,
+  };
+  const state = mockSemgrepLeadsState();
+  const now = Date.now();
+  const startedAt = new Date(now - 5 * 60_000 - 42_000).toISOString();
+  const finishedAt = new Date(now - 5 * 60_000).toISOString();
   return {
     run: {
       task_id: Number(taskId) || 1,
@@ -3038,14 +3164,19 @@ function demoTaskLeads(taskId: string) {
       engine_version: "1.189.0",
       rules_hash: "cf30c500a040b5e3",
       detail: "线索超过上限，leads.txt 只保留按严重度排序的前 11 条",
-      updated_at: new Date().toISOString(),
+      started_at: startedAt,
+      finished_at: finishedAt,
+      updated_at: finishedAt,
     },
     leads,
     truncated: true,
     leads_path: "sourceref/index/leads.txt",
     engine: "semgrep",
-    available: true,
-    configured: true,
-    bin: "/usr/local/bin/semgrep",
+    available: state.available,
+    configured: state.configured,
+    disabled: state.disabled,
+    rules_stale: false,
+    dispositions,
+    stats,
   };
 }

@@ -863,16 +863,75 @@ ORDER BY id DESC LIMIT $4`, s.expID, kind, before, limit+1)
 	return nodes, hasMore, nil
 }
 
-// listByKindPageFiltered is ListByKindPage with an optional summary keyword
-// filter (payload->>'summary' ILIKE %q%). Fetches one extra row so the caller can
-// probe hasMore. Empty q = no filter. Newest-first by id.
+// NodeQueryFilter narrows a node page by payload fields. Q is matched
+// case-insensitively across QFields (default: summary/detail/evidence); Exact
+// applies case-sensitive equality per allowed payload key.
+type NodeQueryFilter struct {
+	Q       string
+	QFields []string
+	Exact   map[string]string
+}
+
+var allowedNodeFilterFields = map[string]bool{
+	"summary": true, "detail": true, "evidence": true, "text": true,
+	"vulnclass": true, "name": true, "source_lead": true, "source_rule_id": true,
+	"lead_ref": true, "confidence": true,
+}
+
+func allowedNodeFilterField(name string) bool {
+	return allowedNodeFilterFields[strings.TrimSpace(name)]
+}
+
+func applyNodeQueryFilter(where string, args []any, f NodeQueryFilter) (string, []any) {
+	if q := strings.TrimSpace(f.Q); q != "" {
+		fields := f.QFields
+		if len(fields) == 0 {
+			fields = []string{"summary", "detail", "evidence"}
+		}
+		var parts []string
+		args = append(args, "%"+q+"%")
+		idx := len(args)
+		for _, field := range fields {
+			field = strings.TrimSpace(field)
+			if !allowedNodeFilterField(field) {
+				continue
+			}
+			parts = append(parts, fmt.Sprintf(`COALESCE(payload->>'%s','') ILIKE $%d`, field, idx))
+		}
+		if len(parts) > 0 {
+			where += " AND (" + strings.Join(parts, " OR ") + ")"
+		}
+	}
+	if len(f.Exact) > 0 {
+		keys := make([]string, 0, len(f.Exact))
+		for key := range f.Exact {
+			if allowedNodeFilterField(key) {
+				keys = append(keys, key)
+			}
+		}
+		sort.Strings(keys)
+		for _, key := range keys {
+			val := strings.TrimSpace(f.Exact[key])
+			if val == "" {
+				continue
+			}
+			args = append(args, val)
+			where += fmt.Sprintf(` AND COALESCE(payload->>'%s','') = $%d`, key, len(args))
+		}
+	}
+	return where, args
+}
+
+// listByKindPageFiltered is ListByKindPage with a keyword filter over summary,
+// detail and evidence (so facts can be found by any of their conclusion fields).
 func (s *ExplorationStore) listByKindPageFiltered(kind string, before int64, limit int, q string) ([]*Node, error) {
+	return s.listByKindPageFilteredWith(kind, before, limit, NodeQueryFilter{Q: q})
+}
+
+func (s *ExplorationStore) listByKindPageFilteredWith(kind string, before int64, limit int, filter NodeQueryFilter) ([]*Node, error) {
 	where := `exploration_id=$1 AND kind=$2 AND ($3 <= 0 OR id < $3)`
 	args := []any{s.expID, kind, before}
-	if q != "" {
-		args = append(args, "%"+q+"%")
-		where += fmt.Sprintf(` AND payload->>'summary' ILIKE $%d`, len(args))
-	}
+	where, args = applyNodeQueryFilter(where, args, filter)
 	args = append(args, limit+1)
 	rows, err := s.db.Query(`SELECT `+nodeCols+` FROM exploration_nodes
 WHERE `+where+` ORDER BY id DESC LIMIT $`+fmt.Sprintf("%d", len(args)), args...)
@@ -883,18 +942,78 @@ WHERE `+where+` ORDER BY id DESC LIMIT $`+fmt.Sprintf("%d", len(args)), args...)
 	return scanNodes(rows)
 }
 
-// countByKindFiltered counts nodes of a kind under the same summary filter, for a
-// page's total. Empty q = count all of that kind.
+// countByKindFiltered counts nodes of a kind under the same payload filter, for a
+// page's total. Empty filter = count all of that kind.
 func (s *ExplorationStore) countByKindFiltered(kind, q string) (int, error) {
+	return s.countByKindFilteredWith(kind, NodeQueryFilter{Q: q})
+}
+
+func (s *ExplorationStore) countByKindFilteredWith(kind string, filter NodeQueryFilter) (int, error) {
 	where := `exploration_id=$1 AND kind=$2`
 	args := []any{s.expID, kind}
-	if q != "" {
-		args = append(args, "%"+q+"%")
-		where += fmt.Sprintf(` AND payload->>'summary' ILIKE $%d`, len(args))
-	}
+	where, args = applyNodeQueryFilter(where, args, filter)
 	var n int
 	err := s.db.QueryRow(`SELECT COUNT(*) FROM exploration_nodes WHERE `+where, args...).Scan(&n)
 	return n, err
+}
+
+// ListByKindPageWithSourcesFiltered is the payload-filter-aware sibling of
+// ListByKindPageWithSources: it spans this exploration and its direct sources,
+// merges newest-first and returns the filtered total.
+func (s *ExplorationStore) ListByKindPageWithSourcesFiltered(kind string, before int64, limit int, filter NodeQueryFilter) (nodes []*Node, hasMore bool, total int, err error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	own, err := s.listByKindPageFilteredWith(kind, before, limit, filter)
+	if err != nil {
+		return nil, false, 0, err
+	}
+	merged := own
+	total, err = s.countByKindFilteredWith(kind, filter)
+	if err != nil {
+		return nil, false, 0, err
+	}
+	sources, err := s.DirectSourceStores()
+	if err != nil {
+		return nil, false, 0, err
+	}
+	for _, source := range sources {
+		page, err := source.Store.listByKindPageFilteredWith(kind, before, limit, filter)
+		if err != nil {
+			return nil, false, 0, err
+		}
+		for _, n := range page {
+			merged = append(merged, markInheritedNode(n, source.Task.TaskID))
+		}
+		cnt, err := source.Store.countByKindFilteredWith(kind, filter)
+		if err != nil {
+			return nil, false, 0, err
+		}
+		total += cnt
+	}
+	sort.Slice(merged, func(i, j int) bool { return merged[i].ID > merged[j].ID })
+	hasMore = len(merged) > limit
+	if hasMore {
+		merged = merged[:limit]
+	}
+	return merged, hasMore, total, nil
+}
+
+// MergeNodePayload shallow-merges fields into one node's JSON payload. Used for
+// optional structured provenance (e.g. lead_ref on prove_goal) without rewriting
+// the whole node.
+func (s *ExplorationStore) MergeNodePayload(id int64, fields map[string]any) error {
+	if s == nil || s.db == nil || id <= 0 || len(fields) == 0 {
+		return nil
+	}
+	raw, err := json.Marshal(fields)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`UPDATE exploration_nodes
+SET payload = COALESCE(payload, '{}'::jsonb) || $2::jsonb
+WHERE id=$1 AND exploration_id=$3`, id, string(raw), s.expID)
+	return err
 }
 
 // CountFinishedIntents counts this exploration's intents in a terminal explored

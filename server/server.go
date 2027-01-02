@@ -37,7 +37,7 @@ import (
 // startup (which in turn gets it from -ldflags "-X main.version=<tag>").
 // Defaults to the current release so a plain `go build` still reports a
 // comparable version. Exposed to the frontend via GET /api/health.
-var BuildVersion = "0.4.6"
+var BuildVersion = "0.4.7"
 
 // Server exposes the ARTEX backend over a JSON HTTP API for the shadcn/ui
 // frontend.
@@ -2258,8 +2258,10 @@ func (s *Server) findings(w http.ResponseWriter, r *http.Request) {
 		log.Printf("[findings] task=%s meta: %v", t.ID, err)
 	}
 	var aidSet []int64
+	assetIDsByFinding := map[int64][]int64{}
 	for _, m := range meta {
 		aidSet = append(aidSet, m.AssetIDs...)
+		assetIDsByFinding[m.ID] = m.AssetIDs
 	}
 	assets := s.resolveAssetIDs(aidSet)
 	out := findingDTOsForTask(t, f, meta, assets)
@@ -2288,14 +2290,32 @@ func (s *Server) findings(w http.ResponseWriter, r *http.Request) {
 		var sourceAssetIDs []int64
 		for _, item := range sourceMeta {
 			sourceAssetIDs = append(sourceAssetIDs, item.AssetIDs...)
+			assetIDsByFinding[item.ID] = item.AssetIDs
+		}
+		sourceAssets := s.resolveAssetIDs(sourceAssetIDs)
+		// 报文覆盖度可能引用来源任务的接口资产，合并进同一张表后再回填。
+		for id, asset := range sourceAssets {
+			assets[id] = asset
 		}
 		out = append(out, findingDTOsForOwner(
 			i64s(source.Task.TaskID),
 			source.Task.Description,
 			nodes,
 			sourceMeta,
-			s.resolveAssetIDs(sourceAssetIDs),
+			sourceAssets,
 		)...)
+	}
+	// 与全局发现列表同一口径：一次批量取报文归属（不取正文），按接口槽位计算
+	// 每个漏洞的「已生成/应生成」，任务「发现」页签据此显示复测报文是否齐全。
+	findingIDs := make([]int64, 0, len(assetIDsByFinding))
+	for id := range assetIDsByFinding {
+		findingIDs = append(findingIDs, id)
+	}
+	refs, refsErr := s.m.pg.ListFindingPacketRefsForFindings(findingIDs)
+	if refsErr != nil {
+		log.Printf("[findings] task=%s resolve packet coverage: %v", t.ID, refsErr)
+	} else {
+		attachFindingPacketCoverage(out, assetIDsByFinding, assets, refs)
 	}
 	writeJSON(w, 200, out)
 }
@@ -2460,7 +2480,7 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 	stamp := now.Format("20060102-150405")
 	setDownload := func(contentType, filename string) {
 		w.Header().Set("Content-Type", contentType)
-		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+		w.Header().Set("Content-Disposition", contentDisposition(filename))
 	}
 
 	switch format {
@@ -3620,7 +3640,7 @@ func (s *Server) getTrafficBlob(w http.ResponseWriter, r *http.Request) {
 	defer f.Close()
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", hash+".bin"))
+	w.Header().Set("Content-Disposition", contentDisposition(hash+".bin"))
 	if _, err := io.Copy(w, f); err != nil {
 		log.Printf("[traffic] 下载 blob %s 中断：%v", hash, err)
 	}
@@ -3630,6 +3650,16 @@ func (s *Server) getTrafficBlob(w http.ResponseWriter, r *http.Request) {
 // is returned as a boolean presence flag (brave_key_set), never the value itself,
 // so the UI can show "configured" without echoing the secret back.
 func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
+	// Only a DB read failure makes the settings page unloadable (503). A stale
+	// rules_dir that no longer validates must NOT block GET: otherwise an admin
+	// could never open the page to clear it. settingsPayload() degrades that case
+	// via semgrepSettingsView (best-effort), which still returns the stored overrides
+	// and the invalid effective path so the admin can see and clear it.
+	if _, _, _, err := s.semgrepSettingsFromDB(); err != nil {
+		log.Printf("[semgrep] 读取系统设置中的静态扫描配置失败: %v", err)
+		writeErr(w, http.StatusServiceUnavailable, "读取静态扫描配置失败，请稍后重试")
+		return
+	}
 	writeJSON(w, 200, s.settingsPayload())
 }
 
@@ -3642,6 +3672,10 @@ func (s *Server) settingsPayload() map[string]any {
 	}
 	noirView := s.noirSettingsView()
 	semgrepView := s.semgrepSettingsView()
+	// semgrep_config_error is a fixed user-facing phrase when the rules dir/config is
+	// invalid (never a host path or raw error); empty otherwise so the settings page can
+	// show the actionable hint without blocking the page.
+	semgrepConfigError := s.semgrepSettingsConfigError()
 	return map[string]any{
 		"traffic_capture":          s.m.TrafficEnabled(),
 		"agent_traffic_binding":    s.m.pg.GetBool(settingAgentTrafficBinding, false),
@@ -3695,11 +3729,13 @@ func (s *Server) settingsPayload() map[string]any {
 		"semgrep_bin":                 semgrepView.Stored,
 		"semgrep_config_bin":          semgrepView.Config,
 		"semgrep_effective_bin":       semgrepView.Effective,
+		"semgrep_available":           semgrepView.Available,
 		"semgrep_timeout_seconds":     semgrepView.Timeout,
 		"semgrep_disabled":            semgrepView.Disabled,
 		"semgrep_rules_dir":           semgrepView.RulesStored,
 		"semgrep_config_rules_dir":    semgrepView.RulesConfig,
 		"semgrep_effective_rules_dir": semgrepView.RulesEffective,
+		"semgrep_config_error":        semgrepConfigError,
 	}
 }
 
@@ -3796,6 +3832,24 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
+	}
+	// Validate/normalize the Semgrep settings pair BEFORE any write in this handler:
+	// a bad rules_dir must reject the request without persisting semgrep_bin (or any
+	// other field) first.
+	var (
+		semgrepBinSet   bool
+		semgrepBinVal   string
+		semgrepRulesSet bool
+		semgrepRulesVal string
+	)
+	if req.SemgrepBin != nil || req.SemgrepRulesDir != nil {
+		var serr error
+		semgrepBinSet, semgrepBinVal, semgrepRulesSet, semgrepRulesVal, serr = normalizeSemgrepSettingsUpdate(
+			req.SemgrepBin, req.SemgrepRulesDir, s.semgrepDataDir())
+		if serr != nil {
+			writeErr(w, 400, "Semgrep 配置无效："+serr.Error())
+			return
+		}
 	}
 	if req.FindingReviewEnabled != nil || req.FindingReviewMaxAgents != nil || req.FindingReviewSeverities != nil {
 		// 先完整校验再落库：同一次 PUT 里只要有一项非法就整体拒绝，不留下半截配置。
@@ -3960,30 +4014,28 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if req.SemgrepBin != nil {
-		// Validate on the server, same as Noir: the value is handed to exec, and a typo
-		// should surface here instead of silently leaving every later scan unavailable.
-		v := strings.TrimSpace(*req.SemgrepBin)
-		if err := validateSemgrepBin(v); err != nil {
-			writeErr(w, 400, "Semgrep 可执行文件不可用："+err.Error())
+	if semgrepBinSet || semgrepRulesSet {
+		// Both writes share one transaction so a DB failure on the second field rolls
+		// the first back as well.
+		tx, txErr := s.m.pg.Begin()
+		if txErr != nil {
+			log.Printf("[semgrep] 开启设置事务失败: %v", txErr)
+			writeErr(w, 500, "保存 Semgrep 配置失败，请稍后重试")
 			return
 		}
-		if err := s.m.pg.SetSetting(settingSemgrepBin, v); err != nil {
-			writeErr(w, 500, err.Error())
+		exec := func(query string, args ...any) error {
+			_, eerr := tx.Exec(query, args...)
+			return eerr
+		}
+		if err := applySemgrepSettingsPatch(semgrepBinSet, semgrepBinVal, semgrepRulesSet, semgrepRulesVal, exec); err != nil {
+			_ = tx.Rollback()
+			log.Printf("[semgrep] 保存设置失败: %v", err)
+			writeErr(w, 500, "保存 Semgrep 配置失败，请稍后重试")
 			return
 		}
-	}
-	if req.SemgrepRulesDir != nil {
-		// Validate on the server: an unreadable/empty rule directory would make every
-		// later scan fail, so a typo should be rejected when it is saved. "" clears the
-		// override and falls back to config.json/env or the built-in packs.
-		v, err := normalizeSemgrepRulesDir(*req.SemgrepRulesDir)
-		if err != nil {
-			writeErr(w, 400, "Semgrep 规则目录不可用："+err.Error())
-			return
-		}
-		if err := s.m.pg.SetSetting(settingSemgrepRulesDir, v); err != nil {
-			writeErr(w, 500, err.Error())
+		if err := tx.Commit(); err != nil {
+			log.Printf("[semgrep] 提交设置失败: %v", err)
+			writeErr(w, 500, "保存 Semgrep 配置失败，请稍后重试")
 			return
 		}
 	}
@@ -4359,7 +4411,10 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "no active task")
 		return
 	}
-	findings, _ := t.Store.ListByKind(db.KindFinding, 1000) // 纯漏洞（事实是独立的 KindFact，不进报告）
+	// 纯漏洞（事实是独立的 KindFact，不进报告）。ListByKind 取完整 payload：
+	// report_finding 落库时已把 source_rule_id/source_lead 写入 finding 节点 payload，
+	// report.parseFinding 直接从 payload 解析并输出到报告。
+	findings, _ := t.Store.ListByKind(db.KindFinding, 1000)
 	counts := map[string]int{}
 	for _, ty := range []string{"root_domain", "ip", "subdomain", "app", "service", "endpoint"} {
 		ns, _ := s.m.Assets().QueryByType(ty, 100000, 0)

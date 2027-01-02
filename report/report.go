@@ -22,25 +22,37 @@ type Input struct {
 }
 
 type findingView struct {
-	VulnClass string
-	Name      string
-	Severity  string
-	Summary   string
-	PoC       string
+	VulnClass    string
+	Name         string
+	Severity     string
+	Summary      string
+	PoC          string
+	SourceRuleID string
+	SourceLead   string
 }
 
 func parseFinding(n *db.Node) findingView {
 	var p struct {
-		VulnClass string `json:"vulnclass"`
-		Name      string `json:"name"`
-		Severity  string `json:"severity"`
-		Summary   string `json:"summary"`
-		Evidence  struct {
+		VulnClass    string `json:"vulnclass"`
+		Name         string `json:"name"`
+		Severity     string `json:"severity"`
+		Summary      string `json:"summary"`
+		SourceRuleID string `json:"source_rule_id"`
+		SourceLead   string `json:"source_lead"`
+		Evidence     struct {
 			PoC string `json:"poc"`
 		} `json:"evidence"`
 	}
 	_ = json.Unmarshal(n.Payload, &p)
-	return findingView{p.VulnClass, p.Name, p.Severity, p.Summary, p.Evidence.PoC}
+	return findingView{
+		VulnClass:    p.VulnClass,
+		Name:         p.Name,
+		Severity:     p.Severity,
+		Summary:      p.Summary,
+		PoC:          p.Evidence.PoC,
+		SourceRuleID: p.SourceRuleID,
+		SourceLead:   p.SourceLead,
+	}
 }
 
 var sevRank = map[string]int{"critical": 0, "high": 1, "medium": 2, "low": 3, "": 4}
@@ -82,6 +94,17 @@ func Markdown(in Input) string {
 		for i, f := range fs {
 			fmt.Fprintf(&b, "### %d. [%s] %s\n\n", i+1, strings.ToUpper(nz(f.Severity, "info")), nz(f.Name, nz(f.VulnClass, "未分类")))
 			fmt.Fprintf(&b, "%s\n\n", nz(f.Summary, ""))
+			rule := strings.TrimSpace(f.SourceRuleID)
+			lead := strings.TrimSpace(f.SourceLead)
+			if rule != "" || lead != "" {
+				if rule != "" {
+					fmt.Fprintf(&b, "- **来源规则**：%s\n", rule)
+				}
+				if lead != "" {
+					fmt.Fprintf(&b, "- **来源线索**：%s\n", lead)
+				}
+				b.WriteString("\n")
+			}
 			if f.PoC != "" {
 				fmt.Fprintf(&b, "**PoC / 证据：**\n\n```\n%s\n```\n\n", f.PoC)
 			}

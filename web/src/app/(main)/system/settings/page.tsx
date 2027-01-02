@@ -3,11 +3,13 @@
 import * as React from "react";
 
 import {
+  AlertTriangleIcon,
   CpuIcon,
   FlaskConicalIcon,
   GavelIcon,
   KeyboardIcon,
   RadioTowerIcon,
+  RefreshCwIcon,
   ScanSearchIcon,
   SearchIcon,
   ShieldAlertIcon,
@@ -15,16 +17,18 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import { api } from "@/lib/api";
 import { CHAT_SEND_MODE_OPTIONS, type ChatSendMode, setChatSendMode, useChatSendMode } from "@/lib/chat-send-mode";
-import type { Severity, Settings } from "@/lib/types";
+import type { Settings, Severity } from "@/lib/types";
 
 import { UpdateCard } from "./_components/update-card";
 
@@ -38,6 +42,20 @@ const FINDING_REVIEW_SEVERITY_OPTIONS: ReadonlyArray<{ value: Severity; label: s
 ];
 const ALL_FINDING_REVIEW_SEVERITIES: Severity[] = FINDING_REVIEW_SEVERITY_OPTIONS.map((option) => option.value);
 const FINDING_REVIEW_MAX_AGENTS = 32;
+
+// 「重新检测」只回写 Semgrep 相关字段，避免把其它卡片里尚未保存的编辑覆盖掉。
+const SEMGREP_SETTINGS_FIELDS: readonly (keyof Settings)[] = [
+  "semgrep_bin",
+  "semgrep_config_bin",
+  "semgrep_effective_bin",
+  "semgrep_available",
+  "semgrep_disabled",
+  "semgrep_timeout_seconds",
+  "semgrep_rules_dir",
+  "semgrep_config_rules_dir",
+  "semgrep_effective_rules_dir",
+  "semgrep_config_error",
+];
 
 export default function SystemSettingsPage() {
   const [trafficCapture, setTrafficCapture] = React.useState(false);
@@ -55,6 +73,7 @@ export default function SystemSettingsPage() {
   const [savingGlobalProxy, setSavingGlobalProxy] = React.useState(false);
   const [testing, setTesting] = React.useState(false);
   const [loaded, setLoaded] = React.useState(false);
+  const [loadError, setLoadError] = React.useState<string | null>(null);
   const [saving, setSaving] = React.useState(false);
   const [savingKey, setSavingKey] = React.useState(false);
   const [pyInterp, setPyInterp] = React.useState("");
@@ -65,11 +84,16 @@ export default function SystemSettingsPage() {
   const [semgrepBin, setSemgrepBin] = React.useState("");
   const [semgrepConfigBin, setSemgrepConfigBin] = React.useState("");
   const [semgrepEffective, setSemgrepEffective] = React.useState("");
+  // 引擎可用性由后端探测（semgrep_available）；null = 旧后端未返回/尚未检测。
+  const [semgrepAvailable, setSemgrepAvailable] = React.useState<boolean | null>(null);
+  const [detectingSemgrep, setDetectingSemgrep] = React.useState(false);
   const [semgrepDisabled, setSemgrepDisabled] = React.useState(false);
+  const [semgrepTimeout, setSemgrepTimeout] = React.useState<number | null>(null);
   const [savingSemgrep, setSavingSemgrep] = React.useState(false);
   const [semgrepRulesDir, setSemgrepRulesDir] = React.useState("");
   const [semgrepConfigRulesDir, setSemgrepConfigRulesDir] = React.useState("");
   const [semgrepEffectiveRulesDir, setSemgrepEffectiveRulesDir] = React.useState("");
+  const [semgrepConfigError, setSemgrepConfigError] = React.useState("");
   const [savingSemgrepRules, setSavingSemgrepRules] = React.useState(false);
   const [workers, setWorkers] = React.useState("3");
   const [savingWorkers, setSavingWorkers] = React.useState(false);
@@ -92,38 +116,50 @@ export default function SystemSettingsPage() {
   // 纯前端偏好：不走 /api/settings，直接读写 localStorage。
   const sendMode = useChatSendMode();
 
-  const apply = React.useCallback((s: Settings) => {
-    setTrafficCapture(!!s.traffic_capture);
-    setAgentTrafficBinding(!!s.agent_traffic_binding);
-    setWebSearch(!!s.web_search_enabled);
-    setBackend(s.web_search_backend || "ddgs");
-    setBraveKeySet(!!s.brave_key_set);
-    setTavilyKeySet(!!s.tavily_key_set);
-    setProxyInput(s.web_search_proxy ?? "");
-    setGlobalProxyInput(s.global_proxy ?? "");
-    setPyInterp(s.python_interpreter ?? "");
-    setNoirBin(s.noir_bin ?? "");
-    setNoirConfigBin(s.noir_config_bin ?? "");
-    setNoirEffective(s.noir_effective_bin ?? "");
-    setSemgrepBin(s.semgrep_bin ?? "");
-    setSemgrepConfigBin(s.semgrep_config_bin ?? "");
-    setSemgrepEffective(s.semgrep_effective_bin ?? "");
-    setSemgrepDisabled(!!s.semgrep_disabled);
-    setSemgrepRulesDir(s.semgrep_rules_dir ?? "");
-    setSemgrepConfigRulesDir(s.semgrep_config_rules_dir ?? "");
-    setSemgrepEffectiveRulesDir(s.semgrep_effective_rules_dir ?? "");
-    setWorkers(String(s.workers ?? 3));
-    setInterrogationRounds(String(s.interrogation_rounds ?? 1));
-    setFindingReviewEnabled(s.finding_review_enabled !== false);
-    setFindingReviewMaxAgents(String(s.finding_review_max_agents ?? 3));
-    // 只保留四档合法等级；旧后端没返回该字段或返回空集合时回落到默认全选。
-    const scopes = Array.isArray(s.finding_review_severities)
-      ? ALL_FINDING_REVIEW_SEVERITIES.filter((value) => s.finding_review_severities?.includes(value))
-      : [];
-    setFindingReviewSeverities(scopes.length > 0 ? scopes : [...ALL_FINDING_REVIEW_SEVERITIES]);
-    setInjectPlanner(s.constraints_inject_planner !== false);
-    setInjectWorker(s.constraints_inject_worker !== false);
-    setNoaCompaction(!!s.noa_compaction);
+  // fields 为空时应用整份配置（首次加载）；保存单个字段时只合并本次保存涉及的字段，
+  // 避免把其他输入框里尚未保存的编辑覆盖掉。
+  const apply = React.useCallback((s: Settings, fields?: readonly (keyof Settings)[]) => {
+    const want = (key: keyof Settings) => !fields || fields.includes(key);
+    if (want("traffic_capture")) setTrafficCapture(!!s.traffic_capture);
+    if (want("agent_traffic_binding")) setAgentTrafficBinding(!!s.agent_traffic_binding);
+    if (want("web_search_enabled")) setWebSearch(!!s.web_search_enabled);
+    if (want("web_search_backend")) setBackend(s.web_search_backend ? s.web_search_backend : "ddgs");
+    if (want("brave_key_set")) setBraveKeySet(!!s.brave_key_set);
+    if (want("tavily_key_set")) setTavilyKeySet(!!s.tavily_key_set);
+    if (want("web_search_proxy")) setProxyInput(s.web_search_proxy ?? "");
+    if (want("global_proxy")) setGlobalProxyInput(s.global_proxy ?? "");
+    if (want("python_interpreter")) setPyInterp(s.python_interpreter ?? "");
+    if (want("noir_bin")) setNoirBin(s.noir_bin ?? "");
+    if (want("noir_config_bin")) setNoirConfigBin(s.noir_config_bin ?? "");
+    if (want("noir_effective_bin")) setNoirEffective(s.noir_effective_bin ?? "");
+    if (want("semgrep_bin")) setSemgrepBin(s.semgrep_bin ?? "");
+    if (want("semgrep_config_bin")) setSemgrepConfigBin(s.semgrep_config_bin ?? "");
+    if (want("semgrep_effective_bin")) setSemgrepEffective(s.semgrep_effective_bin ?? "");
+    if (want("semgrep_available") && typeof s.semgrep_available === "boolean") {
+      setSemgrepAvailable(s.semgrep_available);
+    }
+    if (want("semgrep_disabled")) setSemgrepDisabled(!!s.semgrep_disabled);
+    if (want("semgrep_timeout_seconds") && typeof s.semgrep_timeout_seconds === "number") {
+      setSemgrepTimeout(s.semgrep_timeout_seconds);
+    }
+    if (want("semgrep_rules_dir")) setSemgrepRulesDir(s.semgrep_rules_dir ?? "");
+    if (want("semgrep_config_rules_dir")) setSemgrepConfigRulesDir(s.semgrep_config_rules_dir ?? "");
+    if (want("semgrep_effective_rules_dir")) setSemgrepEffectiveRulesDir(s.semgrep_effective_rules_dir ?? "");
+    if (want("semgrep_config_error")) setSemgrepConfigError(s.semgrep_config_error ?? "");
+    if (want("workers")) setWorkers(String(s.workers ?? 3));
+    if (want("interrogation_rounds")) setInterrogationRounds(String(s.interrogation_rounds ?? 1));
+    if (want("finding_review_enabled")) setFindingReviewEnabled(s.finding_review_enabled !== false);
+    if (want("finding_review_max_agents")) setFindingReviewMaxAgents(String(s.finding_review_max_agents ?? 3));
+    if (want("finding_review_severities")) {
+      // 只保留四档合法等级；旧后端没返回该字段或返回空集合时回落到默认全选。
+      const scopes = Array.isArray(s.finding_review_severities)
+        ? ALL_FINDING_REVIEW_SEVERITIES.filter((value) => s.finding_review_severities?.includes(value))
+        : [];
+      setFindingReviewSeverities(scopes.length > 0 ? scopes : [...ALL_FINDING_REVIEW_SEVERITIES]);
+    }
+    if (want("constraints_inject_planner")) setInjectPlanner(s.constraints_inject_planner !== false);
+    if (want("constraints_inject_worker")) setInjectWorker(s.constraints_inject_worker !== false);
+    if (want("noa_compaction")) setNoaCompaction(!!s.noa_compaction);
   }, []);
 
   const saveWorkers = () => {
@@ -136,7 +172,7 @@ export default function SystemSettingsPage() {
     api
       .setSettings({ workers: n })
       .then((s) => {
-        apply(s);
+        apply(s, ["workers"]);
         toast.success("已保存并发工作 agent 数（对之后启动的任务生效）");
       })
       .catch((e) => toast.error("保存失败：" + (e as Error).message))
@@ -154,7 +190,7 @@ export default function SystemSettingsPage() {
     api
       .setSettings({ interrogation_rounds: n })
       .then((s) => {
-        apply(s);
+        apply(s, ["interrogation_rounds"]);
         toast.success(n === 0 ? "已关闭目标完成后的自动拷打" : `已保存：每个目标最多拷打 ${n} 轮（对之后的目标盖章生效）`);
       })
       .catch((e) => toast.error("保存失败：" + (e as Error).message))
@@ -202,7 +238,7 @@ export default function SystemSettingsPage() {
     api
       .setSettings({ finding_review_max_agents: n, finding_review_severities: scopes })
       .then((s) => {
-        apply(s);
+        apply(s, ["finding_review_max_agents", "finding_review_severities"]);
         const labels = FINDING_REVIEW_SEVERITY_OPTIONS.filter((option) => scopes.includes(option.value)).map(
           (option) => option.label,
         );
@@ -217,7 +253,7 @@ export default function SystemSettingsPage() {
     api
       .setSettings({ python_interpreter: pyInterp.trim() })
       .then((s) => {
-        apply(s);
+        apply(s, ["python_interpreter"]);
         toast.success("已保存 Python 解释器配置");
       })
       .catch((e) => toast.error("保存失败：" + (e as Error).message))
@@ -237,7 +273,7 @@ export default function SystemSettingsPage() {
     api
       .setSettings({ noir_bin: noirBin.trim() })
       .then((s) => {
-        apply(s);
+        apply(s, ["noir_bin", "noir_config_bin", "noir_effective_bin"]);
         toast.success(
           noirBin.trim() ? "已启用外部路由识别（重新建索引后生效）" : "已清除系统设置覆盖（是否启用按 config.json 决定）",
         );
@@ -247,11 +283,22 @@ export default function SystemSettingsPage() {
   };
 
   const saveSemgrep = () => {
+    if (semgrepDisabled) {
+      toast.warning("当前静态扫描已全局关闭（semgrep.disabled / ARTEX_SEMGREP=off），保存不会生效");
+      return;
+    }
     setSavingSemgrep(true);
     api
       .setSettings({ semgrep_bin: semgrepBin.trim() })
       .then((s) => {
-        apply(s);
+        apply(s, [
+          "semgrep_bin",
+          "semgrep_config_bin",
+          "semgrep_effective_bin",
+          "semgrep_disabled",
+          "semgrep_available",
+          "semgrep_config_error",
+        ]);
         toast.success(
           semgrepBin.trim()
             ? "已保存 Semgrep 可执行文件（下一次扫描生效）"
@@ -262,12 +309,54 @@ export default function SystemSettingsPage() {
       .finally(() => setSavingSemgrep(false));
   };
 
+  // 重新检测：刷新整份 settings（含 effective / available / disabled），并按具体状态给出提示，
+  // 不再把「未配置」「已关闭」统一说成「请检查路径与执行权限」。
+  const detectSemgrep = () => {
+    setDetectingSemgrep(true);
+    api
+      .settings()
+      .then((s) => {
+        apply(s, SEMGREP_SETTINGS_FIELDS);
+        if (s.semgrep_disabled) {
+          toast.info("静态扫描已在配置中关闭（semgrep.disabled / ARTEX_SEMGREP=off），引擎不可用");
+          return;
+        }
+        const configError = (s.semgrep_config_error ?? "").trim();
+        if (configError) {
+          toast.warning(`Semgrep 配置无效：${configError}`);
+          return;
+        }
+        const effective = (s.semgrep_effective_bin ?? "").trim();
+        if (!effective) {
+          toast.warning("尚未配置 semgrep 可执行文件：请填写路径并保存，或配置 config.json / 环境变量");
+          return;
+        }
+        if (typeof s.semgrep_available !== "boolean") {
+          toast.info("当前后端未返回引擎可用性状态");
+          return;
+        }
+        if (s.semgrep_available) toast.success(`Semgrep 引擎可用（${effective}）`);
+        else toast.warning(`Semgrep 引擎不可用（${effective}），请检查路径与执行权限`);
+      })
+      .catch((e) => toast.error("检测失败：" + (e as Error).message))
+      .finally(() => setDetectingSemgrep(false));
+  };
+
   const saveSemgrepRules = () => {
+    if (semgrepDisabled) {
+      toast.warning("当前静态扫描已全局关闭（semgrep.disabled / ARTEX_SEMGREP=off），保存不会生效");
+      return;
+    }
     setSavingSemgrepRules(true);
     api
       .setSettings({ semgrep_rules_dir: semgrepRulesDir.trim() })
       .then((s) => {
-        apply(s);
+        apply(s, [
+          "semgrep_rules_dir",
+          "semgrep_config_rules_dir",
+          "semgrep_effective_rules_dir",
+          "semgrep_config_error",
+        ]);
         toast.success(
           semgrepRulesDir.trim()
             ? "已保存自定义规则目录（下一次扫描读取其中的规则）"
@@ -278,20 +367,32 @@ export default function SystemSettingsPage() {
       .finally(() => setSavingSemgrepRules(false));
   };
 
-  React.useEffect(() => {
+  // 加载失败必须自成一态：此前 catch 吞掉错误后仍 setLoaded(true)，页面会显示一片
+  // 空白默认值，看起来像「未配置」，用户保存还会把真实配置覆盖掉。
+  const loadSettings = React.useCallback(() => {
+    setLoadError(null);
     api
       .settings()
-      .then(apply)
-      .catch(() => undefined)
-      .finally(() => setLoaded(true));
+      .then((s) => {
+        apply(s);
+        setLoaded(true);
+      })
+      .catch((e) => {
+        const message = (e as Error).message;
+        setLoadError(message ? message : "读取系统配置失败");
+      });
   }, [apply]);
+
+  React.useEffect(() => {
+    loadSettings();
+  }, [loadSettings]);
 
   const toggleTraffic = (v: boolean) => {
     setTrafficCapture(v); // optimistic
     setSaving(true);
     api
       .setSettings({ traffic_capture: v })
-      .then(apply)
+      .then((s) => apply(s, ["traffic_capture"]))
       .catch(() => setTrafficCapture(!v)) // revert on failure
       .finally(() => setSaving(false));
   };
@@ -300,7 +401,7 @@ export default function SystemSettingsPage() {
     setInjectPlanner(v); // optimistic
     api
       .setSettings({ constraints_inject_planner: v })
-      .then(apply)
+      .then((s) => apply(s, ["constraints_inject_planner"]))
       .catch(() => setInjectPlanner(!v)); // revert on failure
   };
 
@@ -310,7 +411,7 @@ export default function SystemSettingsPage() {
     api
       .setSettings({ agent_traffic_binding: v })
       .then((s) => {
-        apply(s);
+        apply(s, ["agent_traffic_binding"]);
         toast.success(v ? "已开启 Agent 自动绑定流量" : "已关闭 Agent 自动绑定流量");
       })
       .catch((e) => {
@@ -324,7 +425,7 @@ export default function SystemSettingsPage() {
     setInjectWorker(v); // optimistic
     api
       .setSettings({ constraints_inject_worker: v })
-      .then(apply)
+      .then((s) => apply(s, ["constraints_inject_worker"]))
       .catch(() => setInjectWorker(!v)); // revert on failure
   };
 
@@ -333,7 +434,7 @@ export default function SystemSettingsPage() {
     api
       .setSettings({ noa_compaction: v })
       .then((s) => {
-        apply(s);
+        apply(s, ["noa_compaction"]);
         toast.success(v ? "已开启 noa 上下文压缩（对之后启动的运行生效）" : "已关闭 noa 上下文压缩（恢复内置压缩）");
       })
       .catch((e) => {
@@ -344,18 +445,21 @@ export default function SystemSettingsPage() {
 
   // Persist a web-search patch (enable and/or backend). Optimistic with refetch.
   const saveWebSearch = (patch: Partial<Settings>) => {
+    const fields: (keyof Settings)[] = [];
+    if ("web_search_enabled" in patch) fields.push("web_search_enabled");
+    if ("web_search_backend" in patch) fields.push("web_search_backend");
     setSaving(true);
     api
       .setSettings(patch)
       .then((s) => {
-        apply(s);
+        apply(s, fields);
         toast.success("已保存网络搜索配置");
       })
       .catch((e) => {
         toast.error("保存失败：" + (e as Error).message);
         api
           .settings()
-          .then(apply)
+          .then((s) => apply(s, fields))
           .catch(() => undefined);
       })
       .finally(() => setSaving(false));
@@ -366,7 +470,7 @@ export default function SystemSettingsPage() {
     api
       .setSettings({ brave_search_api_key: braveKeyInput })
       .then((s) => {
-        apply(s);
+        apply(s, ["brave_key_set"]);
         setBraveKeyInput("");
         toast.success("已保存 Brave API Key");
       })
@@ -379,7 +483,7 @@ export default function SystemSettingsPage() {
     api
       .setSettings({ tavily_search_api_key: tavilyKeyInput })
       .then((s) => {
-        apply(s);
+        apply(s, ["tavily_key_set"]);
         setTavilyKeyInput("");
         toast.success("已保存 Tavily API Key");
       })
@@ -392,7 +496,7 @@ export default function SystemSettingsPage() {
     api
       .setSettings({ web_search_proxy: proxyInput.trim() })
       .then((s) => {
-        apply(s);
+        apply(s, ["web_search_proxy"]);
         toast.success(proxyInput.trim() ? "已保存出口代理" : "已清除出口代理（改为直连）");
       })
       .catch((e) => toast.error("保存失败：" + (e as Error).message))
@@ -404,7 +508,7 @@ export default function SystemSettingsPage() {
     api
       .setSettings({ global_proxy: globalProxyInput.trim() })
       .then((s) => {
-        apply(s);
+        apply(s, ["global_proxy"]);
         toast.success(globalProxyInput.trim() ? "已保存全局代理" : "已清除全局代理（改为直连）");
       })
       .catch((e) => toast.error("保存失败：" + (e as Error).message))
@@ -432,6 +536,44 @@ export default function SystemSettingsPage() {
 
   // brave-free selected but no key stored and none being entered → tool stays off.
   const braveNeedsKey = webSearch && backend === "brave-free" && !braveKeySet;
+
+  if (!loaded) {
+    return (
+      <div className="flex flex-1 flex-col gap-4 md:gap-6">
+        <div>
+          <h1 className="text-xl font-semibold tracking-tight">系统配置</h1>
+          <p className="text-muted-foreground text-sm">全局运行时开关</p>
+        </div>
+        {loadError ? (
+          <Card className="border-destructive/50">
+            <CardContent className="flex items-start gap-3 py-5">
+              <div className="bg-destructive/10 flex size-8 shrink-0 items-center justify-center rounded-full">
+                <AlertTriangleIcon className="text-destructive size-4" />
+              </div>
+              <div className="grid min-w-0 gap-1">
+                <p className="text-sm font-medium">读取系统配置失败</p>
+                <p className="text-muted-foreground text-xs break-all">
+                  {loadError}。当前无法确认真实配置，请重试加载后再修改，避免用默认值覆盖已有设置。
+                </p>
+                <div>
+                  <Button size="sm" variant="outline" onClick={loadSettings}>
+                    <RefreshCwIcon data-icon="inline-start" />
+                    重试
+                  </Button>
+                </div>
+              </div>
+            </CardContent>
+          </Card>
+        ) : (
+          <Card size="sm">
+            <CardContent className="text-muted-foreground flex items-center gap-2 py-6 text-sm">
+              <Spinner /> 正在读取系统配置…
+            </CardContent>
+          </Card>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div className="flex flex-1 flex-col gap-4 md:gap-6">
@@ -912,12 +1054,27 @@ export default function SystemSettingsPage() {
             <CardDescription>
               填写 semgrep 可执行文件（或包含 semgrep.exe / semgrep 的目录，也支持虚拟环境根目录；已装进
               PATH 时可直接填 semgrep）后才会启用：上传源码与任务启动时会异步扫描，结果写入
-              sourceref/index/leads.txt，并在任务详情「扫描线索」展示。留空 = 使用 config.json /
-              环境变量；两边都没配则不启用。Semgrep 引擎不随包分发，需自行安装（如 pip install
+              sourceref/index/leads.txt，并在任务详情「扫描线索」展示。配置优先级：系统设置（DB 覆盖）&gt;
+              环境变量 &gt; config.json；系统设置留空 = 使用环境变量 / config.json，两边都没配则不启用。Semgrep
+              引擎不随包分发，需自行安装（如 pip install
               semgrep）。规则默认使用程序内置规则包，也可以在下方指定自己的规则目录，改完下一次扫描生效、无需重新编译。
             </CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col gap-3">
+            {semgrepDisabled && (
+              <p className="rounded-md border border-amber-500/40 bg-amber-500/5 px-3 py-2 text-xs text-amber-700 dark:text-amber-400">
+                当前静态扫描已在配置中全局关闭（semgrep.disabled / ARTEX_SEMGREP=off）；保存不会生效，如需启用请先修改配置。
+              </p>
+            )}
+            {semgrepConfigError && (
+              <p className="border-destructive/40 bg-destructive/5 text-destructive flex items-start gap-2 rounded-md border px-3 py-2 text-xs">
+                <AlertTriangleIcon className="mt-0.5 size-3.5 shrink-0" />
+                <span className="min-w-0 break-all">
+                  静态扫描配置无效：{semgrepConfigError}
+                  {" "}请修正规则目录 / 可执行文件配置后保存或重新检测。
+                </span>
+              </p>
+            )}
             <div className="flex items-center gap-2">
               <Input
                 className="font-mono text-sm"
@@ -926,7 +1083,11 @@ export default function SystemSettingsPage() {
                 disabled={!loaded || savingSemgrep}
                 onChange={(e) => setSemgrepBin(e.target.value)}
               />
-              <Button onClick={saveSemgrep} disabled={!loaded || savingSemgrep}>
+              <Button
+                onClick={saveSemgrep}
+                disabled={!loaded || savingSemgrep || semgrepDisabled}
+                title={semgrepDisabled ? "静态扫描已全局关闭，保存不会生效" : undefined}
+              >
                 保存
               </Button>
             </div>
@@ -936,9 +1097,44 @@ export default function SystemSettingsPage() {
                 ? "已在配置中关闭（semgrep.disabled / ARTEX_SEMGREP=off）"
                 : semgrepEffective || "未启用"}
               {!semgrepDisabled && semgrepConfigBin && !semgrepBin
-                ? `（来自 config.json：${semgrepConfigBin}）`
+                ? `（来自 config.json / 环境变量：${semgrepConfigBin}）`
                 : ""}
             </p>
+            <p className="text-xs text-muted-foreground">
+              单次扫描超时：{semgrepTimeout != null ? `${semgrepTimeout} 秒` : "—"}（只读，由 config.json /
+              环境变量决定）
+            </p>
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span className="text-muted-foreground">引擎状态：</span>
+              {semgrepDisabled ? (
+                <Badge variant="outline">已关闭</Badge>
+              ) : semgrepConfigError ? (
+                <Badge variant="destructive">配置无效</Badge>
+              ) : !semgrepEffective ? (
+                <Badge variant="outline">未启用（未配置可执行文件）</Badge>
+              ) : semgrepAvailable === true ? (
+                <Badge
+                  variant="outline"
+                  className="border-emerald-500/40 text-emerald-600 dark:text-emerald-400"
+                >
+                  引擎可用
+                </Badge>
+              ) : semgrepAvailable === false ? (
+                <Badge variant="destructive">引擎不可用（请检查路径与执行权限）</Badge>
+              ) : (
+                <Badge variant="outline">未检测</Badge>
+              )}
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={detectSemgrep}
+                disabled={!loaded || detectingSemgrep}
+              >
+                <RefreshCwIcon data-icon="inline-start" />
+                {detectingSemgrep ? "检测中…" : "重新检测"}
+              </Button>
+            </div>
             <div className="flex flex-col gap-2 border-t pt-3">
               <Label htmlFor="semgrep-rules-dir" className="text-sm font-normal">
                 自定义规则目录（可选，留空 = 使用内置规则）
@@ -952,7 +1148,11 @@ export default function SystemSettingsPage() {
                   disabled={!loaded || savingSemgrepRules}
                   onChange={(e) => setSemgrepRulesDir(e.target.value)}
                 />
-                <Button onClick={saveSemgrepRules} disabled={!loaded || savingSemgrepRules}>
+                <Button
+                  onClick={saveSemgrepRules}
+                  disabled={!loaded || savingSemgrepRules || semgrepDisabled}
+                  title={semgrepDisabled ? "静态扫描已全局关闭，保存不会生效" : undefined}
+                >
                   保存
                 </Button>
               </div>
@@ -962,10 +1162,14 @@ export default function SystemSettingsPage() {
                   ? "已在配置中关闭（semgrep.disabled / ARTEX_SEMGREP=off）"
                   : semgrepEffectiveRulesDir || "内置规则包（随程序内置）"}
                 {!semgrepDisabled && semgrepConfigRulesDir && !semgrepRulesDir
-                  ? `（来自 config.json：${semgrepConfigRulesDir}）`
+                  ? `（来自 config.json / 环境变量：${semgrepConfigRulesDir}）`
                   : ""}
               </p>
+              {semgrepConfigError && (
+                <p className="text-destructive text-xs break-all">规则/配置无效：{semgrepConfigError}</p>
+              )}
               <p className="text-muted-foreground text-xs leading-relaxed">
+                规则目录优先级：系统设置（DB 覆盖）&gt; 环境变量 &gt; config.json；都为空则使用内置规则包。
                 目录下的 .yml / .yaml（含子目录）在每次扫描时重新读取：改完规则文件，下一次上传 / 启动任务或点「重新扫描」即生效，无需重新编译。配置了自定义目录后使用其中的规则，不再加载内置规则包。
               </p>
             </div>
@@ -999,7 +1203,7 @@ export default function SystemSettingsPage() {
             </div>
             <p className="text-xs text-muted-foreground">
               当前生效：{noirEffective || "未启用"}
-              {noirConfigBin && !noirBin ? `（来自 config.json：${noirConfigBin}）` : ""}
+              {noirConfigBin && !noirBin ? `（来自 config.json / 环境变量：${noirConfigBin}）` : ""}
             </p>
           </CardContent>
         </Card>

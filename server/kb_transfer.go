@@ -67,7 +67,7 @@ func (s *Server) kbExport(w http.ResponseWriter, r *http.Request) {
 
 	name := fmt.Sprintf("artex-kb-%s.json", time.Now().Format("20060102-150405"))
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Content-Disposition", `attachment; filename="`+name+`"`)
+	w.Header().Set("Content-Disposition", contentDisposition(name))
 	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	w.WriteHeader(200)
 	_, _ = w.Write(body)

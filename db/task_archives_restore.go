@@ -149,6 +149,12 @@ WHERE relation.source_task_id=$1 LIMIT 1`, taskID).Scan(&dependent)
 	if _, err := tx.Exec(`DELETE FROM endpoint_access_assessments WHERE task_id=$1`, taskID); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(`DELETE FROM task_semgrep_runs WHERE task_id=$1`, taskID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM task_lead_dispositions WHERE task_id=$1`, taskID); err != nil {
+		return err
+	}
 	for _, statement := range []struct {
 		query string
 		args  []any
@@ -394,6 +400,13 @@ FROM task_archives a WHERE a.id=$1 AND a.task_id=s.task_id AND a.aggregate_stats
 	if err := insertArchiveRows(tx, "finding_retests", remappedTables["finding_retests"]); err != nil {
 		return nil, fmt.Errorf("restore finding_retests: %w", err)
 	}
+	// Static-scan state and lead dispositions are optional tables in older archive
+	// packages: absent/nil raw makes insertArchiveRows a no-op.
+	for _, table := range []string{"task_semgrep_runs", "task_lead_dispositions"} {
+		if err := insertArchiveRows(tx, table, remappedTables[table]); err != nil {
+			return nil, fmt.Errorf("restore %s: %w", table, err)
+		}
+	}
 	if err := restoreFindingTrafficTx(tx, snapshot); err != nil {
 		return nil, fmt.Errorf("restore finding traffic: %w", err)
 	}
@@ -552,6 +565,8 @@ func insertArchiveRows(tx *sql.Tx, table string, raw json.RawMessage) error {
 		"task_versions":               true,
 		"finding_retests":             true,
 		"endpoint_access_assessments": true,
+		"task_semgrep_runs":           true,
+		"task_lead_dispositions":      true,
 		"llm_records":                 true, "llm_usage": true, "skill_usage": true, "tool_usage": true,
 		"side_question_sessions": true, "side_question_requests": true,
 	}

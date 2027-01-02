@@ -629,6 +629,9 @@ export interface Finding {
   // 漏洞（如纯代码审计结论、TCP 类）两者都为空。
   permission?: string;
   interface?: string;
+  // 静态扫描线索溯源：source_rule_id=规则 id；source_lead=rule_id@path:line（可选，旧数据为空）。
+  source_rule_id?: string;
+  source_lead?: string;
   ts: string;
 }
 
@@ -1157,6 +1160,8 @@ export interface Settings {
   semgrep_bin?: string;
   semgrep_config_bin?: string;
   semgrep_effective_bin?: string;
+  // 当前生效的可执行文件是否真的可用（后端实时探测；未配置/已关闭时为 false）。
+  semgrep_available?: boolean;
   semgrep_timeout_seconds?: number;
   semgrep_disabled?: boolean;
   // 可选的自定义规则目录（.yml/.yaml，可含子目录）。semgrep_rules_dir 是系统设置里的覆盖值
@@ -1165,6 +1170,8 @@ export interface Settings {
   semgrep_rules_dir?: string;
   semgrep_config_rules_dir?: string;
   semgrep_effective_rules_dir?: string;
+  // 规则目录/配置非法时的固定中文错误文案；空/缺省表示无错。
+  semgrep_config_error?: string;
   workers?: number; // 并发工作 agent 数(默认3)；对之后启动的任务生效
   // 任务并发上限:同时「运行中」的任务数上限。关闭=不限;开启后新建任务超限则排队,有空位自动启动。
   task_concurrency_enabled?: boolean; // 默认 false
@@ -2261,6 +2268,7 @@ export interface SemgrepRun {
   leads: number;
   /** 截断前的命中总数 */
   total: number;
+  /** 扫描到的文件数；-1 表示未知（缺失） */
   files: number;
   errors: number;
   engine_version: string;
@@ -2274,6 +2282,8 @@ export interface SemgrepRun {
 
 /** 一条静态扫描线索。`hint` 是"怎么否掉它"，不是漏洞描述。 */
 export interface ScanLead {
+  /** 规范 key：`rule@path:line`；旧后端缺省时前端按同格式拼接 */
+  key?: string;
   rule: string;
   severity: "ERROR" | "WARNING" | "INFO" | string;
   path: string;
@@ -2282,6 +2292,21 @@ export interface ScanLead {
   confidence?: string;
   message?: string;
   hint?: string;
+}
+
+/** 一条线索的处置结果（来自处置台账）。 */
+export interface ScanLeadDisposition {
+  key: string;
+  status: "confirmed" | "refuted";
+  finding_id?: number;
+}
+
+/** 线索处置统计：已处置总数 + 各严重度未处置数。 */
+export interface ScanLeadStats {
+  disposed: number;
+  unseen_error: number;
+  unseen_warning: number;
+  unseen_info: number;
 }
 
 /** GET /api/tasks/{id}/leads */
@@ -2304,6 +2329,21 @@ export interface TaskLeads {
   stale?: boolean;
   /** 配置里关闭了静态扫描，不会再自动扫，重扫也会被拒绝 */
   disabled?: boolean;
+  /** 当前生效规则集 hash 与扫描时的 run.rules_hash 不一致（规则已变更，线索可能过期） */
+  rules_stale?: boolean;
+  /** 静态扫描配置无效时的固定中文错误文案；此时 configured=true、available=false，仍返回磁盘线索/run */
+  config_error?: string;
   /** 读扫描状态失败（DB 层）。此时 run 为空，界面必须说"读取失败"而不是"尚未扫描" */
   run_error?: string;
+  /**
+   * 读取线索文件失败（leads.txt 读取失败，或 run.total>0 但文件缺失，不限 status=="ok"）。
+   * 存在时必须显示"读取线索失败/线索文件缺失"，不能伪装成"没有命中任何规则"。
+   */
+  leads_error?: string;
+  /** 每条线索的处置状态（confirmed/refuted），按 key 对应 */
+  dispositions?: ScanLeadDisposition[];
+  /** 处置统计（已处置 + 各严重度未处置） */
+  stats?: ScanLeadStats;
+  /** 读取处置台账失败时的固定中文提示 */
+  dispositions_error?: string;
 }

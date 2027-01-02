@@ -4,11 +4,11 @@ import (
 	"bytes"
 	"encoding/csv"
 	"fmt"
-	"path"
 	"regexp"
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/db"
 )
@@ -68,6 +68,12 @@ func FindingsMarkdown(fs []*db.DBFinding, generatedAt time.Time) string {
 		if f.VulnClass != "" {
 			fmt.Fprintf(&b, "- **类别**：%s\n", f.VulnClass)
 		}
+		if rule := strings.TrimSpace(f.SourceRuleID); rule != "" {
+			fmt.Fprintf(&b, "- **来源规则**：%s\n", rule)
+		}
+		if lead := strings.TrimSpace(f.SourceLead); lead != "" {
+			fmt.Fprintf(&b, "- **来源线索**：%s\n", lead)
+		}
 		fmt.Fprintf(&b, "- **状态**：%s\n", nz(f.Status, "pending"))
 		if desc := strings.TrimSpace(f.TaskDescription); desc != "" {
 			fmt.Fprintf(&b, "- **所属任务**：%s\n", desc)
@@ -99,6 +105,12 @@ func SingleFindingMarkdown(f *db.DBFinding, generatedAt time.Time) string {
 	if f.VulnClass != "" {
 		fmt.Fprintf(&b, "- **类别**：%s\n", f.VulnClass)
 	}
+	if rule := strings.TrimSpace(f.SourceRuleID); rule != "" {
+		fmt.Fprintf(&b, "- **来源规则**：%s\n", rule)
+	}
+	if lead := strings.TrimSpace(f.SourceLead); lead != "" {
+		fmt.Fprintf(&b, "- **来源线索**：%s\n", lead)
+	}
 	fmt.Fprintf(&b, "- **严重等级**：%s\n", nz(f.Severity, "info"))
 	fmt.Fprintf(&b, "- **状态**：%s\n", nz(f.Status, "pending"))
 	if desc := strings.TrimSpace(f.TaskDescription); desc != "" {
@@ -127,21 +139,38 @@ var unsafeFilenameChars = regexp.MustCompile(`[^\p{Han}\p{L}\p{N}._-]+`)
 
 // FindingFilename 为「一漏洞一文件」生成安全的 .md 文件名,形如
 // `critical_SQL注入_#123.md`。去掉路径分隔符与控制字符,避免 zip 内非法路径。
+// 截断必须落在 rune 边界并保留 `_#id.md` 后缀:按字节硬切会切在汉字中间产生
+// 非法 UTF-8,zip 条目不置 UTF-8 标志时 Windows 解压就会乱码,编号也会被切掉。
 func FindingFilename(f *db.DBFinding) string {
 	sev := nz(f.Severity, "info")
 	title := findingTitle(f)
-	name := fmt.Sprintf("%s_%s_#%d", sev, title, f.ID)
-	name = unsafeFilenameChars.ReplaceAllString(name, "_")
-	name = strings.Trim(name, "._")
-	if name == "" {
-		name = fmt.Sprintf("finding_%d", f.ID)
+	prefix := sev + "_" + title
+	prefix = strings.ToValidUTF8(prefix, "_")
+	prefix = unsafeFilenameChars.ReplaceAllString(prefix, "_")
+	prefix = strings.Trim(prefix, "._")
+
+	suffix := fmt.Sprintf("_#%d.md", f.ID)
+	const maxLen = 120
+	limit := maxLen - len(suffix)
+	if limit < 0 {
+		limit = 0
 	}
-	// 防御性:再剥一层路径,杜绝 zip slip。
-	name = path.Base(name)
-	if len(name) > 120 {
-		name = name[:120]
+	if len(prefix) > limit {
+		cut := 0
+		for i, r := range prefix {
+			n := i + utf8.RuneLen(r)
+			if n > limit {
+				break
+			}
+			cut = n
+		}
+		prefix = prefix[:cut]
 	}
-	return name + ".md"
+	prefix = strings.TrimRight(prefix, "._")
+	if prefix == "" {
+		prefix = "finding"
+	}
+	return prefix + suffix
 }
 
 // FindingsCSV 把一批 findings 渲染成 CSV(带 UTF-8 BOM,便于 Excel 正确识别中文)。
@@ -154,7 +183,7 @@ func FindingsCSV(fs []*db.DBFinding) []byte {
 	var buf bytes.Buffer
 	buf.WriteString("\xEF\xBB\xBF") // UTF-8 BOM
 	w := csv.NewWriter(&buf)
-	_ = w.Write([]string{"ID", "名称", "类别", "严重等级", "状态", "所属任务", "发现时间", "概述", "流量证据数量", "流量证据ID", "复测报文数量", "复测报文接口", "版本影响"})
+	_ = w.Write([]string{"ID", "名称", "类别", "严重等级", "状态", "所属任务", "发现时间", "概述", "流量证据数量", "流量证据ID", "复测报文数量", "复测报文接口", "版本影响", "来源规则", "来源线索"})
 	for _, f := range items {
 		_ = w.Write([]string{
 			fmt.Sprintf("%d", f.ID),
@@ -168,6 +197,8 @@ func FindingsCSV(fs []*db.DBFinding) []byte {
 			fmt.Sprint(len(f.TrafficBindings)), findingTrafficIDs(f),
 			fmt.Sprint(len(f.Packets)), findingPacketAssetIDs(f),
 			strings.TrimSpace(historyImpactText(f.HistoryImpact)),
+			strings.TrimSpace(f.SourceRuleID),
+			strings.TrimSpace(f.SourceLead),
 		})
 	}
 	w.Flush()

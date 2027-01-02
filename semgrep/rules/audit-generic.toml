@@ -1,0 +1,11 @@
+# TOML 引号值由 hardcoded-secret 规则处理，裸值由 hardcoded-secret-config 处理
+# ruleid: audit.generic.hardcoded-secret
+password = "Sup3rS3cret99"
+# ruleid: audit.generic.hardcoded-secret-config
+password = Sup3rS3cret99
+# ruleid: audit.generic.hardcoded-secret-config
+token = hunter2
+# ok: audit.generic.hardcoded-secret-config
+token = 1234567890
+# ok: audit.generic.hardcoded-secret-config
+password = ${DB_PASSWORD}

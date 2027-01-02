@@ -52,6 +52,9 @@ type DBFinding struct {
 	FixedVersionID     string
 	FixedVersionLabel  string
 	FixedVersionDigest string
+	// SourceRuleID / SourceLead 记录该漏洞来源的静态扫描线索（可选，旧数据为空）。
+	SourceRuleID string
+	SourceLead   string
 }
 
 // Finding triage states (findings.status).
@@ -157,7 +160,8 @@ const findingSelectCols = `f.id, f.task_id, f.node_id, f.vulnclass, COALESCE(f.n
 	       f.evidence, f.worker, f.asset_ids, COALESCE(f.status, 'pending'), f.created_at,
 	       COALESCE(t.description, '') AS task_description, f.evidence_version, f.report_evidence_version,
  (SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=f.id),
- COALESCE(f.fixed_version_id, ''), COALESCE(f.fixed_version_label, ''), COALESCE(f.fixed_version_digest, '')`
+ COALESCE(f.fixed_version_id, ''), COALESCE(f.fixed_version_label, ''), COALESCE(f.fixed_version_digest, ''),
+ COALESCE(f.source_rule_id, ''), COALESCE(f.source_lead, '')`
 
 // scanFindings materializes rows selected via findingSelectCols.
 func scanFindings(rows interface {
@@ -171,7 +175,7 @@ func scanFindings(rows interface {
 		var aidsJSON string
 		if err := rows.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
 			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt, &f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount,
-			&f.FixedVersionID, &f.FixedVersionLabel, &f.FixedVersionDigest); err != nil {
+			&f.FixedVersionID, &f.FixedVersionLabel, &f.FixedVersionDigest, &f.SourceRuleID, &f.SourceLead); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
@@ -328,8 +332,10 @@ func (f FindingFilter) where() (string, []any) {
 			f.vulnclass ILIKE %s ESCAPE '\' OR
 			f.summary ILIKE %s ESCAPE '\' OR
 			f.evidence ILIKE %s ESCAPE '\' OR
-			COALESCE(f.report, '') ILIKE %s ESCAPE '\'
-		)`, placeholder, placeholder, placeholder, placeholder, placeholder))
+			COALESCE(f.report, '') ILIKE %s ESCAPE '\' OR
+			COALESCE(f.source_lead, '') ILIKE %s ESCAPE '\' OR
+			COALESCE(f.source_rule_id, '') ILIKE %s ESCAPE '\'
+		)`, placeholder, placeholder, placeholder, placeholder, placeholder, placeholder, placeholder))
 	}
 	// 部门可见性:必须 AND 进来,且不可省略——零值 scope 会解析成 FALSE(见 FindingScope)。
 	conds, args = f.Scope.apply(conds, args)
@@ -691,7 +697,7 @@ func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64, withPacketBodie
 		if err := rows.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
 			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt,
 			&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount,
-			&f.FixedVersionID, &f.FixedVersionLabel, &f.FixedVersionDigest, &f.Report, &historyJSON); err != nil {
+			&f.FixedVersionID, &f.FixedVersionLabel, &f.FixedVersionDigest, &f.SourceRuleID, &f.SourceLead, &f.Report, &historyJSON); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -897,7 +903,7 @@ func (d *DB) GetFinding(id int64) (*DBFinding, error) {
 		&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
 		&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt,
 		&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount,
-		&f.FixedVersionID, &f.FixedVersionLabel, &f.FixedVersionDigest, &f.Report, &historyJSON)
+		&f.FixedVersionID, &f.FixedVersionLabel, &f.FixedVersionDigest, &f.SourceRuleID, &f.SourceLead, &f.Report, &historyJSON)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -930,6 +936,11 @@ func (d *DB) DeleteFinding(id int64) (n int64, err error) {
 		if err := tx.QueryRow(`DELETE FROM findings WHERE id=$1 RETURNING node_id`, id).Scan(&nodeID); err != nil {
 			return err
 		}
+		// 清理线索处置台账：关联行 finding_id 置 NULL，confirmed 降级为 refuted
+		// （detail 记原因）。与 schema.sql 的 findings.status 触发器保持同一语义。
+		if err := detachLeadDispositionsForDeletedFindingTx(tx, id); err != nil {
+			return err
+		}
 		if nodeID.Valid {
 			if _, err := tx.Exec(`DELETE FROM exploration_nodes WHERE id=$1 AND kind='finding'`, nodeID.Int64); err != nil {
 				return err
@@ -943,13 +954,44 @@ func (d *DB) DeleteFinding(id int64) (n int64, err error) {
 
 // DeleteFindingsByTask removes all findings rows of a task. The originating
 // exploration finding nodes are cascade-deleted separately when the task's
-// exploration subgraph is dropped. Returns rows deleted.
+// exploration subgraph is dropped. Lead dispositions linked to the deleted
+// findings are detached the same way DeleteFinding does. Returns rows deleted.
 func (d *DB) DeleteFindingsByTask(taskID int64) (int64, error) {
-	res, err := d.Exec(`DELETE FROM findings WHERE task_id=$1`, taskID)
+	if d == nil || taskID <= 0 {
+		return 0, nil
+	}
+	tx, err := d.Begin()
 	if err != nil {
 		return 0, err
 	}
-	return res.RowsAffected()
+	defer tx.Rollback()
+	rows, err := tx.Query(`DELETE FROM findings WHERE task_id=$1 RETURNING id`, taskID)
+	if err != nil {
+		return 0, err
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, err
+	}
+	rows.Close()
+	for _, id := range ids {
+		if err := detachLeadDispositionsForDeletedFindingTx(tx, id); err != nil {
+			return 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return int64(len(ids)), nil
 }
 
 // SetFindingStatus updates one finding's triage state. Returns rows affected.
@@ -1071,4 +1113,63 @@ func (d *DB) FindingMetaByNodeID(taskID int64) (map[int64]FindingMeta, error) {
 		out[nid] = m
 	}
 	return out, rows.Err()
+}
+
+// FindingStatusByNodeIDs returns exploration-node id → findings.status for the
+// given node ids (nil/empty ids means every finding node of the exploration).
+// Nodes without a standalone row are absent (callers treat them as active).
+func (d *DB) FindingStatusByNodeIDs(expID int64, nodeIDs []int64) (map[int64]string, error) {
+	out := map[int64]string{}
+	if d == nil {
+		return out, nil
+	}
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if len(nodeIDs) == 0 {
+		if expID <= 0 {
+			return out, nil
+		}
+		rows, err = d.Query(`SELECT n.id, COALESCE(f.status,'')
+FROM exploration_nodes n JOIN findings f ON f.node_id=n.id
+WHERE n.exploration_id=$1 AND n.kind='finding'`, expID)
+	} else {
+		rows, err = d.Query(`SELECT n.id, COALESCE(f.status,'')
+FROM exploration_nodes n JOIN findings f ON f.node_id=n.id
+WHERE n.id = ANY($1) AND n.kind='finding'`, nodeIDs)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var status string
+		if err := rows.Scan(&id, &status); err != nil {
+			return nil, err
+		}
+		out[id] = status
+	}
+	return out, rows.Err()
+}
+
+// ExplorationStore delegates so agent tools can query triage status without a
+// raw *DB handle.
+func (s *ExplorationStore) FindingStatusByNodeIDs(nodeIDs []int64) (map[int64]string, error) {
+	if s == nil || s.db == nil {
+		return map[int64]string{}, nil
+	}
+	return s.db.FindingStatusByNodeIDs(s.expID, nodeIDs)
+}
+
+// FindingStatusInactive reports whether a triage status means the finding is no
+// longer an active confirmed vulnerability (false positive / ignored / duplicate).
+// Those must not count toward findings_total and may be re-reported.
+func FindingStatusInactive(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case FindingFalsePositive, FindingIgnored, FindingDuplicate:
+		return true
+	}
+	return false
 }

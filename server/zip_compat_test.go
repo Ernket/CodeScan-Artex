@@ -3,6 +3,7 @@ package server
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"encoding/hex"
 	"hash/crc32"
 	"os"
@@ -173,7 +174,7 @@ func TestExtractDepsZipSupportsCompatMethods(t *testing.T) {
 				t.Fatal(err)
 			}
 			dest := filepath.Join(t.TempDir(), "jars")
-			stats, err := extractDepsZip(zipPath, dest)
+			stats, err := extractDepsZip(context.Background(), zipPath, dest)
 			if err != nil {
 				t.Fatalf("解压依赖包 method %d 失败: %v", tt.method, err)
 			}

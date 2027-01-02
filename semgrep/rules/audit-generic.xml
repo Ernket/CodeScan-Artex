@@ -1,0 +1,13 @@
+<!-- XML 硬编码凭证形态：标签与属性 -->
+<!-- ruleid: audit.generic.hardcoded-secret -->
+<config><password>Sup3rS3cret99</password></config>
+<!-- ruleid: audit.generic.hardcoded-secret -->
+<property name="password" value="Sup3rS3cret99"/>
+<!-- ruleid: audit.generic.hardcoded-secret -->
+<property value="Sup3rS3cret99" name="password"/>
+<!-- ok: audit.generic.hardcoded-secret -->
+<config><password>${DB_PASSWORD}</password></config>
+<!-- ok: audit.generic.hardcoded-secret -->
+<property name="password" value="${DB_PASSWORD}"/>
+<!-- ok: audit.generic.hardcoded-secret -->
+<property name="password" value="changeme"/>

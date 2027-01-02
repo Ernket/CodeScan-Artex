@@ -160,13 +160,19 @@ func SemgrepSettings() Semgrep {
 		s.RulesDir = v
 	}
 	if v := strings.TrimSpace(os.Getenv("ARTEX_SEMGREP")); v != "" {
-		off := v == "0" || strings.EqualFold(v, "off") || strings.EqualFold(v, "false") || strings.EqualFold(v, "no")
-		s.Disabled = off
-		// ARTEX_SEMGREP=on explicitly re-enables a config file with disabled:true;
-		// ARTEX_SEMGREP=off is the last word and clears any configured path.
-		if off {
+		switch strings.ToLower(v) {
+		case "off", "false", "no", "0", "disabled":
+			s.Disabled = true
+			// ARTEX_SEMGREP=off is the last word and clears any configured path.
 			s.Bin = ""
 			s.RulesDir = ""
+		case "on", "true", "yes", "1":
+			// ARTEX_SEMGREP=on explicitly re-enables a config file with disabled:true.
+			s.Disabled = false
+		default:
+			// A typo such as "disabled!" or "enable" must not silently flip the
+			// feature: log it and keep whatever the config file decided.
+			log.Printf("[config] 忽略无法识别的 ARTEX_SEMGREP=%q（可选 on/off/true/false/yes/no/1/0/disabled）", v)
 		}
 	}
 	if v := strings.TrimSpace(os.Getenv("ARTEX_SEMGREP_TIMEOUT")); v != "" {

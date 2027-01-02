@@ -1141,6 +1141,9 @@ CREATE TABLE IF NOT EXISTS findings (
     summary     TEXT NOT NULL DEFAULT '',
     evidence    TEXT NOT NULL DEFAULT '',
     worker      TEXT NOT NULL DEFAULT '',
+    -- 静态扫描线索溯源：source_rule_id=规则 id；source_lead=rule_id@path:line（或等价引用）。
+    source_rule_id TEXT NOT NULL DEFAULT '',
+    source_lead    TEXT NOT NULL DEFAULT '',
     asset_ids   JSONB NOT NULL DEFAULT '[]',
     -- 处置状态：pending 待处理 / in_progress 处理中 / confirmed 已确认 / resolved 已处理 / fixed 已修复 /
     -- false_positive 误报 / ignored 忽略 / duplicate 重复 / risk_accepted 风险接受。
@@ -1160,6 +1163,9 @@ ALTER TABLE findings ADD COLUMN IF NOT EXISTS severity_raw TEXT NOT NULL DEFAULT
 -- 漏洞幂等键（见 db/finding_traffic.go 的 RecordFindingTx）：由调用方按「漏洞类别 + 证据」
 -- 算好，同一任务内同键只留一条。历史行为 NULL，不回填。
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS dedupe_key TEXT;
+-- 静态扫描线索溯源：由 report_finding 从 leads.txt 验证后回填；旧数据为空串。
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS source_rule_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS source_lead TEXT NOT NULL DEFAULT '';
 -- 并发下同一缺陷只留一条：部分唯一索引（只约束带 dedupe_key 的行）。
 -- task_id 可能为 NULL（孤儿漏洞），PostgreSQL 的唯一索引把 NULL 视为互不相等，
 -- 因此它们不会互相冲突，符合预期（没有任务的漏洞谈不上"同一任务内重复"）。
@@ -1171,6 +1177,37 @@ CREATE INDEX IF NOT EXISTS idx_findings_time ON findings(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_findings_status ON findings(status, created_at DESC);
 -- 「按资产」视图靠 asset_ids @> '[<id>]' 反查发现,没有这个 GIN 索引就是全表扫。
 CREATE INDEX IF NOT EXISTS idx_findings_asset_ids ON findings USING GIN(asset_ids jsonb_path_ops);
+
+-- 处置状态同步到来源探索节点：per-task 发现 Tab / 图概览读 node payload 与 state，
+-- 只改 findings.status 会让误报 finding 仍以 confirmed 留在图里（阻塞重报、虚高计数）。
+-- finding 节点 state 的既有约束只允许 confirmed/dismissed，因此误报/忽略/重复映射为
+-- dismissed（payload 同时写入精确 status）；其余处置保持 confirmed。
+-- 用触发器而不是只改 SetFindingStatus：SetFindingStatusTx 在 db/notification.go，
+-- 所有改状态的路径（人工 PATCH、复核、版本核验）都经 findings.status，触发器统一覆盖。
+CREATE OR REPLACE FUNCTION sync_finding_node_status() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE node_state TEXT;
+BEGIN
+    IF NEW.node_id IS NULL THEN
+        RETURN NEW;
+    END IF;
+    IF TG_OP = 'UPDATE' AND NEW.status IS NOT DISTINCT FROM OLD.status THEN
+        RETURN NEW;
+    END IF;
+    node_state := CASE
+        WHEN NEW.status IN ('false_positive','ignored','duplicate') THEN 'dismissed'
+        ELSE 'confirmed'
+    END;
+    UPDATE exploration_nodes
+       SET state = node_state,
+           payload = jsonb_set(COALESCE(payload, '{}'::jsonb), '{status}', to_jsonb(NEW.status), true)
+     WHERE id = NEW.node_id AND kind = 'finding';
+    RETURN NEW;
+END;
+$$;
+DROP TRIGGER IF EXISTS trg_findings_sync_node_status ON findings;
+CREATE TRIGGER trg_findings_sync_node_status AFTER INSERT OR UPDATE ON findings
+    FOR EACH ROW EXECUTE FUNCTION sync_finding_node_status();
 
 -- 任务的源码版本库。原始源码（tasks/<id>/source）始终作为不可删除的基线，
 -- 用户上传的新版源码各占 versions/<id>/source，与该版本共存于同一任务。
@@ -1806,6 +1843,82 @@ CREATE INDEX IF NOT EXISTS idx_task_semgrep_runs_status ON task_semgrep_runs(sta
 DROP TRIGGER IF EXISTS trg_task_semgrep_runs_upd ON task_semgrep_runs;
 CREATE TRIGGER trg_task_semgrep_runs_upd BEFORE UPDATE ON task_semgrep_runs
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+-- ---------------------------------------------------------------------------
+-- 静态扫描线索处置台账（E1）
+--
+-- 线索本身留在 sourceref/index/leads.txt；这张表只记录 agent 对某条 lead 的
+-- 处置结果：confirmed（回源码验证成立，已报 finding）或 refuted（记录否定事实）。
+-- lead_key 规范为 rule_id@path:line（无 rule 时为 path:line），与 leads.txt 坐标
+-- 对齐；没有记录的行视为「未处置」。未处置 ERROR 会作为 prove_goal 的机械闸门。
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS task_lead_dispositions (
+    task_id    BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    lead_key   TEXT NOT NULL,
+    status     TEXT NOT NULL CHECK (status IN ('confirmed','refuted')),
+    detail     TEXT NOT NULL DEFAULT '',
+    finding_id BIGINT,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (task_id, lead_key)
+);
+CREATE INDEX IF NOT EXISTS idx_task_lead_dispositions_status
+    ON task_lead_dispositions(task_id, status);
+-- 按 finding_id 反查处置行：漏洞状态改为误报/忽略/重复、或删除漏洞时，按此索引
+-- 把关联的 confirmed 处置同步降级为 refuted / 解除 finding_id 悬挂。
+CREATE INDEX IF NOT EXISTS idx_task_lead_dispositions_finding
+    ON task_lead_dispositions(finding_id) WHERE finding_id IS NOT NULL;
+DROP TRIGGER IF EXISTS trg_task_lead_dispositions_upd ON task_lead_dispositions;
+CREATE TRIGGER trg_task_lead_dispositions_upd BEFORE UPDATE ON task_lead_dispositions
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+-- 漏洞生命周期与线索处置台账同步：人工/自动复核把 finding 改为误报/忽略/重复
+-- （false_positive/ignored/duplicate）时，把关联的 confirmed 线索处置同步改为
+-- refuted，并在 detail 里记原因，避免台账继续声称「已确认且关联该漏洞」。
+-- 用触发器统一覆盖所有改状态路径（SetFindingStatus 裸 UPDATE、SetFindingStatusTx
+-- 人工 PATCH/复核、FinishFindingRetest 自动复核 refuted 联动）。
+-- 删除 finding 的清理同时由下方 AFTER DELETE 触发器与 Go 侧 db/findings.go
+-- （DeleteFinding/DeleteFindingsByTask 调用 detachLeadDispositionsForDeletedFindingTx）
+-- 兜底，语义一致：finding_id 置 NULL + confirmed 降为 refuted。
+CREATE OR REPLACE FUNCTION sync_lead_disposition_on_finding_status() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.status IS DISTINCT FROM OLD.status
+       AND NEW.status IN ('false_positive','ignored','duplicate') THEN
+        UPDATE task_lead_dispositions
+           SET status = 'refuted',
+               detail = left(CASE WHEN detail = '' THEN '' ELSE detail || '；' END ||
+                   '漏洞 #' || NEW.id::text || ' 处置改为 ' || NEW.status ||
+                   '，原 confirmed 处置同步改为 refuted', 8000)
+         WHERE finding_id = NEW.id AND status = 'confirmed';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+DROP TRIGGER IF EXISTS trg_findings_sync_lead_disposition ON findings;
+CREATE TRIGGER trg_findings_sync_lead_disposition AFTER UPDATE OF status ON findings
+    FOR EACH ROW EXECUTE FUNCTION sync_lead_disposition_on_finding_status();
+
+-- 删除 finding（DeleteFinding / DeleteFindingsByTask / 节点清理 / 归档恢复等所有
+-- 路径）时解除线索处置悬挂：finding_id 置 NULL，confirmed 降为 refuted 并记原因。
+-- Go 侧 db/findings.go 也调用 detachLeadDispositionsForDeletedFindingTx，二者语义
+-- 一致、互为兜底（先执行的更新，后执行的匹配 0 行）。
+CREATE OR REPLACE FUNCTION detach_lead_dispositions_on_finding_delete() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    UPDATE task_lead_dispositions
+       SET finding_id = NULL,
+           status = CASE WHEN status = 'confirmed' THEN 'refuted' ELSE status END,
+           detail = CASE WHEN status = 'confirmed'
+               THEN left(CASE WHEN detail = '' THEN '' ELSE detail || '；' END ||
+                   '关联漏洞 #' || OLD.id::text || ' 已删除，原 confirmed 处置同步改为 refuted', 8000)
+               ELSE detail END
+     WHERE finding_id = OLD.id;
+    RETURN OLD;
+END;
+$$;
+DROP TRIGGER IF EXISTS trg_findings_detach_lead_disposition ON findings;
+CREATE TRIGGER trg_findings_detach_lead_disposition AFTER DELETE ON findings
+    FOR EACH ROW EXECUTE FUNCTION detach_lead_dispositions_on_finding_delete();
 
 -- ---------------------------------------------------------------------------
 -- 知识库条目旁路（ARTEX 自己的覆盖表，见 kb/ 与 db/kb_meta.go）

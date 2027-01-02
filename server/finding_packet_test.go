@@ -157,7 +157,7 @@ func TestSummarizeFindingPacketCoverage(t *testing.T) {
 func TestFindingPacketsPerInterfaceAPI(t *testing.T) {
 	s, f, req := trafficEvidenceServer(t)
 
-	ep1, err := s.m.pg.Assets().UpsertEndpoint(db.UpsertEndpointReq{URL: "https://pk.example.com/api/user", Method: "GET"})
+	ep1, err := s.m.pg.Assets().UpsertEndpoint(db.UpsertEndpointReq{URL: "https://pk.example.com/api/user", Method: "GET", Permission: "管理员权限"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,6 +197,33 @@ func TestFindingPacketsPerInterfaceAPI(t *testing.T) {
 		}
 		if len(item.Packets) != 0 {
 			t.Fatal("finding list must not include packet bodies")
+		}
+		if item.Permission != "管理员权限" {
+			t.Fatalf("permission = %q, want 管理员权限", item.Permission)
+		}
+
+		// 任务「发现」页签走 ?task= 路径（读 exploration 节点），覆盖度必须与全局
+		// 分页列表一致，否则同一漏洞在任务页签里看不到报文是否齐全。
+		taskResponse := req("GET", fmt.Sprintf("/api/exploration/findings?task=%d", *finding.TaskID), "")
+		if taskResponse.Code != 200 {
+			t.Fatalf("task findings: %d %s", taskResponse.Code, taskResponse.Body)
+		}
+		var taskItems []FindingDTO
+		if err := json.Unmarshal(taskResponse.Body.Bytes(), &taskItems); err != nil {
+			t.Fatal(err)
+		}
+		if len(taskItems) != 1 || taskItems[0].FindingID != fmt.Sprint(f.FindingID) {
+			t.Fatalf("unexpected task findings: %+v", taskItems)
+		}
+		taskItem := taskItems[0]
+		if taskItem.PacketCoverage == nil || *taskItem.PacketCoverage != (findingPacketCoverageDTO{Generated: generated, Total: 2}) {
+			t.Fatalf("task coverage = %+v, want %d/2", taskItem.PacketCoverage, generated)
+		}
+		if len(taskItem.Packets) != 0 {
+			t.Fatal("task finding list must not include packet bodies")
+		}
+		if taskItem.Permission != "管理员权限" {
+			t.Fatalf("task permission = %q, want 管理员权限", taskItem.Permission)
 		}
 	}
 	assertListCoverage(0)
@@ -263,6 +290,35 @@ func TestFindingPacketsPerInterfaceAPI(t *testing.T) {
 		if it["has_packet"] != want {
 			t.Fatalf("槽位覆盖状态不符: %v", it)
 		}
+	}
+
+	// 继承任务：来源任务的发现以只读行出现在子任务「发现」页签，覆盖度同样要回填。
+	child, err := s.m.CreateTaskWithOptions("inherited packet coverage", "fixture", db.TaskCreateOptions{SourceTaskIDs: []int64{*finding.TaskID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cid, _ := strconv.ParseInt(child.ID, 10, 64)
+	defer s.m.pg.DeleteTask(cid)
+	inheritedResponse := req("GET", fmt.Sprintf("/api/exploration/findings?task=%s", child.ID), "")
+	if inheritedResponse.Code != 200 {
+		t.Fatalf("inherited findings: %d %s", inheritedResponse.Code, inheritedResponse.Body)
+	}
+	var inherited []FindingDTO
+	if err := json.Unmarshal(inheritedResponse.Body.Bytes(), &inherited); err != nil {
+		t.Fatal(err)
+	}
+	var inheritedItem *FindingDTO
+	for i := range inherited {
+		if inherited[i].FindingID == fmt.Sprint(f.FindingID) && inherited[i].Inherited {
+			inheritedItem = &inherited[i]
+			break
+		}
+	}
+	if inheritedItem == nil {
+		t.Fatalf("inherited task should expose source finding: %+v", inherited)
+	}
+	if inheritedItem.PacketCoverage == nil || *inheritedItem.PacketCoverage != (findingPacketCoverageDTO{Generated: 1, Total: 2}) {
+		t.Fatalf("inherited coverage = %+v, want 1/2", inheritedItem.PacketCoverage)
 	}
 }
 

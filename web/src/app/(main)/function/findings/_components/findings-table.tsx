@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 
 import { CopyButton } from "@/components/copy-button";
+import { PacketCoverageBadge } from "@/components/finding-packet-coverage-badge";
 import { Markdown } from "@/components/markdown";
 import { PermissionBadge } from "@/components/permission-badge";
 import { StatusBadge } from "@/components/status-badge";
@@ -37,7 +38,7 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { fixedVersionSuffix, statusMeta, toneClasses } from "@/lib/status";
+import { fixedVersionSuffix, statusMeta } from "@/lib/status";
 import type { ActiveFindingRetest, Finding, FindingStatus, Severity } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -88,27 +89,6 @@ export function fmtTime(ts: string) {
 }
 
 const COLUMN_COUNT = 9;
-
-function PacketCoverageBadge({ coverage }: { coverage: Finding["packet_coverage"] }) {
-  if (!coverage || coverage.total === 0) return null;
-  const { generated, total } = coverage;
-  let label = "部分接口未生成";
-  let tone: "green" | "amber" | "red" = "amber";
-  if (generated === total) {
-    label = total === 1 ? "复测报文已生成" : "复测报文齐全";
-    tone = "green";
-  } else if (generated === 0) {
-    label = "复测报文未生成";
-    tone = "red";
-  }
-
-  return (
-    <Badge variant="outline" className={cn(toneClasses[tone], "tabular-nums")}>
-      {label}
-      {total > 1 ? ` ${generated}/${total}` : ""}
-    </Badge>
-  );
-}
 
 interface FindingsTableProps {
   items: Finding[];

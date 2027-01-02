@@ -1,12 +1,16 @@
 package agent
 
 import (
+	"bufio"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
+	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -61,11 +65,15 @@ type ToolSet struct {
 	historyTaskDir  string
 	rangeHistory    bool
 	findingRecorder FindingRecorder
-	as              *db.AssetStore   // asset store (optional; nil = asset tools not available)
-	cs              *db.CompanyStore // company store (optional)
-	ts              *db.ExplorationStore
-	worker          string
-	taskID          int64 // PG tasks.id; 0 when unknown (tests / orchestrator cross-task reads)
+	// leadDispositionReader is an optional test seam: when nil, lead dispositions
+	// are read through t.ts.ListLeadDispositions. Tests inject an error here to
+	// exercise the gate's fail-closed path without a database.
+	leadDispositionReader func(taskID int64) ([]db.LeadDisposition, error)
+	as                    *db.AssetStore   // asset store (optional; nil = asset tools not available)
+	cs                    *db.CompanyStore // company store (optional)
+	ts                    *db.ExplorationStore
+	worker                string
+	taskID                int64 // PG tasks.id; 0 when unknown (tests / orchestrator cross-task reads)
 	// coverageDisabled mirrors tasks.coverage_enabled=false. Stored inverted so the
 	// zero value (all existing ToolSet constructions) means ENABLED — matching the
 	// DB default (true). When true: graphOverviewData drops the coverage block, the
@@ -393,6 +401,566 @@ func jsonResult(v any) (actool.Result, error) {
 	return actool.Text(string(b)), nil
 }
 
+// leadsSummary 是静态扫描线索文件 sourceref/index/leads.txt 的轻量统计。
+// 只用于给 planner/worker/拷打者一个可见的线索规模与严重度分布；它不是覆盖度
+// 分母，也不代表这些线索已被验证。
+type leadsSummary struct {
+	Exists        bool
+	Total         int
+	Error         int
+	Warning       int
+	Info          int
+	IndexHasBlock bool
+	IndexWarn     bool // INDEX 的线索块含 ⚠️/失败/扫描器报错/解析失败说明
+	IndexErrors   int  // 从 INDEX 块解析出的「扫描自身报错：N」计数
+	// IndexStale 表示 INDEX 线索块明确声明本次未扫描/扫描未成功/跳过/不可用/
+	// 已关闭/未配置：旧 leads.txt 是上一次扫描的过期结果，不再阻塞 prove_goal。
+	IndexStale       bool
+	IndexStaleReason string
+	// ReadErr / IndexReadErr 记录读取失败（不存在不算失败）。leadStats 遇到读取
+	// 失败时 fail-closed 拒绝盖章，而不是当成「没有线索」放行。
+	ReadErr      error
+	IndexReadErr error
+}
+
+// leadEntry is one parsed leads.txt row. Key is the canonical "rule@path:line"
+// reference (or "path:line" when the rule column is empty) used to match rows
+// against task_lead_dispositions.
+type leadEntry struct {
+	Severity string
+	RuleID   string
+	Path     string
+	Line     int
+	Key      string
+}
+
+// leadDispositionStats is the pure join result between leads.txt entries and the
+// task's disposition ledger. Unseen* counts leads with no disposition row.
+type leadDispositionStats struct {
+	Total         int
+	Error         int
+	Warning       int
+	Info          int
+	Disposed      int
+	UnseenError   int
+	UnseenWarning int
+	UnseenInfo    int
+	// Stale 表示 leads.txt 来自上一次扫描、本次未扫描/失败：这些 ERROR 线索不再
+	// 阻塞 prove_goal/goal_met（但会在文案里说明线索已过期可重新扫描）。
+	Stale       bool
+	StaleReason string
+}
+
+var reLeadsIndexErrors = regexp.MustCompile(`(?:扫描自身报错|扫描器自身报错|Errors)\s*[：:=]\s*(\d+)`)
+
+// parseLeadLine parses one tab-separated leads.txt row:
+//
+//	severity <TAB> rule <TAB> path:line <TAB> sink <TAB> confidence <TAB> message <TAB> hint
+//
+// Only the first three columns participate in the lead key; older 3-column rows
+// are still accepted. A rule column of "-" (the writer's empty placeholder) is
+// normalized to empty. Rows whose location column is not a valid path:line are
+// skipped instead of turning the trailing columns into a pseudo key.
+func parseLeadLine(line string) (leadEntry, bool) {
+	line = strings.TrimSpace(line)
+	if line == "" {
+		return leadEntry{}, false
+	}
+	parts := strings.Split(line, "\t")
+	if len(parts) < 3 {
+		return leadEntry{}, false
+	}
+	sev := strings.ToUpper(strings.TrimSpace(parts[0]))
+	if sev == "-" {
+		sev = ""
+	}
+	rule := strings.TrimSpace(parts[1])
+	if rule == "-" {
+		rule = ""
+	}
+	loc := strings.TrimSpace(parts[2])
+	path, lineNo, ok := parsePathLine(loc)
+	if !ok {
+		return leadEntry{}, false
+	}
+	path = normalizeFindingPath(path)
+	if path == "" || lineNo <= 0 {
+		return leadEntry{}, false
+	}
+	key := fmt.Sprintf("%s:%d", path, lineNo)
+	if rule != "" {
+		key = rule + "@" + key
+	}
+	key = db.NormalizeLeadKey(key)
+	if key == "" {
+		return leadEntry{}, false
+	}
+	return leadEntry{Severity: sev, RuleID: rule, Path: path, Line: lineNo, Key: key}, true
+}
+
+// leadsBlockStaleReason inspects the INDEX.md leads block written by semgrep
+// (see semgrep/write.go: renderSkippedBlock / renderFailureBlock / renderBlock).
+// It returns a short fixed reason when the block says this run did not produce
+// the current lead list, or "" for a successful scan block. Blockquote warning
+// lines (`> - ...`) are ignored because they may legitimately mention skipped
+// paths; only plain status bullets (`- ...`) count.
+func leadsBlockStaleReason(block string) string {
+	for _, line := range strings.Split(block, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, "- ") || strings.Contains(trimmed, "扫描完成") {
+			continue
+		}
+		for _, marker := range []struct{ needle, reason string }{
+			{"本次未扫描", "本次未扫描"},
+			{"本次扫描未成功", "本次扫描未成功"},
+			{"扫描未成功", "本次扫描未成功"},
+			{"扫描中", "扫描中"},
+			{"不可用", "不可用"},
+			{"跳过", "跳过"},
+			{"已关闭", "已关闭"},
+			{"未配置", "未配置"},
+			{"扫描失败", "扫描失败"},
+		} {
+			if strings.Contains(trimmed, marker.needle) {
+				return marker.reason
+			}
+		}
+	}
+	return ""
+}
+
+// readLeadsDetails reads leads.txt (if present) and the INDEX leads block once,
+// returning both the summary counts and the parsed coordinates.
+func readLeadsDetails(taskDir string) (leadsSummary, []leadEntry) {
+	var s leadsSummary
+	var entries []leadEntry
+	taskDir = strings.TrimSpace(taskDir)
+	if taskDir == "" {
+		return s, entries
+	}
+	leadsPath := filepath.Join(taskDir, "sourceref", "index", "leads.txt")
+	if f, err := os.Open(leadsPath); err == nil {
+		s.Exists = true
+		defer f.Close()
+		sc := bufio.NewScanner(f)
+		sc.Buffer(make([]byte, 0, 64<<10), 1<<20)
+		for sc.Scan() {
+			line := sc.Text()
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
+			s.Total++
+			sev := strings.ToUpper(strings.TrimSpace(strings.SplitN(line, "\t", 2)[0]))
+			switch sev {
+			case "ERROR":
+				s.Error++
+			case "WARNING":
+				s.Warning++
+			case "INFO":
+				s.Info++
+			}
+			if entry, ok := parseLeadLine(line); ok {
+				entries = append(entries, entry)
+			}
+		}
+		if serr := sc.Err(); serr != nil {
+			s.ReadErr = serr
+		}
+	} else if !os.IsNotExist(err) {
+		s.ReadErr = err
+	}
+	if b, err := os.ReadFile(filepath.Join(taskDir, "sourceref", "INDEX.md")); err == nil {
+		if block, ok := leadsIndexBlock(string(b)); ok {
+			s.IndexHasBlock = true
+			if m := reLeadsIndexErrors.FindStringSubmatch(block); len(m) == 2 {
+				s.IndexErrors, _ = strconv.Atoi(m[1])
+			}
+			s.IndexStaleReason = leadsBlockStaleReason(block)
+			s.IndexStale = s.IndexStaleReason != ""
+			s.IndexWarn = s.IndexStale || s.IndexErrors > 0 ||
+				strings.Contains(block, "⚠") ||
+				strings.Contains(block, "本次扫描未成功") ||
+				strings.Contains(block, "清单不全") ||
+				strings.Contains(block, "扫描器自身报错") ||
+				strings.Contains(block, "解析失败")
+		}
+	} else if !os.IsNotExist(err) {
+		s.IndexReadErr = err
+	}
+	return s, entries
+}
+
+// readLeadsSummary reads the task's leads.txt and counts total/severity, plus
+// INDEX block status. Missing file leaves Exists=false.
+func readLeadsSummary(taskDir string) leadsSummary {
+	s, _ := readLeadsDetails(taskDir)
+	return s
+}
+
+// computeLeadStats joins parsed lead rows with disposition statuses (lead_key →
+// status). It is pure so the gate/counting rules are testable without a DB.
+func computeLeadStats(entries []leadEntry, dispositions map[string]string) leadDispositionStats {
+	var st leadDispositionStats
+	for _, e := range entries {
+		st.Total++
+		switch e.Severity {
+		case "ERROR":
+			st.Error++
+		case "WARNING":
+			st.Warning++
+		case "INFO":
+			st.Info++
+		}
+		if e.Key != "" {
+			if status, ok := dispositions[e.Key]; ok && strings.TrimSpace(status) != "" {
+				st.Disposed++
+				continue
+			}
+		}
+		switch e.Severity {
+		case "ERROR":
+			st.UnseenError++
+		case "WARNING":
+			st.UnseenWarning++
+		case "INFO":
+			st.UnseenInfo++
+		}
+	}
+	return st
+}
+
+// leadGateEnabled reports whether the undisposed-ERROR prove_goal gate is on.
+// It defaults ON; set ARTEX_LEAD_GATE=off/0/false/disabled to disable it (e.g.
+// for custom workflows that deliberately leave static-scan leads unverified).
+func leadGateEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("ARTEX_LEAD_GATE"))) {
+	case "0", "off", "false", "disabled", "no":
+		return false
+	}
+	return true
+}
+
+// evaluateLeadGate is the pure decision function behind the prove_goal/goal_met
+// lead gate: undisposed ERROR leads block; WARNING leads only warn. Stale leads
+// (INDEX/run says this scan did not run or failed) never block.
+func evaluateLeadGate(stats leadDispositionStats, enabled bool) (string, bool) {
+	if !enabled || stats.Stale || stats.UnseenError <= 0 {
+		return "", false
+	}
+	msg := fmt.Sprintf(
+		"还有 %d 条未处置的 ERROR 级静态扫描线索（leads.txt）。"+
+			"线索只是候选，但必须逐条回源码核实并处置：确认成立用 report_finding 并填 source_lead（格式 rule_id@path:line，系统自动记为 confirmed）；"+
+			"确认不成立用 record_fact 填 lead_ref（同格式，且 confidence=observed，系统才会自动记为 refuted）。",
+		stats.UnseenError)
+	if stats.UnseenWarning > 0 {
+		msg += fmt.Sprintf("另有 %d 条未处置 WARNING 线索，建议一并核查（不阻塞盖章）。", stats.UnseenWarning)
+	}
+	return msg, true
+}
+
+// leadGateDecision adds the fail-closed read-error branch to the pure gate:
+// when the leads/ledger could not be read we refuse the seal with a retry hint
+// instead of silently treating the task as having no leads.
+func leadGateDecision(stats leadDispositionStats, readErr error, enabled bool) (string, bool) {
+	if !enabled {
+		return "", false
+	}
+	if readErr != nil {
+		return fmt.Sprintf(
+			"读取静态扫描线索/处置台账失败，本次不能盖章（线索闸门 fail-closed，避免静默放行）：%v。请稍后重试；持续失败请报告。",
+			readErr), true
+	}
+	return evaluateLeadGate(stats, true)
+}
+
+func leadWarningNote(stats leadDispositionStats) string {
+	if stats.UnseenWarning <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("（注意：仍有 %d 条未处置 WARNING 级静态扫描线索，建议核查后 report_finding/record_fact 处置。）", stats.UnseenWarning)
+}
+
+// leadGateNote is the non-blocking note appended to a successful prove_goal /
+// goal_met result. Stale leads get an explicit "expired, rescan" explanation;
+// otherwise only unseen WARNINGs are surfaced.
+func leadGateNote(stats leadDispositionStats) string {
+	if stats.Stale {
+		reason := strings.TrimSpace(stats.StaleReason)
+		if reason == "" {
+			reason = "本次未扫描/未成功"
+		}
+		return fmt.Sprintf("（注意：INDEX/扫描状态显示静态扫描%s，leads.txt 是上一次扫描的旧结果、已过期；过期 ERROR 线索不再阻塞盖章，可重新扫描后再核查。）", reason)
+	}
+	return leadWarningNote(stats)
+}
+
+// leadsIndexBlock 从 INDEX.md 里截出「静态扫描线索」块；只认 semgrep 写入的起止
+// 标记或标题行（「## 静态扫描线索」）。不再接受“文档任意位置出现该短语”的兜底：
+// 正文/提示词里提到静态扫描线索并不代表索引真的登记了线索块。
+func leadsIndexBlock(doc string) (string, bool) {
+	const start = "<!-- semgrep-leads:start -->"
+	const end = "<!-- semgrep-leads:end -->"
+	if i := strings.Index(doc, start); i >= 0 {
+		rest := doc[i+len(start):]
+		if j := strings.Index(rest, end); j >= 0 {
+			return rest[:j], true
+		}
+		return rest, true
+	}
+	const heading = "## 静态扫描线索"
+	if i := strings.Index(doc, heading); i >= 0 {
+		block := doc[i:]
+		if j := strings.Index(block[len(heading):], "\n## "); j >= 0 {
+			block = block[:len(heading)+j]
+		}
+		return block, true
+	}
+	return "", false
+}
+
+// renderLeadsSummary renders the planner context line for static-scan leads.
+// dispositions is lead_key → status; nil is treated as no dispositions recorded.
+func renderLeadsSummaryWith(taskDir string, dispositions map[string]string) string {
+	s, entries := readLeadsDetails(taskDir)
+	if s.Exists {
+		stats := computeLeadStats(entries, dispositions)
+		stats.Stale = s.IndexStale
+		stats.StaleReason = s.IndexStaleReason
+		line := fmt.Sprintf("\n\n【静态扫描线索】静态扫描线索：共 %d 条（ERROR %d / WARNING %d / INFO %d）；已处置 %d 条，未处置 ERROR %d / WARNING %d。",
+			s.Total, s.Error, s.Warning, s.Info, stats.Disposed, stats.UnseenError, stats.UnseenWarning)
+		if s.IndexErrors > 0 {
+			line += fmt.Sprintf("INDEX 显示扫描器自身报错 %d 次（解析失败等）：线索可能不全，按不全结果处理。", s.IndexErrors)
+		}
+		if s.IndexStale {
+			reason := s.IndexStaleReason
+			if reason == "" {
+				reason = "本次未扫描/未成功"
+			}
+			line += fmt.Sprintf("INDEX 显示静态扫描%s：leads.txt 是上一次扫描的旧结果、已过期，未处置 ERROR 线索不再阻塞 prove_goal（可重新扫描后再核查）。", reason)
+		} else if s.IndexWarn {
+			line += "INDEX 的「静态扫描线索」块含 ⚠️ 截断/失败/过期说明：按“线索不全或可能过期”处理，不要当成全量或本次扫描结果。"
+		}
+		if !s.IndexHasBlock {
+			line += "（INDEX.md 尚未登记线索块：可能扫描仍在进行或索引未生成，使用前先确认文件存在。）"
+		}
+		line += "用 Grep(pattern=..., path=\"sourceref/index/leads.txt\", output_mode=\"content\", head_limit=50) 按需筛选（不够用 offset 翻页）；线索只是候选，必须回源码确认可控性/可达性，处置时用 report_finding(source_lead=...) 或 record_fact(lead_ref=..., confidence=observed)。"
+		return line
+	}
+	if s.IndexHasBlock {
+		line := "\n\n【静态扫描线索】sourceref/INDEX.md 提到静态扫描线索，但 sourceref/index/leads.txt 不存在（可能本次扫描未成功、被清理或尚未写出）；不要把线索当成已就绪或全量结果。"
+		if s.IndexErrors > 0 {
+			line += fmt.Sprintf(" INDEX 显示扫描器自身报错 %d 次，线索可能不全。", s.IndexErrors)
+		}
+		if s.IndexStale {
+			line += fmt.Sprintf(" INDEX 显示本次静态扫描%s，旧线索已过期，可重新扫描后再核查。", s.IndexStaleReason)
+		}
+		return line
+	}
+	return ""
+}
+
+// renderLeadsSummary renders without disposition data (all leads appear unseen).
+func renderLeadsSummary(taskDir string) string {
+	return renderLeadsSummaryWith(taskDir, nil)
+}
+
+// resolveTaskID returns the PG task id this ToolSet's ledger belongs to.
+func (t *ToolSet) resolveTaskID() (int64, error) {
+	if t == nil || t.ts == nil {
+		return 0, errors.New("任务上下文不可用")
+	}
+	if t.taskID > 0 {
+		return t.taskID, nil
+	}
+	id, err := t.ts.LeadTaskID()
+	if err != nil {
+		return 0, fmt.Errorf("无法确定任务 id：%w", err)
+	}
+	if id <= 0 {
+		return 0, errors.New("无法确定任务 id")
+	}
+	return id, nil
+}
+
+// leadDispositionStatusMapForTask reads the task's disposition ledger as
+// lead_key → status. Unlike the best-effort wrapper below, it returns the read
+// error so the gate can fail closed.
+func (t *ToolSet) leadDispositionStatusMapForTask(taskID int64) (map[string]string, error) {
+	if t == nil || t.ts == nil {
+		return nil, errors.New("任务上下文不可用")
+	}
+	var (
+		items []db.LeadDisposition
+		err   error
+	)
+	if t.leadDispositionReader != nil {
+		items, err = t.leadDispositionReader(taskID)
+	} else {
+		items, err = t.ts.ListLeadDispositions(taskID)
+	}
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]string, len(items))
+	for _, item := range items {
+		if key := db.NormalizeLeadKey(item.LeadKey); key != "" {
+			out[key] = item.Status
+		}
+	}
+	return out, nil
+}
+
+// leadDispositionStatusMap reads the task's disposition ledger as lead_key →
+// status. ok=false means no task/store/DB available (callers must not block).
+func (t *ToolSet) leadDispositionStatusMap() (map[string]string, bool) {
+	if t == nil || t.ts == nil {
+		return nil, false
+	}
+	taskID, err := t.resolveTaskID()
+	if err != nil {
+		log.Printf("[leads] %v", err)
+		return nil, false
+	}
+	out, err := t.leadDispositionStatusMapForTask(taskID)
+	if err != nil {
+		log.Printf("[leads] 读取线索处置台账失败（task=%d）：%v", taskID, err)
+		return nil, false
+	}
+	return out, true
+}
+
+// semgrepRunStaleReason maps task_semgrep_runs.status to a stale reason for the
+// lead gate. An ok/running run (or unknown/empty) is not treated as stale here:
+// while a rescan is in flight the old leads are still the best available list,
+// and only a terminal non-ok result means this run did not produce them.
+func semgrepRunStaleReason(status string) string {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case db.ScanStatusFailed:
+		return "本次扫描未成功"
+	case db.ScanStatusUnavailable:
+		return "扫描器不可用（本次未扫描）"
+	case db.ScanStatusSkipped:
+		return "本次未扫描/跳过"
+	default:
+		return ""
+	}
+}
+
+// leadsFreshness combines the INDEX.md block with task_semgrep_runs (when the
+// store can reach it). A non-ok terminal run makes an old leads.txt stale even
+// when INDEX.md was never patched; a read error is returned to the caller.
+func (t *ToolSet) leadsFreshness(ls leadsSummary) (bool, string, error) {
+	if ls.IndexStale {
+		return true, ls.IndexStaleReason, nil
+	}
+	if t == nil || t.ts == nil {
+		return false, "", nil
+	}
+	taskID, err := t.resolveTaskID()
+	if err != nil {
+		return false, "", err
+	}
+	run, err := t.ts.SemgrepRun(taskID)
+	if err != nil {
+		return false, "", err
+	}
+	if run == nil {
+		return false, "", nil
+	}
+	if reason := semgrepRunStaleReason(run.Status); reason != "" {
+		return true, reason, nil
+	}
+	return false, "", nil
+}
+
+// leadStats returns this task's lead disposition stats. err != nil means the
+// leads file or the disposition ledger could not be read; the gate must fail
+// closed (refuse the seal) instead of treating the task as having no leads.
+func (t *ToolSet) leadStats() (leadDispositionStats, leadsSummary, error) {
+	if t == nil || t.ts == nil || strings.TrimSpace(t.historyTaskDir) == "" {
+		return leadDispositionStats{}, leadsSummary{}, nil
+	}
+	ls, entries := readLeadsDetails(t.historyTaskDir)
+	if ls.ReadErr != nil {
+		return leadDispositionStats{}, ls, fmt.Errorf("读取 leads.txt 失败：%w", ls.ReadErr)
+	}
+	if ls.IndexReadErr != nil {
+		return leadDispositionStats{}, ls, fmt.Errorf("读取 sourceref/INDEX.md 失败：%w", ls.IndexReadErr)
+	}
+	if !ls.Exists || len(entries) == 0 {
+		return leadDispositionStats{}, ls, nil
+	}
+	taskID, err := t.resolveTaskID()
+	if err != nil {
+		return leadDispositionStats{}, ls, err
+	}
+	dispositions, err := t.leadDispositionStatusMapForTask(taskID)
+	if err != nil {
+		return leadDispositionStats{}, ls, fmt.Errorf("读取线索处置台账失败：%w", err)
+	}
+	stale, staleReason, err := t.leadsFreshness(ls)
+	if err != nil {
+		return leadDispositionStats{}, ls, fmt.Errorf("读取静态扫描状态失败：%w", err)
+	}
+	stats := computeLeadStats(entries, dispositions)
+	stats.Stale = stale
+	stats.StaleReason = staleReason
+	return stats, ls, nil
+}
+
+// leadGateViolation checks the prove_goal/goal_met mechanical lead gate.
+// Read failures fail closed (block=true with a retry message).
+func (t *ToolSet) leadGateViolation() (string, bool) {
+	stats, _, err := t.leadStats()
+	return leadGateDecision(stats, err, leadGateEnabled())
+}
+
+func (t *ToolSet) leadWarningNote() string {
+	stats, _, err := t.leadStats()
+	if err != nil {
+		return ""
+	}
+	return leadGateNote(stats)
+}
+
+// leadsSummaryLine renders the planner/interrogator lead summary with the task's
+// disposition ledger (unseen ERROR/WARNING counts). Without a DB it degrades to
+// the file-only summary (all leads shown as unseen).
+func (t *ToolSet) leadsSummaryLine(taskDir string) string {
+	dispositions, ok := t.leadDispositionStatusMap()
+	if !ok {
+		dispositions = nil
+	}
+	return renderLeadsSummaryWith(taskDir, dispositions)
+}
+
+// recordLeadDisposition best-effort records a disposition; failures are logged
+// and never fail the main tool flow.
+func (t *ToolSet) recordLeadDisposition(leadRef, status, detail string, findingID int64) {
+	if t == nil || t.ts == nil {
+		return
+	}
+	key := canonicalLeadKey(leadRef)
+	if key == "" {
+		return
+	}
+	taskID := t.taskID
+	if taskID <= 0 {
+		if id, err := t.ts.TaskID(); err == nil {
+			taskID = id
+		}
+	}
+	if taskID <= 0 {
+		log.Printf("[leads] 无法确定任务 id，跳过线索处置记录：%s", key)
+		return
+	}
+	if err := t.ts.UpsertLeadDisposition(taskID, db.LeadDisposition{
+		LeadKey: key, Status: status, Detail: detail, FindingID: findingID,
+	}); err != nil {
+		log.Printf("[leads] 记录线索处置失败（task=%d lead=%s status=%s）：%v", taskID, key, status, err)
+	}
+}
+
 // --- read tools (planner + worker) ---
 
 func (t *ToolSet) graphOverview() actool.CoreTool {
@@ -500,21 +1068,37 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	// via node_detail(id).
 	vulnNodes, _ := t.ts.ListByKind(db.KindFinding, 1000)
 	factNodes, _ := t.ts.ListByKind(db.KindFact, 1000) // newest first
-	out["findings_total"] = len(vulnNodes)             // 确认漏洞总数（目标判定看它）；明细见 finding_list（最新一窗）
-	out["facts"] = len(factNodes)                      // 探索事实/结论数（含否定结论）
+	// 误报/忽略/重复的 finding 不计入确认数，也不进最近确认窗口。
+	findingStatuses, statusErr := t.ts.FindingStatusByNodeIDs(nil)
+	if statusErr != nil {
+		log.Printf("[findings] 读取漏洞处置状态失败（task=%d）：%v", t.taskID, statusErr)
+		findingStatuses = map[int64]string{}
+	}
+	activeVulnNodes := make([]*db.Node, 0, len(vulnNodes))
+	for _, n := range vulnNodes {
+		if db.FindingStatusInactive(findingStatuses[n.ID]) {
+			continue
+		}
+		activeVulnNodes = append(activeVulnNodes, n)
+	}
+	out["findings_total"] = len(activeVulnNodes) // 确认漏洞总数（目标判定看它）；明细见 finding_list（最新一窗）
+	out["facts"] = len(factNodes)                // 探索事实/结论数（含否定结论）
 	// findings 是任务里最高价值的产物 → 概览带最新一窗（≤10 条，vulnNodes 已按 id 降序即最新在前），
 	// 让 planner 每轮判目标时一眼看到最近确认的漏洞；全量/更早的用 list_findings 取。
 	// 每条只留 {id, summary, from_intent?}：from_intent 是产生本漏洞的意图。
 	// evidence/assets/vulnclass/severity/state 等仍可用 list_findings / node_detail(id) 取。
 	const findingListCap = 10
 	findingList := make([]map[string]any, 0, findingListCap)
-	for _, n := range vulnNodes {
+	for _, n := range activeVulnNodes {
 		if len(findingList) >= findingListCap {
 			break
 		}
 		var fp map[string]any
 		_ = json.Unmarshal(n.Payload, &fp)
 		m := map[string]any{"id": n.ID, "summary": fp["summary"]}
+		if status := findingStatuses[n.ID]; status != "" {
+			m["status"] = status
+		}
 		if from := factFrom[n.ID]; from > 0 {
 			m["from_intent"] = from // 本漏洞由哪个意图产生
 		}
@@ -573,6 +1157,26 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	// summaries in a separate field so their intents never enter this task's
 	// frontier or get mistaken for locally claimable work.
 	out["related_tasks"] = t.relatedTaskOverviews()
+	// 静态扫描线索统计（只读文件 + 处置台账）：coverage 块与顶层 leads 共用一份。
+	leadsSum, leadEntries := readLeadsDetails(t.historyTaskDir)
+	leadStats := leadDispositionStats{}
+	leadDispositionKnown := false
+	if leadsSum.Exists && len(leadEntries) > 0 {
+		if disps, ok := t.leadDispositionStatusMap(); ok {
+			leadStats = computeLeadStats(leadEntries, disps)
+			leadDispositionKnown = true
+		} else {
+			leadStats = computeLeadStats(leadEntries, nil)
+		}
+	}
+	leadStale, leadStaleReason := leadsSum.IndexStale, leadsSum.IndexStaleReason
+	if stale, reason, err := t.leadsFreshness(leadsSum); err == nil {
+		leadStale, leadStaleReason = stale, reason
+	} else {
+		log.Printf("[leads] 读取静态扫描状态失败：%v", err)
+	}
+	leadStats.Stale = leadStale
+	leadStats.StaleReason = leadStaleReason
 	// coverage：粗略的资产测试覆盖度参考——范围(task_scope)内的资产里，被 fact 碰过的
 	// 占比 + by_type(按类型的 总数/已测)。要看未测的具体资产由 agent 按需调 list_untested_assets 自行判断。仅任务上下文有。
 	// 资产覆盖度功能关闭时(coverageDisabled)：只保留 host_count(目标主机数的感知信息)，
@@ -607,6 +1211,34 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 						m["routes_complete"] = cov.RoutesComplete
 						m["routes_note"] = note
 					}
+					// 静态扫描线索统计：仅作可见性提醒，不进入覆盖度分母；未处置 ERROR 会阻塞 prove_goal。
+					// 线索是候选，未回源码核实/未记录结论的线索不算已覆盖。
+					if leadsSum.Exists {
+						m["leads_total"] = leadsSum.Total
+						m["leads_error"] = leadsSum.Error
+						m["leads_warning"] = leadsSum.Warning
+						m["leads_info"] = leadsSum.Info
+						m["leads_disposed"] = leadStats.Disposed
+						m["leads_unseen_error"] = leadStats.UnseenError
+						m["leads_unseen_warning"] = leadStats.UnseenWarning
+						m["leads_unseen_info"] = leadStats.UnseenInfo
+						m["leads_index_errors"] = leadsSum.IndexErrors
+						note := fmt.Sprintf("静态扫描线索：共 %d 条（ERROR %d / WARNING %d / INFO %d）；已处置 %d 条，未处置 ERROR %d / WARNING %d。线索只是候选，未回源码核实或未记录结论的线索不算已覆盖；核实时用 Grep(..., output_mode=\"content\", head_limit=50) 按规则/目录筛选；未处置 ERROR 会阻塞 prove_goal（确认成立用 report_finding 填 source_lead，否定用 record_fact 填 lead_ref）。",
+							leadsSum.Total, leadsSum.Error, leadsSum.Warning, leadsSum.Info, leadStats.Disposed, leadStats.UnseenError, leadStats.UnseenWarning)
+						if leadsSum.IndexErrors > 0 {
+							note += fmt.Sprintf(" ⚠️ INDEX 显示扫描器自身报错 %d 次（解析失败等）：线索可能不全，不要当成全量。", leadsSum.IndexErrors)
+						}
+						if leadStale {
+							reason := leadStaleReason
+							if reason == "" {
+								reason = "本次未扫描/未成功"
+							}
+							note += fmt.Sprintf(" INDEX/扫描状态显示静态扫描%s：leads.txt 是上一次扫描的旧结果、已过期，过期 ERROR 线索不再阻塞 prove_goal（可重新扫描后再核查）。", reason)
+						} else if leadsSum.IndexWarn {
+							note += " ⚠️ INDEX 的线索块含截断/失败/过期说明：线索不全或可能过期，不要当成全量或本次结果。"
+						}
+						m["leads_note"] = note
+					}
 				}
 			}
 			if hosts, err := t.as.HostsByTaskWithSources(t.taskID); err == nil {
@@ -618,6 +1250,50 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 				out["coverage"] = m
 			}
 		}
+	}
+	// leads 统计放在顶层，覆盖度功能关闭或资产库不可用时 planner/worker 仍能看到。
+	if leadsSum.Exists || leadsSum.IndexHasBlock {
+		lm := map[string]any{
+			"exists": leadsSum.Exists, "total": leadsSum.Total, "error": leadsSum.Error,
+			"warning": leadsSum.Warning, "info": leadsSum.Info, "index_has_block": leadsSum.IndexHasBlock,
+			"errors": leadsSum.IndexErrors, "index_errors": leadsSum.IndexErrors,
+			"disposed": leadStats.Disposed, "unseen_error": leadStats.UnseenError,
+			"unseen_warning": leadStats.UnseenWarning, "unseen_info": leadStats.UnseenInfo,
+			"disposition_known": leadDispositionKnown,
+			"stale":             leadStale,
+		}
+		if leadStaleReason != "" {
+			lm["stale_reason"] = leadStaleReason
+		}
+		switch {
+		case !leadsSum.Exists:
+			note := "INDEX.md 提到静态扫描线索，但 sourceref/index/leads.txt 不存在（可能本次扫描未成功、被清理或尚未写出）。"
+			if leadsSum.IndexErrors > 0 {
+				note += fmt.Sprintf(" INDEX 显示扫描器自身报错 %d 次，线索可能不全。", leadsSum.IndexErrors)
+			}
+			lm["note"] = note
+		case leadStale:
+			lm["stale_or_truncated"] = true
+			reason := leadStaleReason
+			if reason == "" {
+				reason = "本次未扫描/未成功"
+			}
+			note := fmt.Sprintf("INDEX/扫描状态显示静态扫描%s：leads.txt 是上一次扫描的旧结果、已过期，过期 ERROR 线索不再阻塞 prove_goal（可重新扫描后再核查）。", reason)
+			if leadsSum.IndexErrors > 0 {
+				note += fmt.Sprintf(" INDEX 显示扫描器自身报错 %d 次（解析失败等）：线索可能不全。", leadsSum.IndexErrors)
+			}
+			lm["note"] = note
+		case leadsSum.IndexWarn:
+			lm["stale_or_truncated"] = true
+			note := "INDEX 的「静态扫描线索」块含 ⚠️ 截断/失败/过期说明：按“线索不全或可能过期”处理，不要当成全量或本次扫描结果。"
+			if leadsSum.IndexErrors > 0 {
+				note += fmt.Sprintf(" INDEX 显示扫描器自身报错 %d 次（解析失败等）：线索可能不全。", leadsSum.IndexErrors)
+			}
+			lm["note"] = note
+		default:
+			lm["note"] = "静态扫描线索只是候选；用 Grep(pattern=..., path=\"sourceref/index/leads.txt\", output_mode=\"content\", head_limit=50) 筛选（不够用 offset 翻页）并回源码确认可控性；未处置 ERROR 会阻塞 prove_goal。"
+		}
+		out["leads"] = lm
 	}
 	return out
 }
@@ -960,26 +1636,43 @@ func compactFinding(n *db.Node) map[string]any {
 	if n.Inherited {
 		inheritedMap(m, n.SourceTaskID)
 	}
+	if name, ok := p["name"].(string); ok && strings.TrimSpace(name) != "" {
+		m["name"] = name
+	}
 	if vc, ok := p["vulnclass"]; ok && vc != nil && vc != "" {
 		m["vulnclass"] = vc
 	}
 	if sv, ok := p["severity"]; ok && sv != nil && sv != "" {
 		m["severity"] = sv
 	}
+	// 来源线索随 finding 展示，供 worker 在验证 lead 前用 list_findings 查重。
+	if v, ok := p["source_rule_id"]; ok && v != nil && v != "" {
+		m["source_rule_id"] = v
+	}
+	if v, ok := p["source_lead"]; ok && v != nil && v != "" {
+		m["source_lead"] = v
+	}
 	return m
 }
 
 func (t *ToolSet) listFindings() actool.CoreTool {
-	return t.readExpTool("list_findings", "列本任务及直接关联任务的【确认漏洞】(紧凑：id+task_id+intent_id+vulnclass+severity+摘要+状态)。关联任务条目带 source_task_id/inherited=true 且只读。这里只含漏洞；普通探索事实用 list_facts，详情用 node_detail(id)。\n"+
-		"漏洞很多时用 limit/before 翻页：返回仍是一个数组，把这一页里最小的 id 作为下一次的 before 传进来即可继续往前翻（before 是探索节点 id，不是 finding_id）。",
+	return t.readExpTool("list_findings", "列本任务及直接关联任务的【漏洞】(紧凑：id+task_id+intent_id+vulnclass+name+severity+摘要+状态+source_rule_id/source_lead 若有)。每条带 status（pending/in_progress/confirmed/fixed/false_positive/ignored/duplicate 等；false_positive/ignored/duplicate 不计入确认数，可重新上报）。关联任务条目带 source_task_id/inherited=true 且只读。这里只含漏洞；普通探索事实用 list_facts，详情用 node_detail(id)。\n"+
+		"漏洞很多时用 limit/before 翻页：返回仍是一个数组，把这一页里最小的 id 作为下一次的 before 传进来即可继续往前翻（before 是探索节点 id，不是 finding_id）。\n"+
+		"可选过滤：q 在 vulnclass/name/summary/evidence/source_lead/source_rule_id 中模糊匹配；source_lead 精确匹配来源线索引用（rule_id@path:line，路径会规范化）；source_rule_id 精确匹配规则 id。",
 		obj(map[string]any{
-			"limit":  intp("返回条数上限，默认 500，最大 2000（可选）"),
-			"before": intp("只返回 id 小于该值的漏洞（探索节点 id 游标，可选；翻页时传上一页最小的 id）"),
+			"limit":          intp("返回条数上限，默认 500，最大 2000（可选）"),
+			"before":         intp("只返回 id 小于该值的漏洞（探索节点 id 游标，可选；翻页时传上一页最小的 id）"),
+			"q":              str("可选：按关键词模糊匹配 vulnclass/name/summary/evidence/source_lead/source_rule_id"),
+			"source_lead":    str("可选：精确匹配来源线索引用（格式 rule_id@path:line；路径会规范化）"),
+			"source_rule_id": str("可选：精确匹配来源规则 id"),
 		}),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
-				Limit  int   `json:"limit"`
-				Before int64 `json:"before"`
+				Limit        int    `json:"limit"`
+				Before       int64  `json:"before"`
+				Q            string `json:"q"`
+				SourceLead   string `json:"source_lead"`
+				SourceRuleID string `json:"source_rule_id"`
 			}
 			if res, ok := decodeToolArgs("list_findings", in, &a); !ok {
 				return res, nil
@@ -991,13 +1684,36 @@ func (t *ToolSet) listFindings() actool.CoreTool {
 			if limit > 2000 {
 				limit = 2000
 			}
+			filter := db.NodeQueryFilter{
+				Q:       strings.TrimSpace(a.Q),
+				QFields: []string{"vulnclass", "name", "summary", "evidence", "source_lead", "source_rule_id"},
+				Exact:   map[string]string{},
+			}
+			if lead := strings.TrimSpace(a.SourceLead); lead != "" {
+				filter.Exact["source_lead"] = canonicalLeadKey(lead)
+				if filter.Exact["source_lead"] == "" {
+					filter.Exact["source_lead"] = lead
+				}
+			}
+			if rule := strings.TrimSpace(a.SourceRuleID); rule != "" {
+				filter.Exact["source_rule_id"] = rule
+			}
 			// 复用已有的分页实现（带 hasMore/total），只是保持返回仍是一个数组：
 			// 改形状会动提示词契约与既有断言，收益不值这个风险。
-			f, _, _, _ := t.ts.ListByKindPageWithSources(db.KindFinding, a.Before, limit, "")
+			f, _, _, _ := t.ts.ListByKindPageWithSourcesFiltered(db.KindFinding, a.Before, limit, filter)
 			if err := t.ts.PopulateFindingTrafficIDs(f); err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
 			intentOf, _ := t.ts.FindingIntentsWithSources() // finding id -> 产生它的 intent id
+			ids := make([]int64, 0, len(f))
+			for _, n := range f {
+				ids = append(ids, n.ID)
+			}
+			statuses, statusErr := t.ts.FindingStatusByNodeIDs(ids)
+			if statusErr != nil {
+				log.Printf("[findings] 读取漏洞处置状态失败：%v", statusErr)
+				statuses = map[int64]string{}
+			}
 			taskID := t.taskID
 			if taskID <= 0 {
 				taskID, _ = t.ts.TaskID()
@@ -1007,6 +1723,9 @@ func (t *ToolSet) listFindings() actool.CoreTool {
 				m := compactFinding(n)
 				if n.FindingID > 0 {
 					m["finding_id"], m["finding_node_id"], m["traffic_count"] = n.FindingID, n.ID, n.TrafficCount
+				}
+				if status := statuses[n.ID]; status != "" {
+					m["status"] = status
 				}
 				if n.Inherited {
 					m["task_id"] = n.SourceTaskID
@@ -1028,11 +1747,11 @@ func (t *ToolSet) listFindings() actool.CoreTool {
 const factsPageSize = 20
 
 func (t *ToolSet) listFacts() actool.CoreTool {
-	return t.readExpTool("list_facts", "分页列本任务及直接关联任务的【探索事实/结论】，最新在前(紧凑：id+摘要+状态，摘要过长会截断，全文用 node_detail(id))。参数均可选：limit(默认 20，上限 100)、before(游标，传上一页返回的 next_before 取更旧的一页；省略/0=最新一页)、q(按摘要关键词过滤)。返回 {facts, total, has_more, next_before}：total 是过滤后的总数，has_more=true 时用 next_before 继续翻页。关联任务条目带 source_task_id/inherited=true 且只读。漏洞看 list_findings。",
+	return t.readExpTool("list_facts", "分页列本任务及直接关联任务的【探索事实/结论】，最新在前(紧凑：id+摘要+状态，摘要过长会截断，全文用 node_detail(id))。参数均可选：limit(默认 20，上限 100)、before(游标，传上一页返回的 next_before 取更旧的一页；省略/0=最新一页)、q(按关键词过滤，同时匹配 summary/detail/evidence)。返回 {facts, total, has_more, next_before}：total 是过滤后的总数，has_more=true 时用 next_before 继续翻页。关联任务条目带 source_task_id/inherited=true 且只读。漏洞看 list_findings。",
 		obj(map[string]any{
 			"limit":  intp("返回条数，默认 20，上限 100"),
 			"before": intp("分页游标：只返回 id 小于该值的更旧事实；省略或 0 = 最新一页"),
-			"q":      str("按事实摘要关键词过滤（不区分大小写）；省略 = 不过滤"),
+			"q":      str("按关键词过滤（不区分大小写），同时匹配 summary/detail/evidence；省略 = 不过滤"),
 		}),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
@@ -1118,6 +1837,8 @@ type intentItem struct {
 	AssetIDs  []json.RawMessage `json:"asset_ids"`
 	ParentIDs []json.RawMessage `json:"parent_ids"`
 	Priority  int               `json:"priority"`
+	LeadRef   string            `json:"lead_ref"`
+	LeadRefs  []string          `json:"lead_refs"`
 }
 
 // addOneIntent 创建一条意图节点并连上游血缘，返回 id。
@@ -1163,6 +1884,16 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	if len(anchors) > 0 {
 		payload["asset_ids"] = anchors
 	}
+	if ref := strings.TrimSpace(it.LeadRef); ref != "" {
+		if canonical, _, ok := normalizeLeadRef(ref); ok {
+			payload["lead_ref"] = canonical
+		} else if canonical := db.NormalizeLeadKey(ref); canonical != "" {
+			payload["lead_ref"] = canonical
+		}
+	}
+	if refs := normalizeLeadRefs(it.LeadRefs); len(refs) > 0 {
+		payload["lead_refs"] = refs
+	}
 	id, err := t.ts.AddIntent(payload, priority, anchors, "planner")
 	if err != nil {
 		return 0, err
@@ -1187,11 +1918,13 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 	return t.writeExpTool("add_intent", "生成【探索方向】写入 frontier，并连入探索链路。意图是开放的探索方向，不是固定类型——用 summary 一句话自由描述要探索/验证/利用什么。\n"+
 		"★优先批量：一轮筛出的多个新方向放进 intents 数组一次提交（比逐条调用省往返）。返回 ids 数组，与 intents 等长同序（失败项 id=0，详情见 errors）。单条则省略 intents 直接给顶层 summary。",
 		obj(map[string]any{
-			"intents":    map[string]any{"type": "array", "description": "【优先用这个】要新增的探索方向数组，按顺序处理。每个元素字段同下方顶层字段（summary/asset_ids/parent_ids/priority）。返回 ids 与本数组等长、同序。", "items": map[string]any{"type": "object"}},
+			"intents":    map[string]any{"type": "array", "description": "【优先用这个】要新增的探索方向数组，按顺序处理。每个元素字段同下方顶层字段（summary/asset_ids/parent_ids/priority/lead_ref/lead_refs）。返回 ids 与本数组等长、同序。", "items": map[string]any{"type": "object"}},
 			"summary":    str("[单条] 一句话描述这个探索方向：做什么+为什么。已写清方向即可，不依赖资产 id。"),
 			"asset_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "本方向要测试/攻击的【目标资产 id】（**尽量传**，0/1/多个；是 list_assets 返回的资产 id，不是探索节点 id）：这条探索方向针对哪些资产（站点/接口/参数/主机等）。只要方向围绕某些具体资产就务必传上——它是「这条探索打哪些目标」的结构化标记，用于覆盖去重、把意图连入资产链路。仅当纯全局侦察、确实没有具体目标资产时才留空。"},
 			"parent_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "上游锚点 id（可选，0/1/多个）：本方向由哪些【已确认的事实(fact)/发现(finding)】综合得出。**只能填已存在的 fact/finding 节点 id,不能填意图/目标/提示**——意图必须锚在已确认知识上,发现驱动而非凭空规划。多个事实共同产生一个新意图就传多个;顶层全新侦察方向请留空（会自动挂到任务起点 origin fact）。"},
 			"priority":   intp("优先级 0-10，默认5"),
+			"lead_ref":   str("可选：本方向针对的静态扫描线索引用，格式 rule_id@path:line（如 audit.java.sql-concat-taint@src/main/java/com/x/UserController.java:88）；保存到意图 payload 便于溯源。"),
+			"lead_refs":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：多条线索引用（rule_id@path:line 数组），保存到意图 payload。"},
 		}),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
@@ -1252,17 +1985,23 @@ func (t *ToolSet) listGoals() actool.CoreTool {
 }
 
 func (t *ToolSet) proveGoal() actool.CoreTool {
-	return t.writeExpTool("prove_goal", "当你判断某个发现/事实证明了某个目标达成时调用：把证据节点连到目标节点，并标记目标 met。",
+	return t.writeExpTool("prove_goal", "当你判断某个发现/事实证明了某个目标达成时调用：把证据节点连到目标节点，并标记目标 met。\n"+
+		"⚠️ 静态扫描线索闸门：若任务 leads.txt 里还有未处置的 ERROR 级线索，本工具会拒绝盖章（WARNING 只提示不阻塞；INDEX 显示本次未扫描/扫描失败时旧线索过期、不再阻塞）。"+
+		"处置方式：确认成立用 report_finding 填 source_lead（rule_id@path:line）；确认不成立用 record_fact 填 lead_ref（需 confidence=observed 才会记为 refuted）。环境变量 ARTEX_LEAD_GATE=off 可关闭该闸门。",
 		obj(map[string]any{
 			"goal_id":     idp("目标节点 id"),
 			"evidence_id": idp("证明它的发现/事实节点 id"),
 			"reason":      str("为什么这个证据满足该目标"),
+			"lead_ref":    str("可选：本证据对应的静态扫描线索引用，格式 rule_id@path:line；保存到目标 payload 便于溯源。"),
+			"lead_refs":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：多条线索引用（rule_id@path:line 数组），保存到目标 payload。"},
 		}, "goal_id", "evidence_id"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
 				GoalID     json.RawMessage `json:"goal_id"`
 				EvidenceID json.RawMessage `json:"evidence_id"`
 				Reason     string          `json:"reason"`
+				LeadRef    string          `json:"lead_ref"`
+				LeadRefs   []string        `json:"lead_refs"`
 			}
 			if res, ok := decodeToolArgs("prove_goal", in, &a); !ok {
 				return res, nil
@@ -1285,6 +2024,15 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 			if violation, ok := t.coverageClaimViolation(goalNode); ok {
 				return actool.Errorf(violation), nil
 			}
+			// 静态扫描线索闸门：未处置 ERROR 必须逐条回源码处置（report_finding 填
+			// source_lead 或 record_fact 填 lead_ref 且 confidence=observed），否则不许
+			// 盖章；WARNING 仅提示；读取线索/台账失败时 fail-closed 拒绝。
+			leadWarn := ""
+			stats, _, leadErr := t.leadStats()
+			if msg, block := leadGateDecision(stats, leadErr, leadGateEnabled()); block {
+				return actool.Errorf("拒绝标记 met：" + msg), nil
+			}
+			leadWarn = leadGateNote(stats)
 			// 被拷打退回之后，必须拿出**退回之后才产生**的证据才能重新盖章。
 			//
 			// 为什么必须机械拦：退回只是把目标改回 open，模型完全可以什么都不补、拿同一个
@@ -1309,6 +2057,24 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 					"目标 #%d 上一轮被拷打判为【未通过】，你现在用的证据 #%d 是退回之前就存在的旧证据，不能用来重新盖章。"+
 						"%s缺口清单在事实 #%d 里（node_detail 读全文）。先去把那些缺口补上——派意图执行、把结果记成**新的**事实/漏洞节点——再拿新证据来 prove。",
 					goal, ev, hint, st.GapFactID)), nil
+			}
+			leadFields := map[string]any{}
+			if ref := strings.TrimSpace(a.LeadRef); ref != "" {
+				canonical := canonicalLeadKey(ref)
+				if canonical == "" {
+					canonical = db.NormalizeLeadKey(ref)
+				}
+				if canonical != "" {
+					leadFields["lead_ref"] = canonical
+				}
+			}
+			if refs := normalizeLeadRefs(a.LeadRefs); len(refs) > 0 {
+				leadFields["lead_refs"] = refs
+			}
+			if len(leadFields) > 0 {
+				if err := t.ts.MergeNodePayload(goal, leadFields); err != nil {
+					log.Printf("[prove_goal] 保存 lead_ref 失败（goal=%d）：%v", goal, err)
+				}
 			}
 			_ = t.ts.Link(ev, db.RelProves, goal)
 			wasMet := goalNode.State == "met"
@@ -1350,10 +2116,10 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 				if allMet {
 					t.GoalMet = true
 					t.Reason = fmt.Sprintf("所有 %d 个目标均已 met（最后由 goal %d 触发）", len(goals), goal)
-					return actool.Text(fmt.Sprintf("goal %d marked met；本任务所有目标均已达成，任务自动判定完成", goal)), nil
+					return actool.Text(fmt.Sprintf("goal %d marked met；本任务所有目标均已达成，任务自动判定完成%s", goal, leadWarn)), nil
 				}
 			}
-			return actool.Text(fmt.Sprintf("goal %d marked met", goal)), nil
+			return actool.Text(fmt.Sprintf("goal %d marked met%s", goal, leadWarn)), nil
 		})
 }
 
@@ -1529,6 +2295,7 @@ func (t *ToolSet) goalMet() actool.CoreTool {
 			//
 			// t.ts 必须判空：ToolsSurviveNilStores 那组用例会拿 nil store 调每个领域工具，
 			// 这里直接解引用就会 panic（它抓到的正是这次改动）。
+			leadWarn := ""
 			if t.ts != nil {
 				if goals, err := t.ts.ListByKind(db.KindGoal, 1000); err == nil {
 					for _, g := range goals {
@@ -1541,22 +2308,31 @@ func (t *ToolSet) goalMet() actool.CoreTool {
 					}
 				}
 			}
+			// 与 prove_goal 共用同一道静态扫描线索闸门，防止改调 goal_met 绕过。
+			stats, _, leadErr := t.leadStats()
+			if msg, block := leadGateDecision(stats, leadErr, leadGateEnabled()); block {
+				return actool.Errorf("拒绝收官：" + msg), nil
+			}
+			leadWarn = leadGateNote(stats)
 			t.GoalMet = true
 			t.GoalMetDirect = true
 			t.Reason = a.Reason
-			return actool.Text("acknowledged: goal marked met"), nil
+			return actool.Text("acknowledged: goal marked met" + leadWarn), nil
 		})
 }
 
 // --- worker write tools ---
 
 func (t *ToolSet) addFinding() actool.CoreTool {
-	return writeTool("report_finding", "记录确认的代码级漏洞。evidence 必须是【可复核的源码位置 + 代码片段】（形如 src/main/java/com/x/UserController.java:88 后接该行代码）；本平台不发起任何请求、不执行任何命令，因此不接受命令输出、日志、请求响应等运行时证据。任务上下文传当前 intent_id。返回的 finding_id 是独立漏洞记录 ID，finding_node_id 是探索节点 ID（第一行保留该节点编号）。确认漏洞位于 HTTP 接口时，可在 retest_packets 附【每个涉及接口一份】依据源码推演的复测报文（非证据，供漏洞详情页展示复测用例）。", obj(map[string]any{
+	return writeTool("report_finding", "记录确认的代码级漏洞。evidence 必须是【可复核的源码位置 + 代码片段】（形如 src/main/java/com/x/UserController.java:88 后接该行代码）；本平台不发起任何请求、不执行任何命令，因此不接受命令输出、日志、请求响应等运行时证据。任务上下文传当前 intent_id。返回的 finding_id 是独立漏洞记录 ID，finding_node_id 是探索节点 ID（第一行保留该节点编号）。确认漏洞位于 HTTP 接口时，可在 retest_packets 附【每个涉及接口一份】依据源码推演的复测报文（非证据，供漏洞详情页展示复测用例）。如果漏洞由静态扫描线索（leads.txt）验证而来，请填 source_rule_id / source_lead（如 audit.java.sql-concat-taint@src/main/java/com/x/UserController.java:88）标注来源，便于去重与复核溯源。", obj(map[string]any{
 		"vulnclass": str("漏洞类别"), "name": str("漏洞名称"), "severity": str("critical|high|medium|low"), "summary": str("发现摘要"),
 		"issue_types": map[string]any{"type": "array", "description": "可选：按缺陷根因填受控问题类型，用于后续语义检索（如越权、未授权访问）。只填有源码依据的类型，可多选；判不清可省略，系统仅按标题/类别/摘要补充推断。access_control.idor=对象级越权/IDOR/BOLA；access_control.privilege_escalation=垂直越权/权限提升；access_control.general=其他访问控制缺陷；authentication.missing=未鉴权/无需登录即可访问；authentication.bypass=认证或鉴权绕过。", "items": map[string]any{"type": "string", "enum": []string{db.IssueAccessIDOR, db.IssueAccessPrivEsc, db.IssueAccessGeneral, db.IssueAuthMissing, db.IssueAuthBypass}}},
 		"intent_id":   idp("当前任务的意图 id"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "受影响资产 id。**只填你确实读过其源码/配置、确认受同一缺陷影响的资产**，不要把同域/同指纹的资产一并塞进来——每条资产都要能在源码里指出它为什么受影响。同一段代码在多个接口可达时，这些接口都算受影响，各自会需要一份复测报文（见 retest_packets）。"},
 		"evidence":         strMax("证据/PoC 文本：源码位置（文件:行号）+ 该处代码片段，一条一处，不要把整份文件贴进来", maxEvidenceChars),
 		"evidence_hint_id": idp("可选：本任务中对应此漏洞的提示节点 ID，自动携带其结构化 traffic_refs；不能引用继承提示或其他漏洞的提示"),
+		"source_rule_id":   str("可选：若漏洞由静态扫描线索验证而来，填线索的规则 id（如 audit.java.sql-concat-taint）；source_rule_id 为空时会从 source_lead 反填；与 source_lead 一起用于溯源与去重。"),
+		"source_lead":      str("可选：若漏洞由静态扫描线索验证而来，填来源线索引用，格式 rule_id@path:line（如 audit.java.sql-concat-taint@src/main/java/com/x/UserController.java:88）；线索只是候选，必须已回源码确认可控性。传入后系统会把该 lead 记为 confirmed 并关联 finding_id。"),
+		"lead_ref":         str("可选：source_lead 的别名，格式 rule_id@path:line；source_lead 为空时使用它。"),
 		"retest_packets":   RetestPacketSchema(),
 		"history_impact":   historyImpactSchema(),
 		"traffic_refs": map[string]any{"type": "array", "description": "可选；HTTP/HTTPS 漏洞先检索并逐条核实请求/响应确实支持漏洞结论，再按复现顺序填写真实 ID。TCP 等非 HTTP 漏洞、未采集或找不到确切记录时省略或传 []，不阻止上报；可在 evidence 说明原因并提供其他可验证证据。不要猜测 ID、按域名/时间推定关联或仅为补包重复探测。用途 baseline 正常对照 / proof 漏洞证明 / verification 补充验证 / supporting 辅助证据。",
@@ -1564,6 +2340,9 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 	}, "vulnclass", "severity", "summary", "evidence"), func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 		var a struct {
 			VulnClass, Name, Severity, Summary, Evidence string
+			SourceRuleID                                 string                `json:"source_rule_id"`
+			SourceLead                                   string                `json:"source_lead"`
+			LeadRef                                      string                `json:"lead_ref"`
 			IssueTypes                                   []string              `json:"issue_types"`
 			IntentID                                     json.RawMessage       `json:"intent_id"`
 			AssetIDs                                     []json.RawMessage     `json:"asset_ids"`
@@ -1615,7 +2394,29 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		if err != nil {
 			return actool.Errorf(err.Error()), nil
 		}
-		dedupeKey := findingDedupeKey(a.VulnClass, a.Evidence)
+		sourceRuleID := strings.TrimSpace(a.SourceRuleID)
+		sourceLead := strings.TrimSpace(a.SourceLead)
+		if sourceLead == "" {
+			sourceLead = strings.TrimSpace(a.LeadRef)
+		}
+		if canonical, leadRule, ok := normalizeLeadRef(sourceLead); ok {
+			sourceLead = canonical
+			if sourceRuleID == "" {
+				sourceRuleID = leadRule
+			}
+		} else if sourceLead != "" {
+			log.Printf("[report_finding] source_lead 无法解析为 rule_id@path:line，保留原值：%q", sourceLead)
+		}
+		if sourceRuleID == "" && sourceLead != "" {
+			if rule, _, _, ok := parseSourceLead(sourceLead); ok {
+				sourceRuleID = rule
+			}
+		}
+		if sourceRuleID != "" && !sourceRuleIDKnown(t.historyTaskDir, sourceRuleID) {
+			// 自定义规则可能不在 leads.txt 中：保留原值，只记日志。
+			log.Printf("[report_finding] source_rule_id %q 未在 leads.txt 规则中找到（可能为自定义规则），保留原值", sourceRuleID)
+		}
+		dedupeKey := findingDedupeKey(a.VulnClass, a.Evidence, sourceLead, sourceRuleID)
 		if impact != nil {
 			// 同一处缺陷换措辞、换 intent 再报时证据文本必然不同；有历史证据时改按
 			// 位置（path:line）去重，避免同一行被登记成多条 finding。
@@ -1626,9 +2427,11 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			}
 		}
 		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: pidList(a.AssetIDs), HistoryImpact: impact, IssueTypes: a.IssueTypes,
-			// 幂等键：同一任务内「漏洞类别 + 证据」相同的上报只留一条。提示词一直要求
-			// "报之前先 list_findings 查重"，但那只是纪律；重试/回放会让同一处缺陷被报两次，
-			// 报告里于是出现重复条目、覆盖度也虚高。有历史证据时改用位置键（见上）。
+			SourceRuleID: sourceRuleID, SourceLead: sourceLead,
+			// 幂等键：同一任务内同一位置/来源（或「漏洞类别 + 证据」相同的兜底）只留一条。
+			// 提示词一直要求"报之前先 list_findings 查重"，但那只是纪律；重试/回放会让
+			// 同一处缺陷被报两次，报告里于是出现重复条目、覆盖度也虚高。有历史证据时
+			// 改用位置键（见上）。
 			DedupeKey: dedupeKey}
 		var recorded *db.RecordedFinding
 		if t.findingRecorder != nil {
@@ -1640,6 +2443,11 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		}
 		if err != nil {
 			return actool.Errorf(err.Error()), nil
+		}
+		// 线索处置台账：report_finding 带 source_lead 即视为确认成立；DB 不可用只记日志，
+		// 绝不反过来让已落库的漏洞上报失败。
+		if sourceLead != "" {
+			t.recordLeadDisposition(sourceLead, db.LeadDispositionConfirmed, a.Summary, recorded.FindingID)
 		}
 		if t.notifyFinding != nil && !recorded.Deduped {
 			iid := input.IntentID
@@ -1698,7 +2506,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		case recorded.Deduped:
 			// 同一缺陷已存在：不要让它看起来像一次新的证据交接。
 			result.EvidenceStatus = "deduplicated"
-			result.EvidenceNote = "本次未新建记录：同一缺陷（漏洞类别 + 证据相同）已登记过。要补充流量证据或推演报文，" +
+			result.EvidenceNote = "本次未新建记录：同一缺陷（同一位置/来源，或漏洞类别 + 证据相同）已登记过。要补充流量证据或推演报文，" +
 				"请针对已有 finding_id 用 bind_finding_traffic / attach_retest_packet，不要重复上报。"
 		case recorded.Traffic == nil || len(recorded.Traffic.Bindings) == 0:
 			result.EvidenceStatus = "not_bound"
@@ -1716,10 +2524,185 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 	})
 }
 
-// findingDedupeKey builds the idempotency key for one finding report: same task +
-// same vuln class + same evidence ⇒ same defect. 类别统一小写、证据做空白规范化，
-// 这样"High"/"high"或换行差异不会绕过去重。
-func findingDedupeKey(vulnClass, evidence string) string {
+var evidenceLocationRe = regexp.MustCompile(`((?:[A-Za-z]:)?[A-Za-z0-9_./\\-]+\.[A-Za-z0-9_+-]+):(\d+)`)
+
+// parsePathLine splits a "path:line" reference. The line must be a positive integer;
+// the path is returned verbatim (normalized later by normalizeFindingPath).
+func parsePathLine(s string) (path string, line int, ok bool) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "", 0, false
+	}
+	i := strings.LastIndex(s, ":")
+	if i <= 0 || i == len(s)-1 {
+		return "", 0, false
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(s[i+1:]))
+	if err != nil || n <= 0 {
+		return "", 0, false
+	}
+	p := strings.TrimSpace(s[:i])
+	if p == "" {
+		return "", 0, false
+	}
+	return p, n, true
+}
+
+// parseEvidenceLocation extracts the first "path:line" from free-form evidence text.
+// It skips URL host:port matches (e.g. http://host:8080) and falls back to scanning
+// whitespace-separated tokens for evidence that starts with a bare path:line.
+func parseEvidenceLocation(evidence string) (path string, line int, ok bool) {
+	for _, idx := range evidenceLocationRe.FindAllStringSubmatchIndex(evidence, -1) {
+		if idx[2] >= 2 && evidence[idx[2]-2:idx[2]] == "//" {
+			continue // URL host:port, not a source location
+		}
+		p := evidence[idx[2]:idx[3]]
+		n, err := strconv.Atoi(evidence[idx[4]:idx[5]])
+		if err == nil && n > 0 && strings.TrimSpace(p) != "" {
+			return p, n, true
+		}
+	}
+	for _, field := range strings.Fields(strings.TrimSpace(evidence)) {
+		candidate := strings.Trim(field, "()[]{}<>\"'`,.;，。；：")
+		if p, l, lok := parsePathLine(candidate); lok {
+			return p, l, true
+		}
+	}
+	return "", 0, false
+}
+
+// parseSourceLead parses a lead reference such as "rule_id@path:line" (also tolerates
+// a bare "path:line" when no rule id is present). The rule separator is chosen by
+// db.SplitLeadRef so a scoped path containing '@' (e.g. "src/@scope/a.js:10") is
+// not split into a bogus rule id.
+func parseSourceLead(sourceLead string) (ruleID, path string, line int, ok bool) {
+	s := strings.TrimSpace(sourceLead)
+	if s == "" {
+		return "", "", 0, false
+	}
+	if rule, rest, hasRule := db.SplitLeadRef(s); hasRule {
+		if p, l, lok := parsePathLine(rest); lok {
+			return rule, p, l, true
+		}
+		if p, l, lok := parseEvidenceLocation(rest); lok {
+			return rule, p, l, true
+		}
+	}
+	if p, l, lok := parsePathLine(s); lok {
+		return "", p, l, true
+	}
+	if p, l, lok := parseEvidenceLocation(s); lok {
+		return "", p, l, true
+	}
+	return "", "", 0, false
+}
+
+// normalizeFindingPath canonicalizes a source path for location-based dedupe:
+// forward slashes, no leading "./", no "source/" or "../source/" prefix, no
+// duplicate slashes. Case is preserved (the source tree may be case-sensitive).
+func normalizeFindingPath(p string) string {
+	p = strings.TrimSpace(strings.ReplaceAll(p, "\\", "/"))
+	for strings.HasPrefix(p, "./") {
+		p = strings.TrimPrefix(p, "./")
+	}
+	for _, prefix := range []string{"../source/", "source/"} {
+		if strings.HasPrefix(p, prefix) {
+			p = strings.TrimPrefix(p, prefix)
+			break
+		}
+	}
+	for strings.Contains(p, "//") {
+		p = strings.ReplaceAll(p, "//", "/")
+	}
+	return p
+}
+
+// canonicalLeadKey canonicalizes a parseable lead reference to
+// "rule_id@normalized_path:line" (or "normalized_path:line" when rule is empty).
+// Unparseable input returns "".
+func canonicalLeadKey(raw string) string {
+	rule, path, line, ok := parseSourceLead(raw)
+	if !ok {
+		return ""
+	}
+	path = normalizeFindingPath(path)
+	if path == "" || line <= 0 {
+		return ""
+	}
+	key := fmt.Sprintf("%s:%d", path, line)
+	if rule = strings.TrimSpace(rule); rule != "" {
+		key = rule + "@" + key
+	}
+	return db.NormalizeLeadKey(key)
+}
+
+// normalizeLeadRef returns the canonical lead reference and its rule id.
+func normalizeLeadRef(raw string) (canonical, rule string, ok bool) {
+	canonical = canonicalLeadKey(raw)
+	if canonical == "" {
+		return "", "", false
+	}
+	rule, _, _, _ = parseSourceLead(raw)
+	return canonical, strings.TrimSpace(rule), true
+}
+
+func normalizeLeadRefs(refs []string) []string {
+	out := make([]string, 0, len(refs))
+	seen := map[string]bool{}
+	for _, raw := range refs {
+		key := canonicalLeadKey(raw)
+		if key == "" || seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, key)
+	}
+	return out
+}
+
+// sourceRuleIDKnown is a soft existence check against leads.txt rule ids. When the
+// leads file is absent we cannot validate (custom rules), so it returns true.
+func sourceRuleIDKnown(taskDir, ruleID string) bool {
+	ruleID = strings.TrimSpace(ruleID)
+	if ruleID == "" {
+		return true
+	}
+	ls, entries := readLeadsDetails(taskDir)
+	if !ls.Exists {
+		return true
+	}
+	for _, e := range entries {
+		if e.RuleID == ruleID {
+			return true
+		}
+	}
+	return false
+}
+
+// findingLocationKey builds the unified per-task location key. The class is the
+// normalized vulnclass (never the rule id), so filling or omitting source_lead for
+// the same path:line does not split one defect into two records.
+func findingLocationKey(path string, line int, class string) string {
+	cls := strings.ToLower(normalizeFactText(class))
+	if cls == "" {
+		cls = "finding"
+	}
+	return fmt.Sprintf("loc:%s:%d:%s", normalizeFindingPath(path), line, cls)
+}
+
+// findingDedupeKey builds the idempotency key for one finding report. A source lead
+// ("rule_id@path:line") or a path:line parsed out of evidence yields the unified
+// per-task location key loc:<path>:<line>:<vulnclass>; rule_id is deliberately NOT
+// part of the key. Only when no location can be parsed do we fall back to the
+// normalized vulnclass + evidence text hash.
+func findingDedupeKey(vulnClass, evidence, sourceLead, sourceRuleID string) string {
+	_ = sourceRuleID
+	if _, p, l, ok := parseSourceLead(sourceLead); ok {
+		return findingLocationKey(p, l, vulnClass)
+	}
+	if p, l, ok := parseEvidenceLocation(evidence); ok {
+		return findingLocationKey(p, l, vulnClass)
+	}
 	h := sha256.New()
 	h.Write([]byte(strings.ToLower(normalizeFactText(vulnClass))))
 	h.Write([]byte{0})
@@ -1738,21 +2721,40 @@ type factItem struct {
 	Detail     string            `json:"detail"`
 	Evidence   string            `json:"evidence"`   // 一行关键证据（命令+关键输出行），支撑结论、便于事后核对
 	Confidence string            `json:"confidence"` // observed（直接看到）| inferred（据现象推断）
+	LeadRef    string            `json:"lead_ref"`   // 可选：否定某条静态扫描线索时填 rule_id@path:line
 	IntentID   json.RawMessage   `json:"intent_id"`
 	AssetIDs   []json.RawMessage `json:"asset_ids"`
 }
 
-// recordOneFact 写一条 fact 节点并连到意图（intent→yields→fact）。defaultIntent 为
+// leadRefConfidenceObserved reports whether a record_fact confidence is strong
+// enough to refute a static-scan lead and clear the prove_goal gate. Only an
+// explicitly observed negative conclusion counts; inferred/empty is weak evidence
+// and must not unblock the gate.
+func leadRefConfidenceObserved(confidence string) bool {
+	return strings.EqualFold(strings.TrimSpace(confidence), "observed")
+}
+
+// recordOneFact 是 recordOneFactWithNote 的兼容包装：忽略 lead_ref 未生效时的提示。
+func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (id int64, deduped bool, err error) {
+	id, deduped, _, err = t.recordOneFactWithNote(it, defaultIntent)
+	return id, deduped, err
+}
+
+// recordOneFactWithNote 写一条 fact 节点并连到意图（intent→yields→fact）。defaultIntent 为
 // 批量时的默认意图（本条未给 intent_id 时用）。
 //
 // 去重：同一意图 + 同一份内容（summary/evidence/detail 规范化后相同）只落一行。
 // 提示词要求"只写增量"，但重试、上下文回放、同一意图被重复领取都会让模型原样再交一次；
 // 没有服务端去重时，图里会长出一模一样的多份 fact（膨胀上下文、写回量虚高）。命中已有
 // 节点时返回 deduped=true，且**不计入写回量**——"重复提交"不能被当成有效进展。
-func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (id int64, deduped bool, err error) {
+//
+// leadNote 非空时提示调用方：本次带了 lead_ref 但 confidence 不是 observed，因此没有
+// 把线索记为 refuted，也未解除 prove_goal 闸门。
+func (t *ToolSet) recordOneFactWithNote(it factItem, defaultIntent int64) (id int64, deduped bool, leadNote string, err error) {
 	if strings.TrimSpace(it.Summary) == "" {
-		return 0, false, fmt.Errorf("summary 不能为空")
+		return 0, false, "", fmt.Errorf("summary 不能为空")
 	}
+	confidence := strings.TrimSpace(it.Confidence)
 	payload := map[string]any{"summary": it.Summary}
 	if it.Detail != "" {
 		payload["detail"] = it.Detail
@@ -1760,8 +2762,18 @@ func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (id int64, ded
 	if e := strings.TrimSpace(it.Evidence); e != "" {
 		payload["evidence"] = e
 	}
-	if c := strings.TrimSpace(it.Confidence); c != "" {
-		payload["confidence"] = c
+	if confidence != "" {
+		payload["confidence"] = confidence
+	}
+	leadRef := ""
+	if rawLead := strings.TrimSpace(it.LeadRef); rawLead != "" {
+		if canonical, _, ok := normalizeLeadRef(rawLead); ok {
+			leadRef = canonical
+		} else {
+			leadRef = rawLead
+			log.Printf("[record_fact] lead_ref 无法解析为 rule_id@path:line，仅原样保存：%q", rawLead)
+		}
+		payload["lead_ref"] = leadRef
 	}
 	intent := pid(it.IntentID)
 	if intent <= 0 {
@@ -1771,7 +2783,7 @@ func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (id int64, ded
 	if intent > 0 {
 		node, getErr := t.ts.GetNode(intent)
 		if getErr != nil || node == nil || node.Kind != db.KindIntent {
-			return 0, false, fmt.Errorf("intent_id 必须是本任务的意图（关联任务意图只读）")
+			return 0, false, "", fmt.Errorf("intent_id 必须是本任务的意图（关联任务意图只读）")
 		}
 		intentNode = node
 	}
@@ -1788,11 +2800,35 @@ func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (id int64, ded
 	key := factDedupeKey(intent, it)
 	id, deduped, err = t.ts.AddFactDeduped(payload, 5, "confirmed", t.worker, anchors, key)
 	if err != nil {
-		return 0, false, err
+		return 0, false, "", err
+	}
+	// 否定某条 lead 的事实：只有 confidence=observed（直接读到源码、手段已穷尽）的
+	// 否定结论才把该 lead 记为 refuted 并解除 prove_goal 闸门；inferred/未标注属于
+	// 弱证据，不写 disposition（线索保持未处置），并在返回提示里要求补足证据。
+	if leadRef != "" {
+		if leadRefConfidenceObserved(confidence) {
+			detail := strings.TrimSpace(it.Summary)
+			if d := strings.TrimSpace(it.Detail); d != "" {
+				if detail != "" {
+					detail += "：" + d
+				} else {
+					detail = d
+				}
+			}
+			t.recordLeadDisposition(leadRef, db.LeadDispositionRefuted, detail, 0)
+		} else {
+			got := confidence
+			if got == "" {
+				got = "未标注"
+			}
+			leadNote = fmt.Sprintf(
+				"lead_ref 未记为 refuted：仅 confidence=observed 的否定事实才能解除静态扫描线索闸门（当前 confidence=%s 属弱证据）。请补足源码证据后以 confidence=observed 重新记录；该线索仍会阻塞 prove_goal。",
+				got)
+		}
 	}
 	if deduped {
 		// 已有同一份结论：不新建节点、不重复连边、不算写回。
-		return id, true, nil
+		return id, true, leadNote, nil
 	}
 	if intent > 0 {
 		_ = t.ts.Link(intent, db.RelYields, id) // chain: intent -> fact
@@ -1804,7 +2840,7 @@ func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (id int64, ded
 	if t.notify != nil {
 		t.notify()
 	}
-	return id, false, nil
+	return id, false, leadNote, nil
 }
 
 // factDedupeKey builds the idempotency key for one fact: same intent + same content
@@ -1836,14 +2872,16 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 		"⚠️只写你【在源码里真实读到】的结论，不要脑补。evidence 与 confidence 用来防止不准确的结论污染图谱：\n"+
 		"  · evidence=支撑本结论的【一行】关键证据（文件:行号 + 最能证明结论的那一两行代码），**务必简洁**——细节已在 detail。本平台不做运行时验证，不要写请求/响应/命令输出。\n"+
 		"  · confidence=observed（直接读到代码）| inferred（据代码推断）。\n"+
-		"  · **否定类结论**（此处不可注入/不可控/路径不可达）只写\"观察 + 试探性读法\"——陈述你实际看到的代码，方向是否放弃由规划者综合全局定；务必给 evidence，手段没穷尽或证据弱（只扫了一眼、只看到一个名字像）标 inferred，确已穷尽且直接读到才标 observed。",
+		"  · **否定类结论**（此处不可注入/不可控/路径不可达）只写\"观察 + 试探性读法\"——陈述你实际看到的代码，方向是否放弃由规划者综合全局定；务必给 evidence，手段没穷尽或证据弱（只扫了一眼、只看到一个名字像）标 inferred，确已穷尽且直接读到才标 observed。\n"+
+		"  · 若本条否定结论是在否定一条静态扫描线索（leads.txt），务必填 lead_ref（格式 rule_id@path:line）；**仅当 confidence=observed 时**系统才会把它记为 refuted 并解除 prove_goal 阻塞；inferred/未标注属于弱证据，不会解除闸门。",
 		obj(map[string]any{
-			"facts":      map[string]any{"type": "array", "description": "【有多条不同结论时用】事实数组，元素字段同下方顶层字段（summary/detail/evidence/confidence/intent_id/asset_ids）；省略 intent_id 则用顶层 intent_id。返回 ids 与本数组等长、同序。", "items": map[string]any{"type": "object"}},
+			"facts":      map[string]any{"type": "array", "description": "【有多条不同结论时用】事实数组，元素字段同下方顶层字段（summary/detail/evidence/confidence/lead_ref/intent_id/asset_ids）；省略 intent_id 则用顶层 intent_id。返回 ids 与本数组等长、同序。", "items": map[string]any{"type": "object"}},
 			"summary":    str("对本次探索结论的【总结性一句话】（是对 detail 的概括）"),
 			"intent_id":  idp("产生本事实的意图 id（你领到的意图；批量时作为各条默认）"),
 			"detail":     str("本事实的相关细节：把这次探索的多个观察事实都写进这里"),
 			"evidence":   str("【一行】关键证据：文件:行号 + 最能证明结论的那一两行代码。务必简洁，不要粘大段代码（细节放 detail）。"),
-			"confidence": str("observed（直接读到代码）| inferred（据代码推断）。否定结论务必如实标注。"),
+			"confidence": str("observed（直接读到代码）| inferred（据代码推断）。否定结论务必如实标注；带 lead_ref 时仅 observed 才会把线索记为 refuted 并解除闸门。"),
+			"lead_ref":   str("可选：本条事实用于【否定】某条静态扫描线索时填写线索引用，格式 rule_id@path:line（如 audit.java.sql-concat-taint@src/main/java/com/x/UserController.java:88）。**仅 confidence=observed** 时系统才会把该 lead 记为 refuted、证明否定理由已记录并解除 prove_goal 闸门；inferred 等弱证据不会生效。同一位置/来源查重时也能对上。"),
 			"asset_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "相关资产 id（可选，0/1/多个）：该事实涉及哪些资产。**省略时会自动继承本意图的 asset_ids**——这决定该资产算不算『已测』，所以方向围绕接口时请显式传。"},
 		}),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
@@ -1864,8 +2902,9 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 			ids := make([]int64, len(items))
 			errs := map[string]string{}
 			deduped := map[string]bool{}
+			leadNotes := map[string]string{}
 			for i, it := range items {
-				id, dup, err := t.recordOneFact(it, defaultIntent)
+				id, dup, note, err := t.recordOneFactWithNote(it, defaultIntent)
 				if err != nil {
 					errs[strconv.Itoa(i)] = err.Error()
 					continue
@@ -1874,16 +2913,23 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 				if dup {
 					deduped[strconv.Itoa(i)] = true
 				}
+				if note != "" {
+					leadNotes[strconv.Itoa(i)] = note
+				}
 			}
 
 			if !batch { // 单条：保持原返回（命中已有节点时明确告知，不再算一次写回）
 				if e, bad := errs["0"]; bad {
 					return actool.Errorf(e), nil
 				}
-				if deduped["0"] {
-					return actool.Text(fmt.Sprintf("fact already recorded (deduplicated, no new node): %d", ids[0])), nil
+				note := leadNotes["0"]
+				if note != "" {
+					note = "\n" + note
 				}
-				return actool.Text(fmt.Sprintf("fact recorded: %d", ids[0])), nil
+				if deduped["0"] {
+					return actool.Text(fmt.Sprintf("fact already recorded (deduplicated, no new node): %d%s", ids[0], note)), nil
+				}
+				return actool.Text(fmt.Sprintf("fact recorded: %d%s", ids[0], note)), nil
 			}
 			out := map[string]any{"ids": ids}
 			if len(errs) > 0 {
@@ -1898,6 +2944,9 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 				}
 				sort.Strings(keys)
 				out["deduplicated_indexes"] = keys
+			}
+			if len(leadNotes) > 0 {
+				out["lead_notes"] = leadNotes
 			}
 			return jsonResult(out)
 		})

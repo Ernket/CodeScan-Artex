@@ -5,7 +5,8 @@
 #
 # 源模式不要写成 $X.Query(...) 这种"半截形状"：它会同时命中 SQL sink 的 db.Query(...)
 # 调用，于是整条语句（包括占位符字符串）都被当成污染源，安全写法也报。gin 的 c.Query
-# 因此在下面缺位，hint 里写明要人工看；c.GetQuery / c.DefaultQuery / c.QueryArray 都保留。
+# 用 pattern-inside 把 $C 钉在 *gin.Context 形参上（命名/带接收者/匿名 handler）；
+# c.GetQuery / c.DefaultQuery / c.QueryArray 等仍直接保留。
 rules:
   - id: audit.go.command-taint
     languages: [go]
@@ -18,8 +19,9 @@ rules:
       impact: 远程命令执行
       audit-hint: >-
         分两种情形看：exec.Command 的第一个参数（程序名）被污染时几乎必中；只有后续参数
-        被污染时，确认是否拼进 "sh -c" 这类解释器，或参数里带空格被拆成多个参数。
-        若污染值已过 strconv.Atoi / 白名单，或程序名固定且参数是独立元素，判为误报。
+        被污染时，确认是否拼进 "sh -c" / "bash -lc" 这类解释器，或参数里带空格被拆成多个
+        参数。若污染值已过 strconv.Atoi / 白名单，或程序名固定且参数是独立元素，判为误报。
+        filepath.Base 只截文件名，不改变程序名/解释器命令文本，不能作为命令注入的清洗。
     mode: taint
     pattern-sources:
       - pattern-either:
@@ -27,46 +29,257 @@ rules:
           - pattern: $R.URL.Query().Get(...)
           - pattern: $R.FormValue(...)
           - pattern: $R.PostFormValue(...)
+          - pattern: $R.PostForm
           - pattern: $R.PostForm[$K]
+          - pattern: $R.Form
           - pattern: $R.Form[$K]
           - pattern: $R.MultipartForm
+          - pattern: $R.MultipartReader()
           - pattern: $R.FormFile(...)
+          - pattern: $R.Body
+          - pattern: $R.Body()
+          - pattern: io.ReadAll($R.Body)
+          - pattern: json.NewDecoder($R.Body).Decode(...)
           - pattern: $R.URL.Path
           - pattern: $R.URL.RawQuery
+          - pattern: $R.Host
+          - pattern: $R.RequestURI
           - pattern: $R.Header.Get(...)
+          - pattern: $R.Header.Values(...)
+          - pattern: $R.Header[$K]
+          - pattern: $R.Header
           - pattern: $R.Cookie(...)
-          - pattern: $C.Param(...)
-          - pattern: $C.PostForm(...)
-          - pattern: $C.DefaultQuery(...)
-          - pattern: $C.GetQuery(...)
-          - pattern: $C.QueryArray(...)
-          - pattern: $C.QueryMap(...)
-          - pattern: $C.QueryParam(...)
-          - pattern: $C.GetHeader(...)
-          - pattern: $C.GetRawData()
+          - pattern: $R.Cookies()
+          - pattern: $R.Form.Get(...)
+          - pattern: $R.PostForm.Get(...)
+          - pattern: $R.PathValue(...)
+          - pattern: mux.Vars($R)
           - pattern: chi.URLParam(...)
+          # fasthttp：QueryArgs/PostArgs/Peek/RequestURI/Path/PostBody 同样是请求输入。
+          - pattern: $R.QueryArgs()
+          - pattern: $R.QueryArgs().Peek(...)
+          - pattern: $R.PostArgs()
+          - pattern: $R.PostArgs().Peek(...)
+          - pattern: $R.Peek(...)
+          - pattern: $R.RequestURI()
+          - pattern: $R.Path()
+          - pattern: $R.PostBody()
+          - pattern: $R.URI().QueryArgs()
+          - pattern: $R.URI().QueryArgs().Peek(...)
+          - pattern: $R.URI().QueryString()
+          # echo：QueryParam/Param/QueryParams/ParamValues/QueryString。
+          - pattern: $C.QueryParam(...)
+          - pattern: $C.Param(...)
+          - pattern: $C.QueryParams()
+          - pattern: $C.ParamValues(...)
+          - pattern: $C.QueryString()
+      # 结构体绑定：Decode / ShouldBind 经指针写入结构体，污点落到 $TARGET 变量本身。
+      # semgrep 1.157 的 Go taint 不支持在 pattern-sources 用 focus-metavariable；
+      # 改为 pattern-inside 绑定 $TARGET，再用变量/字段访问作为源。
+      - patterns:
+          - pattern-inside: |
+              json.NewDecoder($R.Body).Decode(&$TARGET)
+              ...
+          - pattern-either:
+              - pattern: $TARGET.$FIELD
+              - pattern: $TARGET
+      - patterns:
+          - pattern-inside: |
+              $C.$BIND(&$TARGET)
+              ...
+          - metavariable-regex:
+              metavariable: $BIND
+              regex: ^(ShouldBind|ShouldBindJSON|ShouldBindQuery|ShouldBindUri|ShouldBindHeader|Bind|BodyParser|QueryParser)$
+          - pattern-either:
+              - pattern: $TARGET.$FIELD
+              - pattern: $TARGET
       # gin 的 c.Query 是最常用入口，但不能写成无约束的 $C.Query(...)：那会连
       # db.Query(sql) 一起当源，占位符安全写法也报。用 pattern-inside 把 $C 钉在
-      # gin.Context 形参上；函数与带接收者的方法两种写法都要。SQL 规则里
-      # c.Query("k") 与 sink 同形，靠 focus-metavariable 避免自命中。
+      # gin.Context 形参上；命名函数、带接收者方法和匿名 handler 三种写法都要。
+      # Param/PostForm/QueryParam/GetHeader/DefaultQuery/QueryArray 等同样统一绑定。
+      # SQL 规则里 c.Query("k") 与 sink 同形，靠 focus-metavariable 避免自命中。
       - patterns:
           - pattern-inside: |
               func $F(..., $C *gin.Context, ...) { ... }
-          - pattern: $C.Query(...)
+          - pattern-either:
+              - pattern: $C.Query(...)
+              - pattern: $C.Param(...)
+              - pattern: $C.PostForm(...)
+              - pattern: $C.DefaultQuery(...)
+              - pattern: $C.GetQuery(...)
+              - pattern: $C.QueryArray(...)
+              - pattern: $C.QueryMap(...)
+              - pattern: $C.QueryParam(...)
+              - pattern: $C.GetQueryArray(...)
+              - pattern: $C.GetQueryMap(...)
+              - pattern: $C.GetPostForm(...)
+              - pattern: $C.PostFormArray(...)
+              - pattern: $C.GetHeader(...)
+              - pattern: $C.GetRawData()
+              - pattern: $C.ClientIP()
+              - pattern: $C.FormFile(...)
+              - pattern: $C.ShouldBind(...)
+              - pattern: $C.ShouldBindJSON(...)
+              - pattern: $C.ShouldBindQuery(...)
+              - pattern: $C.ShouldBindUri(...)
+              - pattern: $C.ShouldBindHeader(...)
+              - pattern: $C.Bind(...)
       - patterns:
           - pattern-inside: |
               func ($RECV $RT) $F(..., $C *gin.Context, ...) { ... }
-          - pattern: $C.Query(...)
+          - pattern-either:
+              - pattern: $C.Query(...)
+              - pattern: $C.Param(...)
+              - pattern: $C.PostForm(...)
+              - pattern: $C.DefaultQuery(...)
+              - pattern: $C.GetQuery(...)
+              - pattern: $C.QueryArray(...)
+              - pattern: $C.QueryMap(...)
+              - pattern: $C.QueryParam(...)
+              - pattern: $C.GetQueryArray(...)
+              - pattern: $C.GetQueryMap(...)
+              - pattern: $C.GetPostForm(...)
+              - pattern: $C.PostFormArray(...)
+              - pattern: $C.GetHeader(...)
+              - pattern: $C.GetRawData()
+              - pattern: $C.ClientIP()
+              - pattern: $C.FormFile(...)
+              - pattern: $C.ShouldBind(...)
+              - pattern: $C.ShouldBindJSON(...)
+              - pattern: $C.ShouldBindQuery(...)
+              - pattern: $C.ShouldBindUri(...)
+              - pattern: $C.ShouldBindHeader(...)
+              - pattern: $C.Bind(...)
+      - patterns:
+          - pattern-inside: |
+              func(..., $C *gin.Context, ...) { ... }
+          - pattern-either:
+              - pattern: $C.Query(...)
+              - pattern: $C.Param(...)
+              - pattern: $C.PostForm(...)
+              - pattern: $C.DefaultQuery(...)
+              - pattern: $C.GetQuery(...)
+              - pattern: $C.QueryArray(...)
+              - pattern: $C.QueryMap(...)
+              - pattern: $C.QueryParam(...)
+              - pattern: $C.GetQueryArray(...)
+              - pattern: $C.GetQueryMap(...)
+              - pattern: $C.GetPostForm(...)
+              - pattern: $C.PostFormArray(...)
+              - pattern: $C.GetHeader(...)
+              - pattern: $C.GetRawData()
+              - pattern: $C.ClientIP()
+              - pattern: $C.FormFile(...)
+              - pattern: $C.ShouldBind(...)
+              - pattern: $C.ShouldBindJSON(...)
+              - pattern: $C.ShouldBindQuery(...)
+              - pattern: $C.ShouldBindUri(...)
+              - pattern: $C.ShouldBindHeader(...)
+              - pattern: $C.Bind(...)
+      # Fiber：*fiber.Ctx 的 Query/Params/FormValue/Body/Cookies 也是请求输入。
+      - patterns:
+          - pattern-inside: |
+              func $F(..., $C *fiber.Ctx, ...) { ... }
+          - pattern-either:
+              - pattern: $C.Query(...)
+              - pattern: $C.Params(...)
+              - pattern: $C.FormValue(...)
+              - pattern: $C.Body()
+              - pattern: $C.Cookies(...)
+              - pattern: $C.GetHeader(...)
+              - pattern: $C.Get(...)
+              - pattern: $C.BodyParser(...)
+              - pattern: $C.QueryParser(...)
+              - pattern: $C.ParamsInt(...)
+              - pattern: $C.GetReqHeaders()
+      - patterns:
+          - pattern-inside: |
+              func $F(..., $C *fiber.Ctx, ...) error { ... }
+          - pattern-either:
+              - pattern: $C.Query(...)
+              - pattern: $C.Params(...)
+              - pattern: $C.FormValue(...)
+              - pattern: $C.Body()
+              - pattern: $C.Cookies(...)
+              - pattern: $C.GetHeader(...)
+              - pattern: $C.Get(...)
+              - pattern: $C.BodyParser(...)
+              - pattern: $C.QueryParser(...)
+              - pattern: $C.ParamsInt(...)
+              - pattern: $C.GetReqHeaders()
+      - patterns:
+          - pattern-inside: |
+              func ($RECV $RT) $F(..., $C *fiber.Ctx, ...) error { ... }
+          - pattern-either:
+              - pattern: $C.Query(...)
+              - pattern: $C.Params(...)
+              - pattern: $C.FormValue(...)
+              - pattern: $C.Body()
+              - pattern: $C.Cookies(...)
+              - pattern: $C.GetHeader(...)
+              - pattern: $C.Get(...)
+              - pattern: $C.BodyParser(...)
+              - pattern: $C.QueryParser(...)
+              - pattern: $C.ParamsInt(...)
+              - pattern: $C.GetReqHeaders()
+      - patterns:
+          - pattern-inside: |
+              func(..., $C *fiber.Ctx, ...) error { ... }
+          - pattern-either:
+              - pattern: $C.Query(...)
+              - pattern: $C.Params(...)
+              - pattern: $C.FormValue(...)
+              - pattern: $C.Body()
+              - pattern: $C.Cookies(...)
+              - pattern: $C.GetHeader(...)
+              - pattern: $C.Get(...)
+              - pattern: $C.BodyParser(...)
+              - pattern: $C.QueryParser(...)
+              - pattern: $C.ParamsInt(...)
+              - pattern: $C.GetReqHeaders()
     pattern-sinks:
-      - pattern-either:
-          - pattern: exec.Command(...)
-          - pattern: exec.CommandContext(...)
+      # 程序名（第一个参数）可控：exec.Command 即使 shell=False 也成立；只有后续
+      # 参数可控时不再整调用报，交给 hint 判断解释器/参数注入。
+      - patterns:
+          - pattern-either:
+              - pattern: exec.Command($SINK, ...)
+              - pattern: exec.CommandContext($CTX, $SINK, ...)
+              - pattern: os.StartProcess($SINK, ...)
+              - pattern: syscall.Exec($SINK, ...)
+          - focus-metavariable: $SINK
+      # 解释器 -c / /c / -Command 之后仍是完整命令文本：后续参数被污染也成立。
+      - patterns:
+          - pattern-either:
+              - pattern: exec.Command("sh", "-c", $SINK, ...)
+              - pattern: exec.Command("sh", "-lc", $SINK, ...)
+              - pattern: exec.Command("bash", "-c", $SINK, ...)
+              - pattern: exec.Command("bash", "-lc", $SINK, ...)
+              - pattern: exec.Command("/bin/sh", "-c", $SINK, ...)
+              - pattern: exec.Command("/bin/bash", "-c", $SINK, ...)
+              - pattern: exec.Command("/usr/bin/bash", "-c", $SINK, ...)
+              - pattern: exec.Command("cmd", "/c", $SINK, ...)
+              - pattern: exec.Command("cmd.exe", "/c", $SINK, ...)
+              - pattern: exec.Command("powershell", "-Command", $SINK, ...)
+              - pattern: exec.Command("powershell.exe", "-Command", $SINK, ...)
+              - pattern: exec.Command("pwsh", "-c", $SINK, ...)
+              - pattern: exec.CommandContext($CTX, "sh", "-c", $SINK, ...)
+              - pattern: exec.CommandContext($CTX, "sh", "-lc", $SINK, ...)
+              - pattern: exec.CommandContext($CTX, "bash", "-c", $SINK, ...)
+              - pattern: exec.CommandContext($CTX, "bash", "-lc", $SINK, ...)
+              - pattern: exec.CommandContext($CTX, "/bin/sh", "-c", $SINK, ...)
+              - pattern: exec.CommandContext($CTX, "/bin/bash", "-c", $SINK, ...)
+              - pattern: exec.CommandContext($CTX, "/usr/bin/bash", "-c", $SINK, ...)
+              - pattern: exec.CommandContext($CTX, "cmd", "/c", $SINK, ...)
+              - pattern: exec.CommandContext($CTX, "cmd.exe", "/c", $SINK, ...)
+              - pattern: exec.CommandContext($CTX, "powershell", "-Command", $SINK, ...)
+              - pattern: exec.CommandContext($CTX, "powershell.exe", "-Command", $SINK, ...)
+              - pattern: exec.CommandContext($CTX, "pwsh", "-c", $SINK, ...)
+          - focus-metavariable: $SINK
     pattern-sanitizers:
       - pattern-either:
           - pattern: strconv.Atoi(...)
           - pattern: strconv.ParseInt(...)
           - pattern: strconv.ParseFloat(...)
-          - pattern: filepath.Base(...)
     options:
       taint_assume_safe_numbers: true
 
@@ -81,8 +294,9 @@ rules:
       impact: 数据库数据泄露或篡改
       audit-hint: >-
         只看语句文本（第一个参数）里是否拼进了请求输入。走 ? / $1 占位符并把值放后续
-        参数是安全的；gorm 的 Where/Raw/Order、squirrel 的 Where 同样只看字符串部分。
-        表名/列名/排序方向这类不能占位的东西由输入决定时，确认为注入。
+        参数是安全的；gorm 的 Where/Raw/Order、squirrel 的 Where、sqlx 的 NamedQuery /
+        Get / Select 同样只看字符串部分。表名/列名/排序方向这类不能占位的东西由输入
+        决定时，确认为注入。
     mode: taint
     pattern-sources:
       - pattern-either:
@@ -90,36 +304,214 @@ rules:
           - pattern: $R.URL.Query().Get(...)
           - pattern: $R.FormValue(...)
           - pattern: $R.PostFormValue(...)
+          - pattern: $R.PostForm
           - pattern: $R.PostForm[$K]
+          - pattern: $R.Form
           - pattern: $R.Form[$K]
           - pattern: $R.MultipartForm
+          - pattern: $R.MultipartReader()
           - pattern: $R.FormFile(...)
+          - pattern: $R.Body
+          - pattern: $R.Body()
+          - pattern: io.ReadAll($R.Body)
+          - pattern: json.NewDecoder($R.Body).Decode(...)
           - pattern: $R.URL.Path
           - pattern: $R.URL.RawQuery
+          - pattern: $R.Host
+          - pattern: $R.RequestURI
           - pattern: $R.Header.Get(...)
+          - pattern: $R.Header.Values(...)
+          - pattern: $R.Header[$K]
+          - pattern: $R.Header
           - pattern: $R.Cookie(...)
-          - pattern: $C.Param(...)
-          - pattern: $C.PostForm(...)
-          - pattern: $C.DefaultQuery(...)
-          - pattern: $C.GetQuery(...)
-          - pattern: $C.QueryArray(...)
-          - pattern: $C.QueryMap(...)
-          - pattern: $C.QueryParam(...)
-          - pattern: $C.GetHeader(...)
-          - pattern: $C.GetRawData()
+          - pattern: $R.Cookies()
+          - pattern: $R.Form.Get(...)
+          - pattern: $R.PostForm.Get(...)
+          - pattern: $R.PathValue(...)
+          - pattern: mux.Vars($R)
           - pattern: chi.URLParam(...)
+          # fasthttp：QueryArgs/PostArgs/Peek/RequestURI/Path/PostBody 同样是请求输入。
+          - pattern: $R.QueryArgs()
+          - pattern: $R.QueryArgs().Peek(...)
+          - pattern: $R.PostArgs()
+          - pattern: $R.PostArgs().Peek(...)
+          - pattern: $R.Peek(...)
+          - pattern: $R.RequestURI()
+          - pattern: $R.Path()
+          - pattern: $R.PostBody()
+          - pattern: $R.URI().QueryArgs()
+          - pattern: $R.URI().QueryArgs().Peek(...)
+          - pattern: $R.URI().QueryString()
+          # echo：QueryParam/Param/QueryParams/ParamValues/QueryString。
+          - pattern: $C.QueryParam(...)
+          - pattern: $C.Param(...)
+          - pattern: $C.QueryParams()
+          - pattern: $C.ParamValues(...)
+          - pattern: $C.QueryString()
+      # 结构体绑定：Decode / ShouldBind 经指针写入结构体，污点落到 $TARGET 变量本身。
+      # semgrep 1.157 的 Go taint 不支持在 pattern-sources 用 focus-metavariable；
+      # 改为 pattern-inside 绑定 $TARGET，再用变量/字段访问作为源。
+      - patterns:
+          - pattern-inside: |
+              json.NewDecoder($R.Body).Decode(&$TARGET)
+              ...
+          - pattern-either:
+              - pattern: $TARGET.$FIELD
+              - pattern: $TARGET
+      - patterns:
+          - pattern-inside: |
+              $C.$BIND(&$TARGET)
+              ...
+          - metavariable-regex:
+              metavariable: $BIND
+              regex: ^(ShouldBind|ShouldBindJSON|ShouldBindQuery|ShouldBindUri|ShouldBindHeader|Bind|BodyParser|QueryParser)$
+          - pattern-either:
+              - pattern: $TARGET.$FIELD
+              - pattern: $TARGET
       # gin 的 c.Query 是最常用入口，但不能写成无约束的 $C.Query(...)：那会连
       # db.Query(sql) 一起当源，占位符安全写法也报。用 pattern-inside 把 $C 钉在
-      # gin.Context 形参上；函数与带接收者的方法两种写法都要。SQL 规则里
-      # c.Query("k") 与 sink 同形，靠 focus-metavariable 避免自命中。
+      # gin.Context 形参上；命名函数、带接收者方法和匿名 handler 三种写法都要。
+      # Param/PostForm/QueryParam/GetHeader/DefaultQuery/QueryArray 等同样统一绑定。
+      # SQL 规则里 c.Query("k") 与 sink 同形，靠 focus-metavariable 避免自命中。
       - patterns:
           - pattern-inside: |
               func $F(..., $C *gin.Context, ...) { ... }
-          - pattern: $C.Query(...)
+          - pattern-either:
+              - pattern: $C.Query(...)
+              - pattern: $C.Param(...)
+              - pattern: $C.PostForm(...)
+              - pattern: $C.DefaultQuery(...)
+              - pattern: $C.GetQuery(...)
+              - pattern: $C.QueryArray(...)
+              - pattern: $C.QueryMap(...)
+              - pattern: $C.QueryParam(...)
+              - pattern: $C.GetQueryArray(...)
+              - pattern: $C.GetQueryMap(...)
+              - pattern: $C.GetPostForm(...)
+              - pattern: $C.PostFormArray(...)
+              - pattern: $C.GetHeader(...)
+              - pattern: $C.GetRawData()
+              - pattern: $C.ClientIP()
+              - pattern: $C.FormFile(...)
+              - pattern: $C.ShouldBind(...)
+              - pattern: $C.ShouldBindJSON(...)
+              - pattern: $C.ShouldBindQuery(...)
+              - pattern: $C.ShouldBindUri(...)
+              - pattern: $C.ShouldBindHeader(...)
+              - pattern: $C.Bind(...)
       - patterns:
           - pattern-inside: |
               func ($RECV $RT) $F(..., $C *gin.Context, ...) { ... }
-          - pattern: $C.Query(...)
+          - pattern-either:
+              - pattern: $C.Query(...)
+              - pattern: $C.Param(...)
+              - pattern: $C.PostForm(...)
+              - pattern: $C.DefaultQuery(...)
+              - pattern: $C.GetQuery(...)
+              - pattern: $C.QueryArray(...)
+              - pattern: $C.QueryMap(...)
+              - pattern: $C.QueryParam(...)
+              - pattern: $C.GetQueryArray(...)
+              - pattern: $C.GetQueryMap(...)
+              - pattern: $C.GetPostForm(...)
+              - pattern: $C.PostFormArray(...)
+              - pattern: $C.GetHeader(...)
+              - pattern: $C.GetRawData()
+              - pattern: $C.ClientIP()
+              - pattern: $C.FormFile(...)
+              - pattern: $C.ShouldBind(...)
+              - pattern: $C.ShouldBindJSON(...)
+              - pattern: $C.ShouldBindQuery(...)
+              - pattern: $C.ShouldBindUri(...)
+              - pattern: $C.ShouldBindHeader(...)
+              - pattern: $C.Bind(...)
+      - patterns:
+          - pattern-inside: |
+              func(..., $C *gin.Context, ...) { ... }
+          - pattern-either:
+              - pattern: $C.Query(...)
+              - pattern: $C.Param(...)
+              - pattern: $C.PostForm(...)
+              - pattern: $C.DefaultQuery(...)
+              - pattern: $C.GetQuery(...)
+              - pattern: $C.QueryArray(...)
+              - pattern: $C.QueryMap(...)
+              - pattern: $C.QueryParam(...)
+              - pattern: $C.GetQueryArray(...)
+              - pattern: $C.GetQueryMap(...)
+              - pattern: $C.GetPostForm(...)
+              - pattern: $C.PostFormArray(...)
+              - pattern: $C.GetHeader(...)
+              - pattern: $C.GetRawData()
+              - pattern: $C.ClientIP()
+              - pattern: $C.FormFile(...)
+              - pattern: $C.ShouldBind(...)
+              - pattern: $C.ShouldBindJSON(...)
+              - pattern: $C.ShouldBindQuery(...)
+              - pattern: $C.ShouldBindUri(...)
+              - pattern: $C.ShouldBindHeader(...)
+              - pattern: $C.Bind(...)
+      # Fiber：*fiber.Ctx 的 Query/Params/FormValue/Body/Cookies 也是请求输入。
+      - patterns:
+          - pattern-inside: |
+              func $F(..., $C *fiber.Ctx, ...) { ... }
+          - pattern-either:
+              - pattern: $C.Query(...)
+              - pattern: $C.Params(...)
+              - pattern: $C.FormValue(...)
+              - pattern: $C.Body()
+              - pattern: $C.Cookies(...)
+              - pattern: $C.GetHeader(...)
+              - pattern: $C.Get(...)
+              - pattern: $C.BodyParser(...)
+              - pattern: $C.QueryParser(...)
+              - pattern: $C.ParamsInt(...)
+              - pattern: $C.GetReqHeaders()
+      - patterns:
+          - pattern-inside: |
+              func $F(..., $C *fiber.Ctx, ...) error { ... }
+          - pattern-either:
+              - pattern: $C.Query(...)
+              - pattern: $C.Params(...)
+              - pattern: $C.FormValue(...)
+              - pattern: $C.Body()
+              - pattern: $C.Cookies(...)
+              - pattern: $C.GetHeader(...)
+              - pattern: $C.Get(...)
+              - pattern: $C.BodyParser(...)
+              - pattern: $C.QueryParser(...)
+              - pattern: $C.ParamsInt(...)
+              - pattern: $C.GetReqHeaders()
+      - patterns:
+          - pattern-inside: |
+              func ($RECV $RT) $F(..., $C *fiber.Ctx, ...) error { ... }
+          - pattern-either:
+              - pattern: $C.Query(...)
+              - pattern: $C.Params(...)
+              - pattern: $C.FormValue(...)
+              - pattern: $C.Body()
+              - pattern: $C.Cookies(...)
+              - pattern: $C.GetHeader(...)
+              - pattern: $C.Get(...)
+              - pattern: $C.BodyParser(...)
+              - pattern: $C.QueryParser(...)
+              - pattern: $C.ParamsInt(...)
+              - pattern: $C.GetReqHeaders()
+      - patterns:
+          - pattern-inside: |
+              func(..., $C *fiber.Ctx, ...) error { ... }
+          - pattern-either:
+              - pattern: $C.Query(...)
+              - pattern: $C.Params(...)
+              - pattern: $C.FormValue(...)
+              - pattern: $C.Body()
+              - pattern: $C.Cookies(...)
+              - pattern: $C.GetHeader(...)
+              - pattern: $C.Get(...)
+              - pattern: $C.BodyParser(...)
+              - pattern: $C.QueryParser(...)
+              - pattern: $C.ParamsInt(...)
+              - pattern: $C.GetReqHeaders()
     pattern-sinks:
       - patterns:
           - pattern-either:
@@ -131,13 +523,29 @@ rules:
               - pattern: $DB.ExecContext($CTX, $SINK, ...)
               - pattern: $DB.Queryx($SINK, ...)
               - pattern: $DB.QueryRowx($SINK, ...)
-              - pattern: $DB.Select($DEST, $SINK, ...)
-              - pattern: $DB.Get($DEST, $SINK, ...)
+              - pattern: $DB.MustExec($SINK, ...)
+              - pattern: $DB.NamedQuery($SINK, ...)
+              - pattern: $DB.Prepare($SINK)
+              - pattern: $DB.Prepare($SINK, ...)
+              - pattern: $DB.PrepareContext($CTX, $SINK)
+              - pattern: $DB.PrepareContext($CTX, $SINK, ...)
+              - pattern: $DB.NamedExec($SINK, ...)
               - pattern: $DB.Raw($SINK, ...)
               - pattern: $GORM.Raw($SINK, ...)
               - pattern: $GORM.Exec($SINK, ...)
               - pattern: $GORM.Where($SINK, ...)
               - pattern: $GORM.Order($SINK)
+              - pattern: $GORM.Order($SINK, ...)
+              - pattern: $GORM.Table($SINK)
+              - pattern: $GORM.Table($SINK, ...)
+              - pattern: $GORM.Select($SINK)
+              - pattern: $GORM.Select($SINK, ...)
+              - pattern: $GORM.Joins($SINK)
+              - pattern: $GORM.Joins($SINK, ...)
+              - pattern: $GORM.Group($SINK)
+              - pattern: $GORM.Group($SINK, ...)
+              - pattern: $GORM.Having($SINK)
+              - pattern: $GORM.Having($SINK, ...)
           # gin 的 c.Query("k") 与 $DB.Query($SINK, ...) 同形，且它本身是源：
           # 不排掉的话每一处 c.Query("k") 都会自命中成 SQL 注入。$DB 与正模式
           # 绑定同一接收者，只排除"接收者相同且第一参是纯字面量"的调用；
@@ -148,6 +556,29 @@ rules:
                 - metavariable-regex:
                     metavariable: $A
                     regex: '^"[^"+]*"$'
+          # gin ctx 的 c.Query(...) 不是 SQL sink，即使参数是变量也不能自命中。
+          - pattern-not:
+              patterns:
+                - pattern: $DB.Query(...)
+                - metavariable-regex:
+                    metavariable: $DB
+                    regex: (?i)^(c|ctx|context|ginCtx|ginContext)$
+          # syscall.Exec / os 侧 Exec 不是 SQL sink（与 $DB.Exec 同形）。
+          - pattern-not:
+              patterns:
+                - pattern: $DB.Exec(...)
+                - metavariable-regex:
+                    metavariable: $DB
+                    regex: (?i)^(syscall|os|exec|unix|windows)$
+          - focus-metavariable: $SINK
+      # sqlx 的 Get/Select 与 redis/cache 的 Get 同形：按接收者排除缓存/KV 客户端。
+      - patterns:
+          - pattern-either:
+              - pattern: $DB.Select($DEST, $SINK, ...)
+              - pattern: $DB.Get($DEST, $SINK, ...)
+          - metavariable-regex:
+              metavariable: $DB
+              regex: (?i)^(?!.*(redis|rdb|cache|kv|memcache|memcached)).*$
           - focus-metavariable: $SINK
     pattern-sanitizers:
       - pattern-either:
@@ -170,7 +601,10 @@ rules:
       audit-hint: >-
         filepath.Join(固定根, 输入) 不阻止 ..，必须 Clean 后校验前缀，或 filepath.Base
         只取文件名。http.ServeFile 的第三个参数直接可控是最典型的任意文件下载。
-        写入/删除类（os.Create / os.RemoveAll）影响大于读取类；只拼固定后缀挡不住 ..。
+        gin 的 File / FileAttachment / FileFromFS / SaveUploadedFile（FormFile 的参数是
+        表单字段名不是路径，不作 sink）、Fiber 的 SendFile / Download / Attachment 与
+        os.Rename/Symlink/Truncate/Mkdir/ReadDir 也在 sink 内；写入/删除类影响大于读取类；
+        只拼固定后缀挡不住 ..。
     mode: taint
     pattern-sources:
       - pattern-either:
@@ -178,36 +612,214 @@ rules:
           - pattern: $R.URL.Query().Get(...)
           - pattern: $R.FormValue(...)
           - pattern: $R.PostFormValue(...)
+          - pattern: $R.PostForm
           - pattern: $R.PostForm[$K]
+          - pattern: $R.Form
           - pattern: $R.Form[$K]
           - pattern: $R.MultipartForm
+          - pattern: $R.MultipartReader()
           - pattern: $R.FormFile(...)
+          - pattern: $R.Body
+          - pattern: $R.Body()
+          - pattern: io.ReadAll($R.Body)
+          - pattern: json.NewDecoder($R.Body).Decode(...)
           - pattern: $R.URL.Path
           - pattern: $R.URL.RawQuery
+          - pattern: $R.Host
+          - pattern: $R.RequestURI
           - pattern: $R.Header.Get(...)
+          - pattern: $R.Header.Values(...)
+          - pattern: $R.Header[$K]
+          - pattern: $R.Header
           - pattern: $R.Cookie(...)
-          - pattern: $C.Param(...)
-          - pattern: $C.PostForm(...)
-          - pattern: $C.DefaultQuery(...)
-          - pattern: $C.GetQuery(...)
-          - pattern: $C.QueryArray(...)
-          - pattern: $C.QueryMap(...)
-          - pattern: $C.QueryParam(...)
-          - pattern: $C.GetHeader(...)
-          - pattern: $C.GetRawData()
+          - pattern: $R.Cookies()
+          - pattern: $R.Form.Get(...)
+          - pattern: $R.PostForm.Get(...)
+          - pattern: $R.PathValue(...)
+          - pattern: mux.Vars($R)
           - pattern: chi.URLParam(...)
+          # fasthttp：QueryArgs/PostArgs/Peek/RequestURI/Path/PostBody 同样是请求输入。
+          - pattern: $R.QueryArgs()
+          - pattern: $R.QueryArgs().Peek(...)
+          - pattern: $R.PostArgs()
+          - pattern: $R.PostArgs().Peek(...)
+          - pattern: $R.Peek(...)
+          - pattern: $R.RequestURI()
+          - pattern: $R.Path()
+          - pattern: $R.PostBody()
+          - pattern: $R.URI().QueryArgs()
+          - pattern: $R.URI().QueryArgs().Peek(...)
+          - pattern: $R.URI().QueryString()
+          # echo：QueryParam/Param/QueryParams/ParamValues/QueryString。
+          - pattern: $C.QueryParam(...)
+          - pattern: $C.Param(...)
+          - pattern: $C.QueryParams()
+          - pattern: $C.ParamValues(...)
+          - pattern: $C.QueryString()
+      # 结构体绑定：Decode / ShouldBind 经指针写入结构体，污点落到 $TARGET 变量本身。
+      # semgrep 1.157 的 Go taint 不支持在 pattern-sources 用 focus-metavariable；
+      # 改为 pattern-inside 绑定 $TARGET，再用变量/字段访问作为源。
+      - patterns:
+          - pattern-inside: |
+              json.NewDecoder($R.Body).Decode(&$TARGET)
+              ...
+          - pattern-either:
+              - pattern: $TARGET.$FIELD
+              - pattern: $TARGET
+      - patterns:
+          - pattern-inside: |
+              $C.$BIND(&$TARGET)
+              ...
+          - metavariable-regex:
+              metavariable: $BIND
+              regex: ^(ShouldBind|ShouldBindJSON|ShouldBindQuery|ShouldBindUri|ShouldBindHeader|Bind|BodyParser|QueryParser)$
+          - pattern-either:
+              - pattern: $TARGET.$FIELD
+              - pattern: $TARGET
       # gin 的 c.Query 是最常用入口，但不能写成无约束的 $C.Query(...)：那会连
       # db.Query(sql) 一起当源，占位符安全写法也报。用 pattern-inside 把 $C 钉在
-      # gin.Context 形参上；函数与带接收者的方法两种写法都要。SQL 规则里
-      # c.Query("k") 与 sink 同形，靠 focus-metavariable 避免自命中。
+      # gin.Context 形参上；命名函数、带接收者方法和匿名 handler 三种写法都要。
+      # Param/PostForm/QueryParam/GetHeader/DefaultQuery/QueryArray 等同样统一绑定。
+      # SQL 规则里 c.Query("k") 与 sink 同形，靠 focus-metavariable 避免自命中。
       - patterns:
           - pattern-inside: |
               func $F(..., $C *gin.Context, ...) { ... }
-          - pattern: $C.Query(...)
+          - pattern-either:
+              - pattern: $C.Query(...)
+              - pattern: $C.Param(...)
+              - pattern: $C.PostForm(...)
+              - pattern: $C.DefaultQuery(...)
+              - pattern: $C.GetQuery(...)
+              - pattern: $C.QueryArray(...)
+              - pattern: $C.QueryMap(...)
+              - pattern: $C.QueryParam(...)
+              - pattern: $C.GetQueryArray(...)
+              - pattern: $C.GetQueryMap(...)
+              - pattern: $C.GetPostForm(...)
+              - pattern: $C.PostFormArray(...)
+              - pattern: $C.GetHeader(...)
+              - pattern: $C.GetRawData()
+              - pattern: $C.ClientIP()
+              - pattern: $C.FormFile(...)
+              - pattern: $C.ShouldBind(...)
+              - pattern: $C.ShouldBindJSON(...)
+              - pattern: $C.ShouldBindQuery(...)
+              - pattern: $C.ShouldBindUri(...)
+              - pattern: $C.ShouldBindHeader(...)
+              - pattern: $C.Bind(...)
       - patterns:
           - pattern-inside: |
               func ($RECV $RT) $F(..., $C *gin.Context, ...) { ... }
-          - pattern: $C.Query(...)
+          - pattern-either:
+              - pattern: $C.Query(...)
+              - pattern: $C.Param(...)
+              - pattern: $C.PostForm(...)
+              - pattern: $C.DefaultQuery(...)
+              - pattern: $C.GetQuery(...)
+              - pattern: $C.QueryArray(...)
+              - pattern: $C.QueryMap(...)
+              - pattern: $C.QueryParam(...)
+              - pattern: $C.GetQueryArray(...)
+              - pattern: $C.GetQueryMap(...)
+              - pattern: $C.GetPostForm(...)
+              - pattern: $C.PostFormArray(...)
+              - pattern: $C.GetHeader(...)
+              - pattern: $C.GetRawData()
+              - pattern: $C.ClientIP()
+              - pattern: $C.FormFile(...)
+              - pattern: $C.ShouldBind(...)
+              - pattern: $C.ShouldBindJSON(...)
+              - pattern: $C.ShouldBindQuery(...)
+              - pattern: $C.ShouldBindUri(...)
+              - pattern: $C.ShouldBindHeader(...)
+              - pattern: $C.Bind(...)
+      - patterns:
+          - pattern-inside: |
+              func(..., $C *gin.Context, ...) { ... }
+          - pattern-either:
+              - pattern: $C.Query(...)
+              - pattern: $C.Param(...)
+              - pattern: $C.PostForm(...)
+              - pattern: $C.DefaultQuery(...)
+              - pattern: $C.GetQuery(...)
+              - pattern: $C.QueryArray(...)
+              - pattern: $C.QueryMap(...)
+              - pattern: $C.QueryParam(...)
+              - pattern: $C.GetQueryArray(...)
+              - pattern: $C.GetQueryMap(...)
+              - pattern: $C.GetPostForm(...)
+              - pattern: $C.PostFormArray(...)
+              - pattern: $C.GetHeader(...)
+              - pattern: $C.GetRawData()
+              - pattern: $C.ClientIP()
+              - pattern: $C.FormFile(...)
+              - pattern: $C.ShouldBind(...)
+              - pattern: $C.ShouldBindJSON(...)
+              - pattern: $C.ShouldBindQuery(...)
+              - pattern: $C.ShouldBindUri(...)
+              - pattern: $C.ShouldBindHeader(...)
+              - pattern: $C.Bind(...)
+      # Fiber：*fiber.Ctx 的 Query/Params/FormValue/Body/Cookies 也是请求输入。
+      - patterns:
+          - pattern-inside: |
+              func $F(..., $C *fiber.Ctx, ...) { ... }
+          - pattern-either:
+              - pattern: $C.Query(...)
+              - pattern: $C.Params(...)
+              - pattern: $C.FormValue(...)
+              - pattern: $C.Body()
+              - pattern: $C.Cookies(...)
+              - pattern: $C.GetHeader(...)
+              - pattern: $C.Get(...)
+              - pattern: $C.BodyParser(...)
+              - pattern: $C.QueryParser(...)
+              - pattern: $C.ParamsInt(...)
+              - pattern: $C.GetReqHeaders()
+      - patterns:
+          - pattern-inside: |
+              func $F(..., $C *fiber.Ctx, ...) error { ... }
+          - pattern-either:
+              - pattern: $C.Query(...)
+              - pattern: $C.Params(...)
+              - pattern: $C.FormValue(...)
+              - pattern: $C.Body()
+              - pattern: $C.Cookies(...)
+              - pattern: $C.GetHeader(...)
+              - pattern: $C.Get(...)
+              - pattern: $C.BodyParser(...)
+              - pattern: $C.QueryParser(...)
+              - pattern: $C.ParamsInt(...)
+              - pattern: $C.GetReqHeaders()
+      - patterns:
+          - pattern-inside: |
+              func ($RECV $RT) $F(..., $C *fiber.Ctx, ...) error { ... }
+          - pattern-either:
+              - pattern: $C.Query(...)
+              - pattern: $C.Params(...)
+              - pattern: $C.FormValue(...)
+              - pattern: $C.Body()
+              - pattern: $C.Cookies(...)
+              - pattern: $C.GetHeader(...)
+              - pattern: $C.Get(...)
+              - pattern: $C.BodyParser(...)
+              - pattern: $C.QueryParser(...)
+              - pattern: $C.ParamsInt(...)
+              - pattern: $C.GetReqHeaders()
+      - patterns:
+          - pattern-inside: |
+              func(..., $C *fiber.Ctx, ...) error { ... }
+          - pattern-either:
+              - pattern: $C.Query(...)
+              - pattern: $C.Params(...)
+              - pattern: $C.FormValue(...)
+              - pattern: $C.Body()
+              - pattern: $C.Cookies(...)
+              - pattern: $C.GetHeader(...)
+              - pattern: $C.Get(...)
+              - pattern: $C.BodyParser(...)
+              - pattern: $C.QueryParser(...)
+              - pattern: $C.ParamsInt(...)
+              - pattern: $C.GetReqHeaders()
     pattern-sinks:
       - patterns:
           - pattern-either:
@@ -219,11 +831,46 @@ rules:
               - pattern: os.Stat($SINK)
               - pattern: os.Remove($SINK)
               - pattern: os.RemoveAll($SINK)
+              - pattern: os.Mkdir($SINK, ...)
               - pattern: os.MkdirAll($SINK, ...)
+              - pattern: os.Chdir($SINK)
+              - pattern: os.ReadDir($SINK)
+              - pattern: os.Lstat($SINK)
+              - pattern: os.Readlink($SINK)
               - pattern: ioutil.ReadFile($SINK)
               - pattern: ioutil.WriteFile($SINK, ...)
               - pattern: filepath.Walk($SINK, ...)
               - pattern: http.ServeFile($W, $R, $SINK)
+              - pattern: os.Rename($SINK, ...)
+              - pattern: os.Rename($SRC, $SINK)
+              - pattern: os.Symlink($SINK, ...)
+              - pattern: os.Symlink($SRC, $SINK)
+              - pattern: os.Link($SINK, ...)
+              - pattern: os.Link($SRC, $SINK)
+              - pattern: os.Truncate($SINK, ...)
+          - focus-metavariable: $SINK
+      # gin 的文件/上传接口：File/FileAttachment/FileFromFS 的第一个参数与
+      # SaveUploadedFile 的目标。FormFile 的参数是表单字段名，不是路径，不作 sink。
+      - patterns:
+          - pattern-either:
+              - pattern: $C.File($SINK)
+              - pattern: $C.FileAttachment($SINK, ...)
+              - pattern: $C.FileFromFS($SINK, ...)
+              - pattern: $C.SaveUploadedFile($FILE, $SINK)
+          - metavariable-regex:
+              metavariable: $C
+              regex: (?i)^(c|ctx|context|ginCtx|ginContext)$
+          - focus-metavariable: $SINK
+      # Fiber：c.SendFile / Download / Attachment 直接以请求输入作为文件路径。
+      - patterns:
+          - pattern-either:
+              - pattern: $C.SendFile($SINK)
+              - pattern: $C.SendFile($SINK, ...)
+              - pattern: $C.Download($SINK, ...)
+              - pattern: $C.Attachment($SINK, ...)
+          - metavariable-regex:
+              metavariable: $C
+              regex: (?i)^(c|ctx|context|fiberCtx|fiberContext|fc)$
           - focus-metavariable: $SINK
     pattern-sanitizers:
       - pattern-either:
@@ -244,8 +891,9 @@ rules:
       audit-hint: >-
         看 URL 的 host 能否被输入整体改写：只有 path/query 可控时危害降级。内网黑名单
         可绕（302、DNS rebinding、十进制 IP、IPv6 映射），看到黑名单仍判成立。
-        client.Get / resty 这类封装本规则不自动跟（形状与 r.URL.Query().Get 混淆），
-        看到它们请人工确认。
+        http.Client 变量已覆盖 $CLIENT.Get/Post/Head 与 resty 的 $CLIENT.R().Get；
+        http.PostForm 的 URL 是第一个参数。Do 收的是 *http.Request 不是 URL，不在 sink 内。
+        其它自定义封装看到请人工确认。
     mode: taint
     pattern-sources:
       - pattern-either:
@@ -253,45 +901,242 @@ rules:
           - pattern: $R.URL.Query().Get(...)
           - pattern: $R.FormValue(...)
           - pattern: $R.PostFormValue(...)
+          - pattern: $R.PostForm
           - pattern: $R.PostForm[$K]
+          - pattern: $R.Form
           - pattern: $R.Form[$K]
           - pattern: $R.MultipartForm
+          - pattern: $R.MultipartReader()
           - pattern: $R.FormFile(...)
+          - pattern: $R.Body
+          - pattern: $R.Body()
+          - pattern: io.ReadAll($R.Body)
+          - pattern: json.NewDecoder($R.Body).Decode(...)
           - pattern: $R.URL.Path
           - pattern: $R.URL.RawQuery
+          - pattern: $R.Host
+          - pattern: $R.RequestURI
           - pattern: $R.Header.Get(...)
+          - pattern: $R.Header.Values(...)
+          - pattern: $R.Header[$K]
+          - pattern: $R.Header
           - pattern: $R.Cookie(...)
-          - pattern: $C.Param(...)
-          - pattern: $C.PostForm(...)
-          - pattern: $C.DefaultQuery(...)
-          - pattern: $C.GetQuery(...)
-          - pattern: $C.QueryArray(...)
-          - pattern: $C.QueryMap(...)
-          - pattern: $C.QueryParam(...)
-          - pattern: $C.GetHeader(...)
-          - pattern: $C.GetRawData()
+          - pattern: $R.Cookies()
+          - pattern: $R.Form.Get(...)
+          - pattern: $R.PostForm.Get(...)
+          - pattern: $R.PathValue(...)
+          - pattern: mux.Vars($R)
           - pattern: chi.URLParam(...)
+          # fasthttp：QueryArgs/PostArgs/Peek/RequestURI/Path/PostBody 同样是请求输入。
+          - pattern: $R.QueryArgs()
+          - pattern: $R.QueryArgs().Peek(...)
+          - pattern: $R.PostArgs()
+          - pattern: $R.PostArgs().Peek(...)
+          - pattern: $R.Peek(...)
+          - pattern: $R.RequestURI()
+          - pattern: $R.Path()
+          - pattern: $R.PostBody()
+          - pattern: $R.URI().QueryArgs()
+          - pattern: $R.URI().QueryArgs().Peek(...)
+          - pattern: $R.URI().QueryString()
+          # echo：QueryParam/Param/QueryParams/ParamValues/QueryString。
+          - pattern: $C.QueryParam(...)
+          - pattern: $C.Param(...)
+          - pattern: $C.QueryParams()
+          - pattern: $C.ParamValues(...)
+          - pattern: $C.QueryString()
+      # 结构体绑定：Decode / ShouldBind 经指针写入结构体，污点落到 $TARGET 变量本身。
+      # semgrep 1.157 的 Go taint 不支持在 pattern-sources 用 focus-metavariable；
+      # 改为 pattern-inside 绑定 $TARGET，再用变量/字段访问作为源。
+      - patterns:
+          - pattern-inside: |
+              json.NewDecoder($R.Body).Decode(&$TARGET)
+              ...
+          - pattern-either:
+              - pattern: $TARGET.$FIELD
+              - pattern: $TARGET
+      - patterns:
+          - pattern-inside: |
+              $C.$BIND(&$TARGET)
+              ...
+          - metavariable-regex:
+              metavariable: $BIND
+              regex: ^(ShouldBind|ShouldBindJSON|ShouldBindQuery|ShouldBindUri|ShouldBindHeader|Bind|BodyParser|QueryParser)$
+          - pattern-either:
+              - pattern: $TARGET.$FIELD
+              - pattern: $TARGET
       # gin 的 c.Query 是最常用入口，但不能写成无约束的 $C.Query(...)：那会连
       # db.Query(sql) 一起当源，占位符安全写法也报。用 pattern-inside 把 $C 钉在
-      # gin.Context 形参上；函数与带接收者的方法两种写法都要。SQL 规则里
-      # c.Query("k") 与 sink 同形，靠 focus-metavariable 避免自命中。
+      # gin.Context 形参上；命名函数、带接收者方法和匿名 handler 三种写法都要。
+      # Param/PostForm/QueryParam/GetHeader/DefaultQuery/QueryArray 等同样统一绑定。
+      # SQL 规则里 c.Query("k") 与 sink 同形，靠 focus-metavariable 避免自命中。
       - patterns:
           - pattern-inside: |
               func $F(..., $C *gin.Context, ...) { ... }
-          - pattern: $C.Query(...)
+          - pattern-either:
+              - pattern: $C.Query(...)
+              - pattern: $C.Param(...)
+              - pattern: $C.PostForm(...)
+              - pattern: $C.DefaultQuery(...)
+              - pattern: $C.GetQuery(...)
+              - pattern: $C.QueryArray(...)
+              - pattern: $C.QueryMap(...)
+              - pattern: $C.QueryParam(...)
+              - pattern: $C.GetQueryArray(...)
+              - pattern: $C.GetQueryMap(...)
+              - pattern: $C.GetPostForm(...)
+              - pattern: $C.PostFormArray(...)
+              - pattern: $C.GetHeader(...)
+              - pattern: $C.GetRawData()
+              - pattern: $C.ClientIP()
+              - pattern: $C.FormFile(...)
+              - pattern: $C.ShouldBind(...)
+              - pattern: $C.ShouldBindJSON(...)
+              - pattern: $C.ShouldBindQuery(...)
+              - pattern: $C.ShouldBindUri(...)
+              - pattern: $C.ShouldBindHeader(...)
+              - pattern: $C.Bind(...)
       - patterns:
           - pattern-inside: |
               func ($RECV $RT) $F(..., $C *gin.Context, ...) { ... }
-          - pattern: $C.Query(...)
+          - pattern-either:
+              - pattern: $C.Query(...)
+              - pattern: $C.Param(...)
+              - pattern: $C.PostForm(...)
+              - pattern: $C.DefaultQuery(...)
+              - pattern: $C.GetQuery(...)
+              - pattern: $C.QueryArray(...)
+              - pattern: $C.QueryMap(...)
+              - pattern: $C.QueryParam(...)
+              - pattern: $C.GetQueryArray(...)
+              - pattern: $C.GetQueryMap(...)
+              - pattern: $C.GetPostForm(...)
+              - pattern: $C.PostFormArray(...)
+              - pattern: $C.GetHeader(...)
+              - pattern: $C.GetRawData()
+              - pattern: $C.ClientIP()
+              - pattern: $C.FormFile(...)
+              - pattern: $C.ShouldBind(...)
+              - pattern: $C.ShouldBindJSON(...)
+              - pattern: $C.ShouldBindQuery(...)
+              - pattern: $C.ShouldBindUri(...)
+              - pattern: $C.ShouldBindHeader(...)
+              - pattern: $C.Bind(...)
+      - patterns:
+          - pattern-inside: |
+              func(..., $C *gin.Context, ...) { ... }
+          - pattern-either:
+              - pattern: $C.Query(...)
+              - pattern: $C.Param(...)
+              - pattern: $C.PostForm(...)
+              - pattern: $C.DefaultQuery(...)
+              - pattern: $C.GetQuery(...)
+              - pattern: $C.QueryArray(...)
+              - pattern: $C.QueryMap(...)
+              - pattern: $C.QueryParam(...)
+              - pattern: $C.GetQueryArray(...)
+              - pattern: $C.GetQueryMap(...)
+              - pattern: $C.GetPostForm(...)
+              - pattern: $C.PostFormArray(...)
+              - pattern: $C.GetHeader(...)
+              - pattern: $C.GetRawData()
+              - pattern: $C.ClientIP()
+              - pattern: $C.FormFile(...)
+              - pattern: $C.ShouldBind(...)
+              - pattern: $C.ShouldBindJSON(...)
+              - pattern: $C.ShouldBindQuery(...)
+              - pattern: $C.ShouldBindUri(...)
+              - pattern: $C.ShouldBindHeader(...)
+              - pattern: $C.Bind(...)
+      # Fiber：*fiber.Ctx 的 Query/Params/FormValue/Body/Cookies 也是请求输入。
+      - patterns:
+          - pattern-inside: |
+              func $F(..., $C *fiber.Ctx, ...) { ... }
+          - pattern-either:
+              - pattern: $C.Query(...)
+              - pattern: $C.Params(...)
+              - pattern: $C.FormValue(...)
+              - pattern: $C.Body()
+              - pattern: $C.Cookies(...)
+              - pattern: $C.GetHeader(...)
+              - pattern: $C.Get(...)
+              - pattern: $C.BodyParser(...)
+              - pattern: $C.QueryParser(...)
+              - pattern: $C.ParamsInt(...)
+              - pattern: $C.GetReqHeaders()
+      - patterns:
+          - pattern-inside: |
+              func $F(..., $C *fiber.Ctx, ...) error { ... }
+          - pattern-either:
+              - pattern: $C.Query(...)
+              - pattern: $C.Params(...)
+              - pattern: $C.FormValue(...)
+              - pattern: $C.Body()
+              - pattern: $C.Cookies(...)
+              - pattern: $C.GetHeader(...)
+              - pattern: $C.Get(...)
+              - pattern: $C.BodyParser(...)
+              - pattern: $C.QueryParser(...)
+              - pattern: $C.ParamsInt(...)
+              - pattern: $C.GetReqHeaders()
+      - patterns:
+          - pattern-inside: |
+              func ($RECV $RT) $F(..., $C *fiber.Ctx, ...) error { ... }
+          - pattern-either:
+              - pattern: $C.Query(...)
+              - pattern: $C.Params(...)
+              - pattern: $C.FormValue(...)
+              - pattern: $C.Body()
+              - pattern: $C.Cookies(...)
+              - pattern: $C.GetHeader(...)
+              - pattern: $C.Get(...)
+              - pattern: $C.BodyParser(...)
+              - pattern: $C.QueryParser(...)
+              - pattern: $C.ParamsInt(...)
+              - pattern: $C.GetReqHeaders()
+      - patterns:
+          - pattern-inside: |
+              func(..., $C *fiber.Ctx, ...) error { ... }
+          - pattern-either:
+              - pattern: $C.Query(...)
+              - pattern: $C.Params(...)
+              - pattern: $C.FormValue(...)
+              - pattern: $C.Body()
+              - pattern: $C.Cookies(...)
+              - pattern: $C.GetHeader(...)
+              - pattern: $C.Get(...)
+              - pattern: $C.BodyParser(...)
+              - pattern: $C.QueryParser(...)
+              - pattern: $C.ParamsInt(...)
+              - pattern: $C.GetReqHeaders()
     pattern-sinks:
       - patterns:
           - pattern-either:
               - pattern: http.Get($SINK)
               - pattern: http.Post($SINK, ...)
+              - pattern: http.PostForm($SINK, ...)
               - pattern: http.Head($SINK)
               - pattern: http.NewRequest($M, $SINK, ...)
               - pattern: http.NewRequestWithContext($C, $M, $SINK, ...)
-              - pattern: $CLIENT.Do($SINK)
+          - focus-metavariable: $SINK
+      # http.Client / resty 变量：Get/Post/Head/R().Get 的第一个参数是 URL；Do 收的是
+      # *http.Request 不是 URL，不能当 SSRF sink（语义错误，已移除）。
+      - patterns:
+          - pattern-either:
+              - pattern: $CLIENT.Get($SINK)
+              - pattern: $CLIENT.Get($SINK, ...)
+              - pattern: $CLIENT.Post($SINK, ...)
+              - pattern: $CLIENT.Head($SINK)
+              - pattern: $CLIENT.Head($SINK, ...)
+              - pattern: $CLIENT.R().Get($SINK, ...)
+              - pattern: $CLIENT.R().Post($SINK, ...)
+              - pattern: $CLIENT.R().Put($SINK, ...)
+              - pattern: $CLIENT.R().Patch($SINK, ...)
+              - pattern: $CLIENT.R().Delete($SINK, ...)
+              - pattern: $CLIENT.R().Head($SINK, ...)
+          - metavariable-regex:
+              metavariable: $CLIENT
+              regex: (?i)^(client|resty|httpClient|hc|cli|httpc|webClient|apiClient|.*Client|.*Http.*)$
           - focus-metavariable: $SINK
     pattern-sanitizers:
       - pattern-either:
@@ -304,26 +1149,97 @@ rules:
   - id: audit.go.zip-slip
     languages: [go]
     severity: WARNING
-    message: 解压时用压缩包内条目名拼目标路径（zip-slip）
+    message: 解压时用压缩包内条目名拼目标路径（zip-slip / tar-slip）
     metadata:
       category: security
       subcategory: path-traversal
       confidence: MEDIUM
       impact: 覆盖任意文件、写入 webshell 或 crontab
       audit-hint: >-
-        只看 for range 里对 $F.Name 的使用：拼进 filepath.Join 就成立，必须先
-        filepath.Base 截断，或 Clean 后校验目标仍在解压根目录内。只解压固定文件、
-        或条目名来自内置清单的判误报。
+        只看 zip 的 $F.Name 或 tar 的 $HDR.Name 的使用：拼进 filepath.Join /
+        os.Create / os.OpenFile / os.WriteFile 就成立，必须先 filepath.Base 截断，
+        或 Clean 后校验目标仍在解压根目录内。索引循环与条目别名（files[i].Name /
+        entry := f）同样覆盖。只在循环里拼 URL/日志的拼接不再自动报，需人工确认；
+        只解压固定文件、或条目名来自内置清单的判误报。
     patterns:
-      - pattern-inside: |
-          for _, $F := range $ZR.File {
-            ...
-          }
       - pattern-either:
-          - pattern: filepath.Join($DIR, $F.Name)
-          - pattern: filepath.Join($DIR, $F.Name, ...)
-          - pattern: path.Join($DIR, $F.Name)
-          - pattern: $DIR + $F.Name
+          - patterns:
+              - pattern-inside: |
+                  for _, $F := range $ZR.File {
+                    ...
+                  }
+              - pattern-either:
+                  - pattern: filepath.Join($DIR, $F.Name)
+                  - pattern: filepath.Join($DIR, $F.Name, ...)
+                  - pattern: path.Join($DIR, $F.Name)
+                  # 只保留进入文件写入接口的字符串拼接，避免循环里拼 URL/日志误报。
+                  - pattern: os.Create($DIR + $F.Name)
+                  - pattern: os.OpenFile($DIR + $F.Name, ...)
+                  - pattern: os.WriteFile($DIR + $F.Name, ...)
+          # 索引循环：for i := range zr.File { filepath.Join(dir, zr.File[i].Name) }。
+          - patterns:
+              - pattern-inside: |
+                  for $I := range $ZR.File {
+                    ...
+                  }
+              - pattern-either:
+                  - pattern: filepath.Join($DIR, $ZR.File[$I].Name)
+                  - pattern: filepath.Join($DIR, $ZR.File[$I].Name, ...)
+                  - pattern: path.Join($DIR, $ZR.File[$I].Name)
+                  - pattern: os.Create($DIR + $ZR.File[$I].Name)
+                  - pattern: os.OpenFile($DIR + $ZR.File[$I].Name, ...)
+                  - pattern: os.WriteFile($DIR + $ZR.File[$I].Name, ...)
+          # 切片别名 + 索引循环：files := zr.File; files[i].Name。
+          - patterns:
+              - pattern-inside: |
+                  $FILES := $ZR.File
+                  ...
+              - pattern-inside: |
+                  for $I := range $FILES {
+                    ...
+                  }
+              - pattern-either:
+                  - pattern: filepath.Join($DIR, $FILES[$I].Name)
+                  - pattern: filepath.Join($DIR, $FILES[$I].Name, ...)
+                  - pattern: path.Join($DIR, $FILES[$I].Name)
+                  - pattern: os.Create($DIR + $FILES[$I].Name)
+                  - pattern: os.OpenFile($DIR + $FILES[$I].Name, ...)
+                  - pattern: os.WriteFile($DIR + $FILES[$I].Name, ...)
+          # 条目变量别名：entry := f; filepath.Join(dir, entry.Name)。
+          - patterns:
+              - pattern-inside: |
+                  for _, $F := range $ZR.File {
+                    ...
+                    $E := $F
+                    ...
+                  }
+              - pattern-either:
+                  - pattern: filepath.Join($DIR, $E.Name)
+                  - pattern: filepath.Join($DIR, $E.Name, ...)
+                  - pattern: path.Join($DIR, $E.Name)
+                  - pattern: os.Create($DIR + $E.Name)
+                  - pattern: os.OpenFile($DIR + $E.Name, ...)
+                  - pattern: os.WriteFile($DIR + $E.Name, ...)
+          # tar-slip：archive/tar 的 Header.Name 流入 Join / Create / OpenFile。
+          # 用 pattern-inside 限定 $HDR 来自 tr.Next()，避免 for _, file := range files
+          # 这类普通切片循环误报。
+          - patterns:
+              - pattern-inside: |
+                  $HDR, _ := $TR.Next()
+                  ...
+              - pattern-either:
+                  - pattern: filepath.Join($DIR, $HDR.Name)
+                  - pattern: filepath.Join($DIR, $HDR.Name, ...)
+                  - pattern: path.Join($DIR, $HDR.Name)
+                  - pattern: os.Create($HDR.Name)
+                  - pattern: os.OpenFile($HDR.Name, ...)
+                  - pattern: os.WriteFile($HDR.Name, ...)
+                  - pattern: os.Create($DIR + $HDR.Name)
+                  - pattern: os.OpenFile($DIR + $HDR.Name, ...)
+                  - pattern: os.WriteFile($DIR + $HDR.Name, ...)
+              - metavariable-regex:
+                  metavariable: $HDR
+                  regex: (?i)^(h|f|t|hdr|header|tarHeader|tarHdr|th|fh|file|entry|next|nh)$
 
   # 反射型 XSS：Go 的 html/template 默认转义，template.HTML / template.JS / template.URL
   # 是显式关掉转义的开关，请求输入传到这些函数里就等于把转义交还给用户。
@@ -337,9 +1253,12 @@ rules:
       confidence: MEDIUM
       impact: 反射型 XSS
       audit-hint: >-
-        template.HTML / template.JS / template.URL / template.HTMLAttr 是"跳过转义"的
-        断言，参数可控即成立。若输入先过 bluemonday / html.EscapeString 再包，判误报。
-        text/template 本身不转义，看到它渲染 HTML 也按 XSS 登记。
+        template.HTML / template.JS / template.URL / template.HTMLAttr / template.CSS 是
+        跳过转义的断言，参数可控即成立；先过 bluemonday / html.EscapeString 判误报。
+        text/template 不转义：Execute / ExecuteTemplate 的 data 参数可控、或 Parse 把输入
+        当模板源码成立（须确认导入的是 text/template 而非 html/template）；
+        fmt.Fprintf/Fprint/Fprintln 与 Write 把输入直接写进 HTML 响应也按 XSS 登记。
+        正常 html/template 变量渲染判误报。
     mode: taint
     pattern-sources:
       - pattern-either:
@@ -347,36 +1266,214 @@ rules:
           - pattern: $R.URL.Query().Get(...)
           - pattern: $R.FormValue(...)
           - pattern: $R.PostFormValue(...)
+          - pattern: $R.PostForm
           - pattern: $R.PostForm[$K]
+          - pattern: $R.Form
           - pattern: $R.Form[$K]
           - pattern: $R.MultipartForm
+          - pattern: $R.MultipartReader()
           - pattern: $R.FormFile(...)
+          - pattern: $R.Body
+          - pattern: $R.Body()
+          - pattern: io.ReadAll($R.Body)
+          - pattern: json.NewDecoder($R.Body).Decode(...)
           - pattern: $R.URL.Path
           - pattern: $R.URL.RawQuery
+          - pattern: $R.Host
+          - pattern: $R.RequestURI
           - pattern: $R.Header.Get(...)
+          - pattern: $R.Header.Values(...)
+          - pattern: $R.Header[$K]
+          - pattern: $R.Header
           - pattern: $R.Cookie(...)
-          - pattern: $C.Param(...)
-          - pattern: $C.PostForm(...)
-          - pattern: $C.DefaultQuery(...)
-          - pattern: $C.GetQuery(...)
-          - pattern: $C.QueryArray(...)
-          - pattern: $C.QueryMap(...)
-          - pattern: $C.QueryParam(...)
-          - pattern: $C.GetHeader(...)
-          - pattern: $C.GetRawData()
+          - pattern: $R.Cookies()
+          - pattern: $R.Form.Get(...)
+          - pattern: $R.PostForm.Get(...)
+          - pattern: $R.PathValue(...)
+          - pattern: mux.Vars($R)
           - pattern: chi.URLParam(...)
+          # fasthttp：QueryArgs/PostArgs/Peek/RequestURI/Path/PostBody 同样是请求输入。
+          - pattern: $R.QueryArgs()
+          - pattern: $R.QueryArgs().Peek(...)
+          - pattern: $R.PostArgs()
+          - pattern: $R.PostArgs().Peek(...)
+          - pattern: $R.Peek(...)
+          - pattern: $R.RequestURI()
+          - pattern: $R.Path()
+          - pattern: $R.PostBody()
+          - pattern: $R.URI().QueryArgs()
+          - pattern: $R.URI().QueryArgs().Peek(...)
+          - pattern: $R.URI().QueryString()
+          # echo：QueryParam/Param/QueryParams/ParamValues/QueryString。
+          - pattern: $C.QueryParam(...)
+          - pattern: $C.Param(...)
+          - pattern: $C.QueryParams()
+          - pattern: $C.ParamValues(...)
+          - pattern: $C.QueryString()
+      # 结构体绑定：Decode / ShouldBind 经指针写入结构体，污点落到 $TARGET 变量本身。
+      # semgrep 1.157 的 Go taint 不支持在 pattern-sources 用 focus-metavariable；
+      # 改为 pattern-inside 绑定 $TARGET，再用变量/字段访问作为源。
+      - patterns:
+          - pattern-inside: |
+              json.NewDecoder($R.Body).Decode(&$TARGET)
+              ...
+          - pattern-either:
+              - pattern: $TARGET.$FIELD
+              - pattern: $TARGET
+      - patterns:
+          - pattern-inside: |
+              $C.$BIND(&$TARGET)
+              ...
+          - metavariable-regex:
+              metavariable: $BIND
+              regex: ^(ShouldBind|ShouldBindJSON|ShouldBindQuery|ShouldBindUri|ShouldBindHeader|Bind|BodyParser|QueryParser)$
+          - pattern-either:
+              - pattern: $TARGET.$FIELD
+              - pattern: $TARGET
       # gin 的 c.Query 是最常用入口，但不能写成无约束的 $C.Query(...)：那会连
       # db.Query(sql) 一起当源，占位符安全写法也报。用 pattern-inside 把 $C 钉在
-      # gin.Context 形参上；函数与带接收者的方法两种写法都要。SQL 规则里
-      # c.Query("k") 与 sink 同形，靠 focus-metavariable 避免自命中。
+      # gin.Context 形参上；命名函数、带接收者方法和匿名 handler 三种写法都要。
+      # Param/PostForm/QueryParam/GetHeader/DefaultQuery/QueryArray 等同样统一绑定。
+      # SQL 规则里 c.Query("k") 与 sink 同形，靠 focus-metavariable 避免自命中。
       - patterns:
           - pattern-inside: |
               func $F(..., $C *gin.Context, ...) { ... }
-          - pattern: $C.Query(...)
+          - pattern-either:
+              - pattern: $C.Query(...)
+              - pattern: $C.Param(...)
+              - pattern: $C.PostForm(...)
+              - pattern: $C.DefaultQuery(...)
+              - pattern: $C.GetQuery(...)
+              - pattern: $C.QueryArray(...)
+              - pattern: $C.QueryMap(...)
+              - pattern: $C.QueryParam(...)
+              - pattern: $C.GetQueryArray(...)
+              - pattern: $C.GetQueryMap(...)
+              - pattern: $C.GetPostForm(...)
+              - pattern: $C.PostFormArray(...)
+              - pattern: $C.GetHeader(...)
+              - pattern: $C.GetRawData()
+              - pattern: $C.ClientIP()
+              - pattern: $C.FormFile(...)
+              - pattern: $C.ShouldBind(...)
+              - pattern: $C.ShouldBindJSON(...)
+              - pattern: $C.ShouldBindQuery(...)
+              - pattern: $C.ShouldBindUri(...)
+              - pattern: $C.ShouldBindHeader(...)
+              - pattern: $C.Bind(...)
       - patterns:
           - pattern-inside: |
               func ($RECV $RT) $F(..., $C *gin.Context, ...) { ... }
-          - pattern: $C.Query(...)
+          - pattern-either:
+              - pattern: $C.Query(...)
+              - pattern: $C.Param(...)
+              - pattern: $C.PostForm(...)
+              - pattern: $C.DefaultQuery(...)
+              - pattern: $C.GetQuery(...)
+              - pattern: $C.QueryArray(...)
+              - pattern: $C.QueryMap(...)
+              - pattern: $C.QueryParam(...)
+              - pattern: $C.GetQueryArray(...)
+              - pattern: $C.GetQueryMap(...)
+              - pattern: $C.GetPostForm(...)
+              - pattern: $C.PostFormArray(...)
+              - pattern: $C.GetHeader(...)
+              - pattern: $C.GetRawData()
+              - pattern: $C.ClientIP()
+              - pattern: $C.FormFile(...)
+              - pattern: $C.ShouldBind(...)
+              - pattern: $C.ShouldBindJSON(...)
+              - pattern: $C.ShouldBindQuery(...)
+              - pattern: $C.ShouldBindUri(...)
+              - pattern: $C.ShouldBindHeader(...)
+              - pattern: $C.Bind(...)
+      - patterns:
+          - pattern-inside: |
+              func(..., $C *gin.Context, ...) { ... }
+          - pattern-either:
+              - pattern: $C.Query(...)
+              - pattern: $C.Param(...)
+              - pattern: $C.PostForm(...)
+              - pattern: $C.DefaultQuery(...)
+              - pattern: $C.GetQuery(...)
+              - pattern: $C.QueryArray(...)
+              - pattern: $C.QueryMap(...)
+              - pattern: $C.QueryParam(...)
+              - pattern: $C.GetQueryArray(...)
+              - pattern: $C.GetQueryMap(...)
+              - pattern: $C.GetPostForm(...)
+              - pattern: $C.PostFormArray(...)
+              - pattern: $C.GetHeader(...)
+              - pattern: $C.GetRawData()
+              - pattern: $C.ClientIP()
+              - pattern: $C.FormFile(...)
+              - pattern: $C.ShouldBind(...)
+              - pattern: $C.ShouldBindJSON(...)
+              - pattern: $C.ShouldBindQuery(...)
+              - pattern: $C.ShouldBindUri(...)
+              - pattern: $C.ShouldBindHeader(...)
+              - pattern: $C.Bind(...)
+      # Fiber：*fiber.Ctx 的 Query/Params/FormValue/Body/Cookies 也是请求输入。
+      - patterns:
+          - pattern-inside: |
+              func $F(..., $C *fiber.Ctx, ...) { ... }
+          - pattern-either:
+              - pattern: $C.Query(...)
+              - pattern: $C.Params(...)
+              - pattern: $C.FormValue(...)
+              - pattern: $C.Body()
+              - pattern: $C.Cookies(...)
+              - pattern: $C.GetHeader(...)
+              - pattern: $C.Get(...)
+              - pattern: $C.BodyParser(...)
+              - pattern: $C.QueryParser(...)
+              - pattern: $C.ParamsInt(...)
+              - pattern: $C.GetReqHeaders()
+      - patterns:
+          - pattern-inside: |
+              func $F(..., $C *fiber.Ctx, ...) error { ... }
+          - pattern-either:
+              - pattern: $C.Query(...)
+              - pattern: $C.Params(...)
+              - pattern: $C.FormValue(...)
+              - pattern: $C.Body()
+              - pattern: $C.Cookies(...)
+              - pattern: $C.GetHeader(...)
+              - pattern: $C.Get(...)
+              - pattern: $C.BodyParser(...)
+              - pattern: $C.QueryParser(...)
+              - pattern: $C.ParamsInt(...)
+              - pattern: $C.GetReqHeaders()
+      - patterns:
+          - pattern-inside: |
+              func ($RECV $RT) $F(..., $C *fiber.Ctx, ...) error { ... }
+          - pattern-either:
+              - pattern: $C.Query(...)
+              - pattern: $C.Params(...)
+              - pattern: $C.FormValue(...)
+              - pattern: $C.Body()
+              - pattern: $C.Cookies(...)
+              - pattern: $C.GetHeader(...)
+              - pattern: $C.Get(...)
+              - pattern: $C.BodyParser(...)
+              - pattern: $C.QueryParser(...)
+              - pattern: $C.ParamsInt(...)
+              - pattern: $C.GetReqHeaders()
+      - patterns:
+          - pattern-inside: |
+              func(..., $C *fiber.Ctx, ...) error { ... }
+          - pattern-either:
+              - pattern: $C.Query(...)
+              - pattern: $C.Params(...)
+              - pattern: $C.FormValue(...)
+              - pattern: $C.Body()
+              - pattern: $C.Cookies(...)
+              - pattern: $C.GetHeader(...)
+              - pattern: $C.Get(...)
+              - pattern: $C.BodyParser(...)
+              - pattern: $C.QueryParser(...)
+              - pattern: $C.ParamsInt(...)
+              - pattern: $C.GetReqHeaders()
     pattern-sinks:
       - patterns:
           - pattern-either:
@@ -385,6 +1482,59 @@ rules:
               - pattern: template.URL($SINK)
               - pattern: template.HTMLAttr($SINK)
               - pattern: template.CSS($SINK)
+              - pattern: template.New(...).Parse($SINK)
+              - pattern: template.Must(template.New(...).Parse($SINK))
+              - pattern: texttemplate.New(...).Parse($SINK)
+              - pattern: texttemplate.Must(texttemplate.New(...).Parse($SINK))
+          - focus-metavariable: $SINK
+      # fmt.Fprintf/Fprint/Fprintln 的所有可变参数都可能是 XSS 内容；$W 限定为响应写入器命名。
+      - patterns:
+          - pattern-either:
+              - pattern: fmt.Fprintf($W, $SINK)
+              - pattern: fmt.Fprintf($W, $FMT, $SINK, ...)
+              - pattern: fmt.Fprintf($W, ..., $SINK, ...)
+              - pattern: fmt.Fprint($W, $SINK, ...)
+              - pattern: fmt.Fprint($W, $FMT, $SINK, ...)
+              - pattern: fmt.Fprint($W, ..., $SINK, ...)
+              - pattern: fmt.Fprintln($W, $SINK, ...)
+              - pattern: fmt.Fprintln($W, $FMT, $SINK, ...)
+              - pattern: fmt.Fprintln($W, ..., $SINK, ...)
+          - metavariable-regex:
+              metavariable: $W
+              regex: (?i)^(w|wr|rw|writer|resp|res|response|responseWriter|respWriter|httpResponseWriter|httpWriter|w2|w3|out|output)$
+          - focus-metavariable: $SINK
+      - patterns:
+          - pattern-either:
+              - pattern: $W.Write([]byte($SINK))
+              - pattern: io.WriteString($W, $SINK)
+          - metavariable-regex:
+              metavariable: $W
+              regex: (?i)^(w|wr|rw|writer|resp|res|response|responseWriter|respWriter|httpResponseWriter|httpWriter|w2|w3|out|output)$
+          - focus-metavariable: $SINK
+      # text/template 不转义：Execute / ExecuteTemplate 的 data 参数可控即反射型 XSS。
+      - patterns:
+          - pattern-either:
+              - pattern: $T.Execute($W, $SINK)
+              - pattern: $T.Execute($W, $SINK, ...)
+              - pattern: $T.ExecuteTemplate($W, $NAME, $SINK)
+              - pattern: $T.ExecuteTemplate($W, $NAME, $SINK, ...)
+          - metavariable-regex:
+              metavariable: $T
+              regex: (?i)^(t|tmpl|template|tpl|textTemplate|htmlTemplate|textTmpl|htmlTmpl|baseTemplate|viewTemplate|texttemplate|texttmpl|tt|ht)$
+          - focus-metavariable: $SINK
+      - patterns:
+          - pattern-either:
+              - pattern: template.New(...).Execute($W, $SINK)
+              - pattern: template.New(...).ExecuteTemplate($W, $NAME, $SINK)
+              - pattern: texttemplate.New(...).Execute($W, $SINK)
+              - pattern: texttemplate.New(...).ExecuteTemplate($W, $NAME, $SINK)
+          - focus-metavariable: $SINK
+      # 模板变量（t := template.New(...)）的 Parse 同样把输入当模板源码。
+      - patterns:
+          - pattern: $T.Parse($SINK)
+          - metavariable-regex:
+              metavariable: $T
+              regex: (?i)^(t|tmpl|template|tpl|textTemplate|htmlTemplate|textTmpl|htmlTmpl|baseTemplate|viewTemplate|texttemplate|texttmpl|tt|ht)$
           - focus-metavariable: $SINK
     pattern-sanitizers:
       - pattern-either:
@@ -403,8 +1553,9 @@ rules:
       confidence: MEDIUM
       impact: 钓鱼跳转；OAuth/SSO 场景可窃取授权码
       audit-hint: >-
-        看第三个参数是否被限制为同站相对路径：以 / 开头且拒绝 //evil.com、或过域名
-        白名单时判误报。只拼 query 参数、或跳转目标来自常量路由表的判误报。
+        看第三个参数（或 Location 响应头）是否被限制为同站相对路径：以 / 开头且拒绝
+        //evil.com、或过域名白名单时判误报。只拼 query 参数、或跳转目标来自常量路由表
+        的判误报；Location 头名大小写不敏感，Header().Set 与 Header().Add 都算。
     mode: taint
     pattern-sources:
       - pattern-either:
@@ -412,39 +1563,241 @@ rules:
           - pattern: $R.URL.Query().Get(...)
           - pattern: $R.FormValue(...)
           - pattern: $R.PostFormValue(...)
+          - pattern: $R.PostForm
           - pattern: $R.PostForm[$K]
+          - pattern: $R.Form
           - pattern: $R.Form[$K]
           - pattern: $R.MultipartForm
+          - pattern: $R.MultipartReader()
           - pattern: $R.FormFile(...)
+          - pattern: $R.Body
+          - pattern: $R.Body()
+          - pattern: io.ReadAll($R.Body)
+          - pattern: json.NewDecoder($R.Body).Decode(...)
           - pattern: $R.URL.Path
           - pattern: $R.URL.RawQuery
+          - pattern: $R.Host
+          - pattern: $R.RequestURI
           - pattern: $R.Header.Get(...)
+          - pattern: $R.Header.Values(...)
+          - pattern: $R.Header[$K]
+          - pattern: $R.Header
           - pattern: $R.Cookie(...)
-          - pattern: $C.Param(...)
-          - pattern: $C.PostForm(...)
-          - pattern: $C.DefaultQuery(...)
-          - pattern: $C.GetQuery(...)
-          - pattern: $C.QueryArray(...)
-          - pattern: $C.QueryMap(...)
-          - pattern: $C.QueryParam(...)
-          - pattern: $C.GetHeader(...)
-          - pattern: $C.GetRawData()
+          - pattern: $R.Cookies()
+          - pattern: $R.Form.Get(...)
+          - pattern: $R.PostForm.Get(...)
+          - pattern: $R.PathValue(...)
+          - pattern: mux.Vars($R)
           - pattern: chi.URLParam(...)
+          # fasthttp：QueryArgs/PostArgs/Peek/RequestURI/Path/PostBody 同样是请求输入。
+          - pattern: $R.QueryArgs()
+          - pattern: $R.QueryArgs().Peek(...)
+          - pattern: $R.PostArgs()
+          - pattern: $R.PostArgs().Peek(...)
+          - pattern: $R.Peek(...)
+          - pattern: $R.RequestURI()
+          - pattern: $R.Path()
+          - pattern: $R.PostBody()
+          - pattern: $R.URI().QueryArgs()
+          - pattern: $R.URI().QueryArgs().Peek(...)
+          - pattern: $R.URI().QueryString()
+          # echo：QueryParam/Param/QueryParams/ParamValues/QueryString。
+          - pattern: $C.QueryParam(...)
+          - pattern: $C.Param(...)
+          - pattern: $C.QueryParams()
+          - pattern: $C.ParamValues(...)
+          - pattern: $C.QueryString()
+      # 结构体绑定：Decode / ShouldBind 经指针写入结构体，污点落到 $TARGET 变量本身。
+      # semgrep 1.157 的 Go taint 不支持在 pattern-sources 用 focus-metavariable；
+      # 改为 pattern-inside 绑定 $TARGET，再用变量/字段访问作为源。
+      - patterns:
+          - pattern-inside: |
+              json.NewDecoder($R.Body).Decode(&$TARGET)
+              ...
+          - pattern-either:
+              - pattern: $TARGET.$FIELD
+              - pattern: $TARGET
+      - patterns:
+          - pattern-inside: |
+              $C.$BIND(&$TARGET)
+              ...
+          - metavariable-regex:
+              metavariable: $BIND
+              regex: ^(ShouldBind|ShouldBindJSON|ShouldBindQuery|ShouldBindUri|ShouldBindHeader|Bind|BodyParser|QueryParser)$
+          - pattern-either:
+              - pattern: $TARGET.$FIELD
+              - pattern: $TARGET
       # gin 的 c.Query 是最常用入口，但不能写成无约束的 $C.Query(...)：那会连
       # db.Query(sql) 一起当源，占位符安全写法也报。用 pattern-inside 把 $C 钉在
-      # gin.Context 形参上；函数与带接收者的方法两种写法都要。SQL 规则里
-      # c.Query("k") 与 sink 同形，靠 focus-metavariable 避免自命中。
+      # gin.Context 形参上；命名函数、带接收者方法和匿名 handler 三种写法都要。
+      # Param/PostForm/QueryParam/GetHeader/DefaultQuery/QueryArray 等同样统一绑定。
+      # SQL 规则里 c.Query("k") 与 sink 同形，靠 focus-metavariable 避免自命中。
       - patterns:
           - pattern-inside: |
               func $F(..., $C *gin.Context, ...) { ... }
-          - pattern: $C.Query(...)
+          - pattern-either:
+              - pattern: $C.Query(...)
+              - pattern: $C.Param(...)
+              - pattern: $C.PostForm(...)
+              - pattern: $C.DefaultQuery(...)
+              - pattern: $C.GetQuery(...)
+              - pattern: $C.QueryArray(...)
+              - pattern: $C.QueryMap(...)
+              - pattern: $C.QueryParam(...)
+              - pattern: $C.GetQueryArray(...)
+              - pattern: $C.GetQueryMap(...)
+              - pattern: $C.GetPostForm(...)
+              - pattern: $C.PostFormArray(...)
+              - pattern: $C.GetHeader(...)
+              - pattern: $C.GetRawData()
+              - pattern: $C.ClientIP()
+              - pattern: $C.FormFile(...)
+              - pattern: $C.ShouldBind(...)
+              - pattern: $C.ShouldBindJSON(...)
+              - pattern: $C.ShouldBindQuery(...)
+              - pattern: $C.ShouldBindUri(...)
+              - pattern: $C.ShouldBindHeader(...)
+              - pattern: $C.Bind(...)
       - patterns:
           - pattern-inside: |
               func ($RECV $RT) $F(..., $C *gin.Context, ...) { ... }
-          - pattern: $C.Query(...)
+          - pattern-either:
+              - pattern: $C.Query(...)
+              - pattern: $C.Param(...)
+              - pattern: $C.PostForm(...)
+              - pattern: $C.DefaultQuery(...)
+              - pattern: $C.GetQuery(...)
+              - pattern: $C.QueryArray(...)
+              - pattern: $C.QueryMap(...)
+              - pattern: $C.QueryParam(...)
+              - pattern: $C.GetQueryArray(...)
+              - pattern: $C.GetQueryMap(...)
+              - pattern: $C.GetPostForm(...)
+              - pattern: $C.PostFormArray(...)
+              - pattern: $C.GetHeader(...)
+              - pattern: $C.GetRawData()
+              - pattern: $C.ClientIP()
+              - pattern: $C.FormFile(...)
+              - pattern: $C.ShouldBind(...)
+              - pattern: $C.ShouldBindJSON(...)
+              - pattern: $C.ShouldBindQuery(...)
+              - pattern: $C.ShouldBindUri(...)
+              - pattern: $C.ShouldBindHeader(...)
+              - pattern: $C.Bind(...)
+      - patterns:
+          - pattern-inside: |
+              func(..., $C *gin.Context, ...) { ... }
+          - pattern-either:
+              - pattern: $C.Query(...)
+              - pattern: $C.Param(...)
+              - pattern: $C.PostForm(...)
+              - pattern: $C.DefaultQuery(...)
+              - pattern: $C.GetQuery(...)
+              - pattern: $C.QueryArray(...)
+              - pattern: $C.QueryMap(...)
+              - pattern: $C.QueryParam(...)
+              - pattern: $C.GetQueryArray(...)
+              - pattern: $C.GetQueryMap(...)
+              - pattern: $C.GetPostForm(...)
+              - pattern: $C.PostFormArray(...)
+              - pattern: $C.GetHeader(...)
+              - pattern: $C.GetRawData()
+              - pattern: $C.ClientIP()
+              - pattern: $C.FormFile(...)
+              - pattern: $C.ShouldBind(...)
+              - pattern: $C.ShouldBindJSON(...)
+              - pattern: $C.ShouldBindQuery(...)
+              - pattern: $C.ShouldBindUri(...)
+              - pattern: $C.ShouldBindHeader(...)
+              - pattern: $C.Bind(...)
+      # Fiber：*fiber.Ctx 的 Query/Params/FormValue/Body/Cookies 也是请求输入。
+      - patterns:
+          - pattern-inside: |
+              func $F(..., $C *fiber.Ctx, ...) { ... }
+          - pattern-either:
+              - pattern: $C.Query(...)
+              - pattern: $C.Params(...)
+              - pattern: $C.FormValue(...)
+              - pattern: $C.Body()
+              - pattern: $C.Cookies(...)
+              - pattern: $C.GetHeader(...)
+              - pattern: $C.Get(...)
+              - pattern: $C.BodyParser(...)
+              - pattern: $C.QueryParser(...)
+              - pattern: $C.ParamsInt(...)
+              - pattern: $C.GetReqHeaders()
+      - patterns:
+          - pattern-inside: |
+              func $F(..., $C *fiber.Ctx, ...) error { ... }
+          - pattern-either:
+              - pattern: $C.Query(...)
+              - pattern: $C.Params(...)
+              - pattern: $C.FormValue(...)
+              - pattern: $C.Body()
+              - pattern: $C.Cookies(...)
+              - pattern: $C.GetHeader(...)
+              - pattern: $C.Get(...)
+              - pattern: $C.BodyParser(...)
+              - pattern: $C.QueryParser(...)
+              - pattern: $C.ParamsInt(...)
+              - pattern: $C.GetReqHeaders()
+      - patterns:
+          - pattern-inside: |
+              func ($RECV $RT) $F(..., $C *fiber.Ctx, ...) error { ... }
+          - pattern-either:
+              - pattern: $C.Query(...)
+              - pattern: $C.Params(...)
+              - pattern: $C.FormValue(...)
+              - pattern: $C.Body()
+              - pattern: $C.Cookies(...)
+              - pattern: $C.GetHeader(...)
+              - pattern: $C.Get(...)
+              - pattern: $C.BodyParser(...)
+              - pattern: $C.QueryParser(...)
+              - pattern: $C.ParamsInt(...)
+              - pattern: $C.GetReqHeaders()
+      - patterns:
+          - pattern-inside: |
+              func(..., $C *fiber.Ctx, ...) error { ... }
+          - pattern-either:
+              - pattern: $C.Query(...)
+              - pattern: $C.Params(...)
+              - pattern: $C.FormValue(...)
+              - pattern: $C.Body()
+              - pattern: $C.Cookies(...)
+              - pattern: $C.GetHeader(...)
+              - pattern: $C.Get(...)
+              - pattern: $C.BodyParser(...)
+              - pattern: $C.QueryParser(...)
+              - pattern: $C.ParamsInt(...)
+              - pattern: $C.GetReqHeaders()
     pattern-sinks:
       - patterns:
           - pattern: http.Redirect($W, $R, $SINK, ...)
+          - focus-metavariable: $SINK
+      # Location 响应头名大小写不敏感，Set 与 Add 都要覆盖。
+      - patterns:
+          - pattern-either:
+              - pattern: $W.Header().Set($HDR, $SINK)
+              - pattern: $W.Header().Add($HDR, $SINK)
+          - metavariable-regex:
+              metavariable: $HDR
+              regex: (?i)^["']?location["']?$
+          - focus-metavariable: $SINK
+      - patterns:
+          - pattern: $C.Redirect($CODE, $SINK)
+          - metavariable-regex:
+              metavariable: $C
+              regex: (?i)^(c|ctx|context|ginCtx|ginContext)$
+          - focus-metavariable: $SINK
+      # Fiber：c.Redirect(location, status...) 第一参是跳转目标。
+      - patterns:
+          - pattern-either:
+              - pattern: $C.Redirect($SINK)
+              - pattern: $C.Redirect($SINK, ...)
+          - metavariable-regex:
+              metavariable: $C
+              regex: (?i)^(c|ctx|context|fiberCtx|fiberContext|fc)$
           - focus-metavariable: $SINK
     options:
       taint_assume_safe_numbers: true

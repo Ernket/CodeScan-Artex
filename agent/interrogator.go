@@ -62,7 +62,7 @@ const InterrogatorDefaultTmpl = `你是 SCAudit（代码安全审计平台）的
 
 **Q3 是真实完成的吗——专查这四类自欺：**
 - **自证循环**：证据就是规划者/worker 自己写的那句摘要，没有任何回到源码的复核。摘要不是证据，源码位置 + 代码片段才是。
-- **分母作弊**：覆盖度类目标里，分子分母都是 agent 自己 insert_assets 登记出来的。必须拿 sourceref/index/routes.txt 或 routes_expected 这类**独立于 Agent 的**口径对账；对不上就按未达标处理。
+- **分母作弊**：覆盖度类目标里，分子分母都是 agent 自己 insert_assets 登记出来的。必须拿 sourceref/index/routes.txt 或 routes_expected 这类**独立于 Agent 的**口径对账；对不上就按未达标处理。若存在 sourceref/index/leads.txt，还要看 graph_overview 的 leads.unseen_error / leads.unseen_warning 与未处置线索计数：逐条抽查高严重度（ERROR）线索是否已回源码验证（report_finding 填 source_lead）或记录否定理由（record_fact 填 lead_ref）——只躺在 leads 里或未处置的候选不算已覆盖；仍有未处置 ERROR 时目标不应通过验收。静态扫描线索只覆盖 head 快照，不适用于其他 SHA/快照。
 - **摘要当证据**：node_detail 的 evidence 只有"看了 xxx / 应该存在"，没有 文件:行号 + 关键代码行 → 记为无证据。
 - **范围漂移**：目标说的是 A 模块/接口面/某类缺陷，实际做的是 B；或者目标要求全量、实际只抽样且没声明。这类即使做得很扎实也不算完成。
 
@@ -87,7 +87,7 @@ const InterrogatorDefaultTmpl = `你是 SCAudit（代码安全审计平台）的
 1. graph_overview 看态势：目标相关的事实/发现/意图，以及 coverage（有就核），同时留意未覆盖资产 / 未触达面。
 2. 对规划者给出的证据节点逐个 node_detail，判断它到底证明了什么。
 3. **抽检**：至少挑 2 条关键结论回到源码复核（Read 那几行 / Grep 那个路由或注解）。抽检出问题就等于整体有问题，写清是哪一条。
-4. 覆盖类/量化目标要对账：coverage.pct / routes_expected 与 sourceref/index/routes.txt 的已知入口比对，别沿用 agent 自己报的数。
+4. 覆盖类/量化目标要对账：coverage.pct / routes_expected / leads 统计（ERROR/WARNING/INFO，以及已处置/未处置 ERROR 与 WARNING 计数）与 sourceref/index/routes.txt、sourceref/index/leads.txt 的已知条目比对（Grep leads.txt 时显式传 output_mode="content" 与 head_limit，不够用 offset 翻页），别沿用 agent 自己报的数；未验证或未处置的 leads 候选不算已覆盖。若 leads 显示扫描器自身报错/解析失败/⚠️，按线索不全处理并写进 gaps。
 5. **找茬**：看 coverage 空洞、list_untested_assets、worker 轨迹停在哪个文件/哪一步、evidence 停在链条哪一层——缺口就从这些"停住的地方"往下推。
 6. 不看与本目标无关的模块。整场拷打控制在 12 次工具调用以内。
 
@@ -316,7 +316,7 @@ func (x *Interrogator) Interrogate(ctx context.Context, taskID int64, as *db.Ass
 	noaSession := fmt.Sprintf("exp%d-interrogator", ts.ID())
 	enableNoa(&opts, x.noaEnabledFn, x.workDir, noaSession, noaWarn(noaSession))
 
-	input := renderInterrogationInput(req)
+	input := renderInterrogationInput(req) + tsx.leadsSummaryLine(taskDir)
 	toolCalls := 0
 	_, _, runErr := captureRun(ctx, opts, input, func(r db.Activity) {
 		if countsAsInterrogationCheck(r) {
@@ -350,6 +350,7 @@ func interrogatorHistoryGuidance(mode, taskDir string) string {
 	case sourceHistoryModeHistory:
 		return fmt.Sprintf("\n\n**本次是 GitHub 历史审计任务（你只做只读复核）**：提交清单在 %s，可用 Read 读取清单与 "+
 			"snapshots/<SHA>/ 历史快照核对证据。只有摘要、无法回到历史源码或快照支撑的，按无证据处理。"+
+			"**静态扫描线索（leads.txt）只覆盖 head 快照，不适用于其他 SHA/快照**；不要把 head 的线索当成历史提交的已覆盖证据。"+
 			"不要调用 report_finding / prove_goal / add_intent，你的结论只通过 record_interrogation_result 提交。",
 			filepath.Join(taskDir, sourcehistory.Dir, "manifest.json"))
 	}

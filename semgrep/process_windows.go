@@ -4,10 +4,23 @@ package semgrep
 
 import (
 	"context"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"time"
 )
+
+// taskkillPath returns the absolute taskkill.exe under %SystemRoot%\System32. Resolving
+// it through PATH would let a directory in PATH (or a malicious PATH entry) stand in
+// for the system utility; PATH is only used when SystemRoot is unavailable.
+func taskkillPath() string {
+	root := os.Getenv("SystemRoot")
+	if root == "" {
+		return "taskkill"
+	}
+	return filepath.Join(root, "System32", "taskkill.exe")
+}
 
 // configureProcessGroup is a no-op on Windows: there is no process-group id to set,
 // and the tree is taken down by parent pid instead (see killProcessTree).
@@ -34,7 +47,7 @@ func killProcessTree(cmd *exec.Cmd) error {
 	defer cancel()
 	// Ignore the error: "no such process" is the common case when the CLI already
 	// exited on its own before the deadline.
-	_ = exec.CommandContext(ctx, "taskkill", "/F", "/T", "/PID", strconv.Itoa(pid)).Run()
+	_ = exec.CommandContext(ctx, taskkillPath(), "/F", "/T", "/PID", strconv.Itoa(pid)).Run()
 	_ = cmd.Process.Kill()
 	return nil
 }

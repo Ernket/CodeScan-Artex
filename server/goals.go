@@ -27,30 +27,51 @@ type goalSpec struct {
 //
 // 异步(goroutine)所以调用方立即返回,两条路径行为一致:秒建任务、后台拆目标。
 func (s *Server) launchTask(t *Task, seedText string, seedFirstIntent bool) {
-	if !s.engine.beginTaskOperation(t.ID) {
+	if t == nil {
 		return
 	}
-	// 建索引要放在目标拆解与 engine.Run 之前：goal 拆解器与首个 worker 都可能立刻
-	// 需要"代码里有哪些入口"。这是一次纯本地文件遍历，best-effort，失败不影响任务。
-	// 这里走带外部识别器的版本（用户配置了 Noir 才会真正多跑一遍）；launchTask 本身在
-	// goroutine 里，不会把握手请求拖住，上传/建任务路径用的仍是不带外部扫描的快速版。
-	s.EnsureSourceIndexWithExternal(t)
-	// 静态扫描线索与索引同源同用途，但它要跑外部进程（分钟级），所以只能异步：
-	// 同步会把握手请求拖成"等一次扫描"。失败/未安装只是没有线索，任务照常跑。
-	//
-	// 上传源码时已经扫过一次（attachUploadToTask），所以这里先问一句是否可复用：
-	// 同一份源码 + 同一套规则就没有理由再解析一遍整棵树。判据见 semgrepLeadsReusable。
-	if !s.semgrepLeadsReusable(t) {
-		s.EnsureSemgrepLeads(t)
+	taskID := t.ID
+	if !s.engine.beginTaskOperation(taskID) {
+		return
 	}
-	s.seed(t, seedText)
-	if seedFirstIntent {
-		s.seedFirstIntent(t)
-	}
-	s.engine.decInflight(t.ID)
-	if _, err := s.admitTask(t, "bootstrap"); err != nil {
-		log.Printf("[concurrency] task %s 启动失败: %v", t.ID, err)
-	}
+	// 真正的慢路径（外部索引器/Noir、自定义规则目录全量 hash、目标分解）放到 goroutine，
+	// 调用方（HTTP createTask/startTask、编排 spawn_task）立即返回。只把 taskID 传进去，
+	// 在 goroutine 内重新向 manager 查任务句柄：调用方持有的 *Task 生命周期字段会被其它
+	// goroutine 改写，跨 goroutine 共享该指针迟早被 -race 抓到（见 semgrep_leads.go 的同款
+	// 警告）。beginTaskOperation 保持同步，删除屏障能立刻看到这次启动并在清理前等待。
+	go func() {
+		if s.m == nil {
+			s.engine.decInflight(taskID)
+			return
+		}
+		cur, ok := s.m.Task(taskID)
+		if !ok || cur == nil {
+			log.Printf("[task] task %s 启动中止：任务已不存在", taskID)
+			s.engine.decInflight(taskID)
+			return
+		}
+		// 建索引要放在目标拆解与 engine.Run 之前：goal 拆解器与首个 worker 都可能立刻
+		// 需要"代码里有哪些入口"。这是一次纯本地文件遍历，best-effort，失败不影响任务。
+		// 这里走带外部识别器的版本（用户配置了 Noir 才会真正多跑一遍）；launchTask 本身在
+		// goroutine 里，不会把握手请求拖住，上传/建任务路径用的仍是不带外部扫描的快速版。
+		s.EnsureSourceIndexWithExternal(cur)
+		// 静态扫描线索与索引同源同用途，但它要跑外部进程（分钟级），所以只能异步：
+		// 同步会把握手请求拖成"等一次扫描"。失败/未安装只是没有线索，任务照常跑。
+		//
+		// 上传源码时已经扫过一次（attachUploadToTask），所以这里先问一句是否可复用：
+		// 同一份源码 + 同一套规则就没有理由再解析一遍整棵树。判据见 semgrepLeadsReusable。
+		if !s.semgrepLeadsReusable(cur) {
+			s.EnsureSemgrepLeads(cur)
+		}
+		s.seed(cur, seedText)
+		if seedFirstIntent {
+			s.seedFirstIntent(cur)
+		}
+		s.engine.decInflight(taskID)
+		if _, err := s.admitTask(cur, "bootstrap"); err != nil {
+			log.Printf("[concurrency] task %s 启动失败: %v", taskID, err)
+		}
+	}()
 }
 
 func (s *Server) startTaskEngine(t *Task) {

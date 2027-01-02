@@ -3,4 +3,14 @@
   <select id="byName">select * from t where name = '${name}'</select>
   <!-- ok: audit.java.mybatis-dollar-xml -->
   <select id="byId">select * from t where id = #{id}</select>
+  <!-- ok: audit.java.mybatis-dollar-xml -->
+  <select id="page">select * from t ${ew.sqlSegment}</select>
+  <!-- ruleid: audit.java.mybatis-dollar-xml -->
+  <select id="sort">select * from t order by ${orderBy}</select>
+  <!-- ok: audit.java.mybatis-dollar-xml -->
+  <!-- <select id="commented">select * from t where name = '${name}'</select> -->
+  <!-- ok: audit.java.mybatis-dollar-xml -->
+  <!--
+    <select id="commented2">select * from t where name = '${name}'</select>
+  -->
 </mapper>

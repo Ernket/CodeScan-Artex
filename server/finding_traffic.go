@@ -359,7 +359,7 @@ func (s *Server) getFindingTrafficBody(w http.ResponseWriter, r *http.Request) {
 		defer f.Close()
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"evidence-%d-%s.bin\"", bid, side))
+		w.Header().Set("Content-Disposition", contentDisposition(fmt.Sprintf("evidence-%d-%s.bin", bid, side)))
 		w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
 		_, _ = io.Copy(w, f)
 		return
@@ -469,7 +469,7 @@ func (s *Server) getFindingTrafficRaw(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Query().Get("download") == "1" {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"finding-%d-%s.http\"", id, side))
+		w.Header().Set("Content-Disposition", contentDisposition(fmt.Sprintf("finding-%d-%s.http", id, side)))
 		w.Header().Set("Content-Length", strconv.FormatInt(int64(len(prefix))+total, 10))
 		if _, err := io.WriteString(w, prefix); err != nil {
 			return

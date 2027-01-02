@@ -3,6 +3,7 @@ package db
 import (
 	"database/sql"
 	"errors"
+	"strings"
 	"time"
 )
 
@@ -59,26 +60,43 @@ func (d *DB) BeginSemgrepRun(taskID int64, engine string) error {
 	return err
 }
 
+// sanitizeSemgrepDetail makes a detail string safe for PostgreSQL and bounds it.
+// PostgreSQL rejects an entire UPDATE if any text column contains invalid UTF-8 or a
+// NUL byte, which used to leave the scan row stuck on 'running'. Sanitize always —
+// not only when the string is long — then truncate by RUNE so a Chinese message is
+// never cut mid-character.
+func sanitizeSemgrepDetail(detail string) string {
+	detail = strings.ToValidUTF8(detail, "")
+	detail = strings.ReplaceAll(detail, "\x00", "")
+	if r := []rune(detail); len(r) > 1000 {
+		detail = string(r[:1000])
+	}
+	return detail
+}
+
 // FinishSemgrepRun records the outcome. detail carries the human-readable reason for
 // anything that is not "ok" — without it the UI can only say "failed", which is useless
 // for deciding whether to install the binary, fix the config, or ignore it.
+//
+// It upserts instead of UPDATE-only: if BeginSemgrepRun never landed (e.g. a transient
+// DB error before the scan), a plain UPDATE affects zero rows and leaves the task with
+// no terminal state at all. The upsert creates the row when absent and updates it when
+// present; a deleted task still fails the FK and the caller logs that.
 func (d *DB) FinishSemgrepRun(taskID int64, status string, leads, total, files, errs int, engineVer, rulesHash, detail string) error {
 	if taskID <= 0 {
 		return nil
 	}
-	// Truncate by RUNE, not by byte. These messages are Chinese, and cutting at a byte
-	// offset lands mid-character most of the time — PostgreSQL then rejects the whole
-	// UPDATE with "invalid byte sequence for encoding UTF8", so the scan's final state
-	// never lands and the UI is stuck on "running".
-	if r := []rune(detail); len(r) > 1000 {
-		detail = string(r[:1000])
-	}
+	detail = sanitizeSemgrepDetail(detail)
 	_, err := d.Exec(`
-		UPDATE task_semgrep_runs SET
-			status=$2, leads=$3, total=$4, files=$5, errors=$6,
-			engine_version=$7, rules_hash=$8, detail=$9,
-			finished_at=now(), updated_at=now()
-		WHERE task_id=$1`,
+		INSERT INTO task_semgrep_runs
+			(task_id, engine, status, leads, total, files, errors,
+			 engine_version, rules_hash, detail, started_at, finished_at, updated_at)
+		VALUES ($1, 'semgrep', $2, $3, $4, $5, $6, $7, $8, $9, now(), now(), now())
+		ON CONFLICT (task_id) DO UPDATE SET
+			status=EXCLUDED.status, leads=EXCLUDED.leads, total=EXCLUDED.total,
+			files=EXCLUDED.files, errors=EXCLUDED.errors,
+			engine_version=EXCLUDED.engine_version, rules_hash=EXCLUDED.rules_hash,
+			detail=EXCLUDED.detail, finished_at=now(), updated_at=now()`,
 		taskID, status, leads, total, files, errs, engineVer, rulesHash, detail)
 	return err
 }

@@ -78,7 +78,7 @@ const scan: Record<string, StatusMeta> = {
   running: { label: "扫描中", tone: "blue" },
   ok: { label: "已完成", tone: "green" },
   failed: { label: "失败", tone: "red" },
-  unavailable: { label: "未启用", tone: "slate" },
+  unavailable: { label: "不可用", tone: "slate" },
   skipped: { label: "已跳过", tone: "slate" },
 };
 

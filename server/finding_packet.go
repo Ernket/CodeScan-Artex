@@ -129,6 +129,25 @@ func summarizeFindingPacketCoverage(ids []int64, assets map[int64]*db.Asset, ref
 	return coverage
 }
 
+// attachFindingPacketCoverage 给任务范围（?task=）的发现 DTO 回填报文覆盖度。
+// 全局发现列表在 SQL 分页路径里直接计算；任务「发现」页签读的是 exploration
+// 节点，DTO 组装完后要按 standalone finding id 补上同一口径的覆盖度（只统计锚定
+// 的接口资产槽位），否则同一漏洞在两个页面会一个显示齐全、一个什么都不显示。
+// assetIDs 以 standalone finding id 为键，由调用方从 FindingMetaByNodeID 汇总。
+func attachFindingPacketCoverage(out []FindingDTO, assetIDs map[int64][]int64, assets map[int64]*db.Asset, refs map[int64][]*db.FindingPacket) {
+	for i := range out {
+		fid, err := strconv.ParseInt(out[i].FindingID, 10, 64)
+		if err != nil || fid <= 0 {
+			continue
+		}
+		ids, ok := assetIDs[fid]
+		if !ok {
+			continue
+		}
+		out[i].PacketCoverage = summarizeFindingPacketCoverage(ids, assets, refs[fid])
+	}
+}
+
 // packetCoverage 组装列表响应：全部报文 + 接口槽位（标出哪些已有报文）。
 func (s *Server) packetCoverage(f *db.DBFinding) (map[string]any, error) {
 	packets, err := s.m.pg.ListFindingPackets(f.ID)

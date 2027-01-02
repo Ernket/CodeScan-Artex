@@ -1,15 +1,16 @@
-# 审计线索规则 —— Java / Kotlin
+# 审计线索规则 —— Java
 #
 # 这类规则的消费方是 LLM Agent，不是 CI 门禁。因此允许误报，不允许漏报：
 # 一条 lead 的代价是 agent 一次 Read，漏掉一个 sink 的代价是整条数据流没看过。
 # 每条规则的 metadata.audit-hint 会被拼进 leads.txt 的最后一列，直接给 agent 读。
 #
-# 源覆盖：@RequestParam / @PathVariable / @RequestHeader / @CookieValue / @RequestBody、
-# HttpServletRequest 的 parameter/header/queryString/body、MultipartFile 文件名。
+# 源覆盖：@RequestParam / @PathVariable / @RequestHeader / @CookieValue / @RequestBody /
+# @ModelAttribute / @RequestPart、HttpServletRequest 的 parameter/header/queryString/
+# pathInfo/parts/body、MultipartFile 文件名。
 # 少一个入口，整条数据流就是盲区——Spring 项目里 header 和 cookie 常被忘掉。
 rules:
   - id: audit.java.sql-concat-taint
-    languages: [java, kotlin]
+    languages: [java]
     severity: WARNING
     message: 请求参数经字符串拼接进入 SQL 执行
     metadata:
@@ -26,16 +27,31 @@ rules:
       - pattern-either:
           - pattern: (HttpServletRequest $R).getParameter(...)
           - pattern: (HttpServletRequest $R).getParameterMap()
+          - pattern: (HttpServletRequest $R).getParameterValues(...)
           - pattern: (HttpServletRequest $R).getHeader(...)
           - pattern: (HttpServletRequest $R).getQueryString()
           - pattern: (HttpServletRequest $R).getRequestURI()
+          - pattern: (HttpServletRequest $R).getPathInfo()
           - pattern: (HttpServletRequest $R).getInputStream()
           - pattern: (HttpServletRequest $R).getReader()
           - pattern: (HttpServletRequest $R).getCookies()
+          - pattern: (HttpServletRequest $R).getParts()
           - pattern: $MF.getOriginalFilename()
+          # Spring WebFlux：ServerHttpRequest / ServerWebExchange 的查询参数、表单与请求头。
+          - pattern: (ServerHttpRequest $R).getQueryParams()
+          - pattern: (ServerHttpRequest $R).getHeaders()
+          - pattern: (ServerWebExchange $E).getRequest().getQueryParams()
+          - pattern: (ServerWebExchange $E).getRequest().getHeaders()
+          - pattern: (ServerWebExchange $E).getFormData()
+          # jakarta.servlet（Spring Boot 3+）命名空间与 javax 同形。
+          - pattern: (jakarta.servlet.http.HttpServletRequest $R).getParameter(...)
+          - pattern: (jakarta.servlet.http.HttpServletRequest $R).getHeader(...)
+          - pattern: (jakarta.servlet.http.HttpServletRequest $R).getQueryString()
+          - pattern: (jakarta.servlet.http.HttpServletRequest $R).getInputStream()
+          - pattern: (jakarta.servlet.http.HttpServletRequest $R).getReader()
       # Spring 注解参数：必须用 pattern-inside 落在方法签名上再取 $V。
       # 单独写 `@RequestParam $T $V` 当 pattern 永远匹配不到参数（实测 0 命中），
-      # 这五类注解是 Spring 控制器最常见的入口，缺了它们规则只在
+      # 这些注解是 Spring 控制器最常见的入口，缺了它们规则只在
       # HttpServletRequest 直接入参时生效。
       - patterns:
           - pattern-inside: |
@@ -57,18 +73,71 @@ rules:
           - pattern-inside: |
               $RET $M(..., @RequestBody(...) $T $V, ...) { ... }
           - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @ModelAttribute(...) $T $V, ...) { ... }
+          - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @RequestPart(...) $T $V, ...) { ... }
+          - pattern: $V
     pattern-sinks:
       - patterns:
           - pattern-either:
               - pattern: $ST.executeQuery($SQL)
-              - pattern: $ST.execute($SQL)
               - pattern: $ST.executeUpdate($SQL)
+              - pattern: $ST.executeUpdate($SQL, ...)
+              - pattern: $ST.executeLargeUpdate($SQL, ...)
               - pattern: $ST.addBatch($SQL)
-              - pattern: $JDBC.query($SQL, ...)
-              - pattern: $JDBC.queryForObject($SQL, ...)
-              - pattern: $JDBC.queryForList($SQL, ...)
-              - pattern: $JDBC.update($SQL, ...)
-              - pattern: $JDBC.batchUpdate($SQL, ...)
+              - pattern: $C.prepareStatement($SQL, ...)
+              - pattern: $C.prepareCall($SQL, ...)
+          - focus-metavariable: $SQL
+      # JPA / Hibernate：EntityManager.createQuery / createNativeQuery、Session.createSQLQuery。
+      - patterns:
+          - pattern-either:
+              - pattern: (EntityManager $E).createQuery($SQL, ...)
+              - pattern: (EntityManager $E).createNativeQuery($SQL, ...)
+              - pattern: (Session $S).createQuery($SQL, ...)
+              - pattern: (Session $S).createNativeQuery($SQL, ...)
+              - pattern: (Session $S).createSQLQuery($SQL, ...)
+          - focus-metavariable: $SQL
+      # Spring JdbcTemplate / NamedParameterJdbcTemplate。
+      - patterns:
+          - pattern-either:
+              - pattern: (JdbcTemplate $JDBC).query($SQL, ...)
+              - pattern: (JdbcTemplate $JDBC).queryForObject($SQL, ...)
+              - pattern: (JdbcTemplate $JDBC).queryForList($SQL, ...)
+              - pattern: (JdbcTemplate $JDBC).queryForMap($SQL, ...)
+              - pattern: (JdbcTemplate $JDBC).queryForRowSet($SQL, ...)
+              - pattern: (JdbcTemplate $JDBC).update($SQL, ...)
+              - pattern: (JdbcTemplate $JDBC).batchUpdate($SQL, ...)
+              - pattern: (NamedParameterJdbcTemplate $JDBC).query($SQL, ...)
+              - pattern: (NamedParameterJdbcTemplate $JDBC).queryForObject($SQL, ...)
+              - pattern: (NamedParameterJdbcTemplate $JDBC).queryForList($SQL, ...)
+              - pattern: (NamedParameterJdbcTemplate $JDBC).queryForMap($SQL, ...)
+              - pattern: (NamedParameterJdbcTemplate $JDBC).queryForRowSet($SQL, ...)
+              - pattern: (NamedParameterJdbcTemplate $JDBC).update($SQL, ...)
+              - pattern: (NamedParameterJdbcTemplate $JDBC).batchUpdate($SQL, ...)
+          - focus-metavariable: $SQL
+      # $ST.execute 重载单独收：接收者按 Statement 常见变量名收敛，避免任意
+      # .execute(...)（如执行器/任务）被当 SQL sink；单字母 s 已移除。
+      - patterns:
+          - pattern-either:
+              - pattern: $ST.execute($SQL)
+              - pattern: $ST.execute($SQL, ...)
+          - metavariable-regex:
+              metavariable: $ST
+              regex: (?i)^(?:st|stmt|statement|stat|ps|pstmt|preparedStatement|preparedStmt)$
+          - focus-metavariable: $SQL
+      # 链式：conn.createStatement().execute(...)。
+      - patterns:
+          - pattern-either:
+              - pattern: $C.createStatement().execute($SQL)
+              - pattern: $C.createStatement().execute($SQL, ...)
+              - pattern: $C.createStatement().executeUpdate($SQL)
+              - pattern: $C.createStatement().executeUpdate($SQL, ...)
+              - pattern: $C.createStatement().executeQuery($SQL)
+              - pattern: $C.createStatement().executeQuery($SQL, ...)
           - focus-metavariable: $SQL
     pattern-sanitizers:
       - pattern-either:
@@ -80,7 +149,7 @@ rules:
       taint_assume_safe_numbers: true
 
   - id: audit.java.spring-permit-all
-    languages: [java, kotlin]
+    languages: [java]
     severity: INFO
     message: 接口或路径被显式放行，未要求认证
     metadata:
@@ -91,16 +160,28 @@ rules:
       audit-hint: >-
         这是权限面的缺口候选，不要直接登记为漏洞。对照 index/routes.txt 中同前缀的
         其它接口：若同类接口都要求登录，则此处大概率缺失鉴权；若是登录/回调/健康检查
-        等本就公开的路径，判为误报。
+        等本就公开的路径，判为误报。web.ignoring() 放行的静态路径同样看。
     patterns:
       - pattern-either:
           - pattern: $H.requestMatchers($P).permitAll()
+          - pattern: $H.requestMatchers($P, ...).permitAll()
           - pattern: $H.antMatchers($P).permitAll()
+          - pattern: $H.antMatchers($P, ...).permitAll()
           - pattern: $H.mvcMatchers($P).permitAll()
+          - pattern: $H.mvcMatchers($P, ...).permitAll()
+          - pattern: $H.ignoring().requestMatchers($P)
+          - pattern: $H.ignoring().requestMatchers($P, ...)
+          - pattern: $H.ignoring().antMatchers($P)
+          - pattern: $H.ignoring().antMatchers($P, ...)
+          - pattern: $H.ignoring().mvcMatchers($P)
+          - pattern: $H.ignoring().mvcMatchers($P, ...)
+          - pattern: $H.anyRequest().permitAll()
+          - pattern: "@PermitAll(...)"
           - pattern: "@PreAuthorize(\"permitAll()\")"
+          - pattern: "@PreAuthorize(value = \"permitAll()\")"
 
   - id: audit.java.cors-wildcard
-    languages: [java, kotlin]
+    languages: [java]
     severity: INFO
     message: 跨域策略允许任意来源
     metadata:
@@ -113,18 +194,23 @@ rules:
         Cookie 时才有实际影响；走 Authorization 头的接口判为误报。
     patterns:
       - pattern-either:
-          - pattern: "@CrossOrigin(origins = \"*\")"
-          - pattern: "@CrossOrigin(\"*\")"
+          # 注解用 regex 覆盖任意额外参数、混合数组与裸 @CrossOrigin（默认放行任意来源）。
+          - pattern-regex: '@CrossOrigin\s*\(\s*"\*"'
+          - pattern-regex: '@CrossOrigin\s*\([^)]*(?:origins|value)\s*=\s*(?:"\*"|\{[^}]*"\*"[^}]*\})'
+          - pattern-regex: '@CrossOrigin(?!\s*\()'
           - pattern: $R.addAllowedOrigin("*")
+          - pattern: $R.addAllowedOriginPattern("*")
           - pattern: $R.setAllowedOrigins("*")
+          - pattern: $R.setAllowedOriginPatterns("*")
           - pattern: $R.allowedOrigins("*")
+          - pattern: $R.allowedOriginPatterns("*")
 
   # ── 以下 6 条补的是 Java 侧此前完全没有覆盖的面：命令执行、反序列化、XXE、
   #    表达式注入、SSRF/路径穿越、JNDI。企业 Java 项目的最高价值漏洞几乎都在这里，
   #    缺了它们，一个典型的 Spring 应用扫完只会剩下 SQL 拼接一条线索。
 
   - id: audit.java.command-taint
-    languages: [java, kotlin]
+    languages: [java]
     severity: ERROR
     message: 请求参数流入命令执行
     metadata:
@@ -135,23 +221,40 @@ rules:
       audit-hint: >-
         只看 shell 语义：Runtime.exec / $PB.command 收到的是整串（"sh -c " + 拼接、
         "cmd /c " + 拼接）时几乎必中；ProcessBuilder 用列表传参且程序名固定时，只有
-        参数被拆成多个 token 才有影响。@RequestParam 已经过 Integer.parseInt /
-        枚举白名单的判误报。
+        参数被拆成多个 token 才有影响。规则对 ProcessBuilder 只 focus 程序名第一参，
+        或 sh/bash -c、cmd /c、powershell -Command 之后的命令串；固定程序 + 独立参数
+        列表（如 new ProcessBuilder("ls", 输入)）一般安全，判误报。@RequestParam 已经过
+        Integer.parseInt / 枚举白名单的判误报。
     mode: taint
     pattern-sources:
       - pattern-either:
           - pattern: (HttpServletRequest $R).getParameter(...)
           - pattern: (HttpServletRequest $R).getParameterMap()
+          - pattern: (HttpServletRequest $R).getParameterValues(...)
           - pattern: (HttpServletRequest $R).getHeader(...)
           - pattern: (HttpServletRequest $R).getQueryString()
           - pattern: (HttpServletRequest $R).getRequestURI()
+          - pattern: (HttpServletRequest $R).getPathInfo()
           - pattern: (HttpServletRequest $R).getInputStream()
           - pattern: (HttpServletRequest $R).getReader()
           - pattern: (HttpServletRequest $R).getCookies()
+          - pattern: (HttpServletRequest $R).getParts()
           - pattern: $MF.getOriginalFilename()
+          # Spring WebFlux：ServerHttpRequest / ServerWebExchange 的查询参数、表单与请求头。
+          - pattern: (ServerHttpRequest $R).getQueryParams()
+          - pattern: (ServerHttpRequest $R).getHeaders()
+          - pattern: (ServerWebExchange $E).getRequest().getQueryParams()
+          - pattern: (ServerWebExchange $E).getRequest().getHeaders()
+          - pattern: (ServerWebExchange $E).getFormData()
+          # jakarta.servlet（Spring Boot 3+）命名空间与 javax 同形。
+          - pattern: (jakarta.servlet.http.HttpServletRequest $R).getParameter(...)
+          - pattern: (jakarta.servlet.http.HttpServletRequest $R).getHeader(...)
+          - pattern: (jakarta.servlet.http.HttpServletRequest $R).getQueryString()
+          - pattern: (jakarta.servlet.http.HttpServletRequest $R).getInputStream()
+          - pattern: (jakarta.servlet.http.HttpServletRequest $R).getReader()
       # Spring 注解参数：必须用 pattern-inside 落在方法签名上再取 $V。
       # 单独写 `@RequestParam $T $V` 当 pattern 永远匹配不到参数（实测 0 命中），
-      # 这五类注解是 Spring 控制器最常见的入口，缺了它们规则只在
+      # 这些注解是 Spring 控制器最常见的入口，缺了它们规则只在
       # HttpServletRequest 直接入参时生效。
       - patterns:
           - pattern-inside: |
@@ -173,11 +276,46 @@ rules:
           - pattern-inside: |
               $RET $M(..., @RequestBody(...) $T $V, ...) { ... }
           - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @ModelAttribute(...) $T $V, ...) { ... }
+          - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @RequestPart(...) $T $V, ...) { ... }
+          - pattern: $V
     pattern-sinks:
-      - pattern-either:
-          - pattern: Runtime.getRuntime().exec(...)
-          - pattern: new ProcessBuilder(...)
-          - pattern: $PB.command(...)
+      - patterns:
+          - pattern-either:
+              - pattern: new ProcessBuilder($SINK, ...)
+              - pattern: (ProcessBuilder $PB).command($SINK, ...)
+          - focus-metavariable: $SINK
+      - patterns:
+          - pattern-either:
+              - pattern: new ProcessBuilder("sh", "-c", $SINK, ...)
+              - pattern: new ProcessBuilder("bash", "-c", $SINK, ...)
+              - pattern: new ProcessBuilder("/bin/sh", "-c", $SINK, ...)
+              - pattern: new ProcessBuilder("/bin/bash", "-c", $SINK, ...)
+              - pattern: new ProcessBuilder("cmd", "/c", $SINK, ...)
+              - pattern: new ProcessBuilder("cmd.exe", "/c", $SINK, ...)
+              - pattern: new ProcessBuilder("powershell", "-Command", $SINK, ...)
+              - pattern: new ProcessBuilder("powershell.exe", "-Command", $SINK, ...)
+              - pattern: new ProcessBuilder("pwsh", "-Command", $SINK, ...)
+              - pattern: (ProcessBuilder $PB).command("sh", "-c", $SINK, ...)
+              - pattern: (ProcessBuilder $PB).command("bash", "-c", $SINK, ...)
+              - pattern: (ProcessBuilder $PB).command("/bin/sh", "-c", $SINK, ...)
+              - pattern: (ProcessBuilder $PB).command("/bin/bash", "-c", $SINK, ...)
+              - pattern: (ProcessBuilder $PB).command("cmd", "/c", $SINK, ...)
+              - pattern: (ProcessBuilder $PB).command("cmd.exe", "/c", $SINK, ...)
+              - pattern: (ProcessBuilder $PB).command("powershell", "-Command", $SINK, ...)
+              - pattern: (ProcessBuilder $PB).command("powershell.exe", "-Command", $SINK, ...)
+              - pattern: (ProcessBuilder $PB).command("pwsh", "-Command", $SINK, ...)
+          - focus-metavariable: $SINK
+      - patterns:
+          - pattern-either:
+              - pattern: Runtime.getRuntime().exec($SINK, ...)
+              - pattern: (Runtime $RT).exec($SINK, ...)
+          - focus-metavariable: $SINK
     pattern-sanitizers:
       - pattern-either:
           - pattern: Integer.parseInt(...)
@@ -187,7 +325,7 @@ rules:
       taint_assume_safe_numbers: true
 
   - id: audit.java.deserialization-taint
-    languages: [java, kotlin]
+    languages: [java]
     severity: WARNING
     message: 不可信输入进入反序列化
     metadata:
@@ -198,23 +336,38 @@ rules:
       audit-hint: >-
         先看类型：ObjectInputStream.readObject / XStream.fromXML 只要输入可控就成立，
         再查类路径里有没有 commons-collections / c3p0 这类 gadget。fastjson 的
-        JSON.parse/parseObject 只有开启 autoType（ParserConfig.setAutoTypeSupport(true)
+        JSON.parse/parseObject/parseArray 只有开启 autoType（ParserConfig.setAutoTypeSupport(true)
         或 @type 未被关闭）时才成立，默认配置判误报。确认成立后按 RCE 登记。
     mode: taint
     pattern-sources:
       - pattern-either:
           - pattern: (HttpServletRequest $R).getParameter(...)
           - pattern: (HttpServletRequest $R).getParameterMap()
+          - pattern: (HttpServletRequest $R).getParameterValues(...)
           - pattern: (HttpServletRequest $R).getHeader(...)
           - pattern: (HttpServletRequest $R).getQueryString()
           - pattern: (HttpServletRequest $R).getRequestURI()
+          - pattern: (HttpServletRequest $R).getPathInfo()
           - pattern: (HttpServletRequest $R).getInputStream()
           - pattern: (HttpServletRequest $R).getReader()
           - pattern: (HttpServletRequest $R).getCookies()
+          - pattern: (HttpServletRequest $R).getParts()
           - pattern: $MF.getOriginalFilename()
+          # Spring WebFlux：ServerHttpRequest / ServerWebExchange 的查询参数、表单与请求头。
+          - pattern: (ServerHttpRequest $R).getQueryParams()
+          - pattern: (ServerHttpRequest $R).getHeaders()
+          - pattern: (ServerWebExchange $E).getRequest().getQueryParams()
+          - pattern: (ServerWebExchange $E).getRequest().getHeaders()
+          - pattern: (ServerWebExchange $E).getFormData()
+          # jakarta.servlet（Spring Boot 3+）命名空间与 javax 同形。
+          - pattern: (jakarta.servlet.http.HttpServletRequest $R).getParameter(...)
+          - pattern: (jakarta.servlet.http.HttpServletRequest $R).getHeader(...)
+          - pattern: (jakarta.servlet.http.HttpServletRequest $R).getQueryString()
+          - pattern: (jakarta.servlet.http.HttpServletRequest $R).getInputStream()
+          - pattern: (jakarta.servlet.http.HttpServletRequest $R).getReader()
       # Spring 注解参数：必须用 pattern-inside 落在方法签名上再取 $V。
       # 单独写 `@RequestParam $T $V` 当 pattern 永远匹配不到参数（实测 0 命中），
-      # 这五类注解是 Spring 控制器最常见的入口，缺了它们规则只在
+      # 这些注解是 Spring 控制器最常见的入口，缺了它们规则只在
       # HttpServletRequest 直接入参时生效。
       - patterns:
           - pattern-inside: |
@@ -236,44 +389,83 @@ rules:
           - pattern-inside: |
               $RET $M(..., @RequestBody(...) $T $V, ...) { ... }
           - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @ModelAttribute(...) $T $V, ...) { ... }
+          - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @RequestPart(...) $T $V, ...) { ... }
+          - pattern: $V
     pattern-sinks:
-      - pattern-either:
-          - pattern: $OIS.readObject()
-          - pattern: $XS.fromXML(...)
-          - pattern: JSON.parseObject(...)
-          - pattern: JSON.parse(...)
+      - patterns:
+          - pattern-either:
+              - pattern: $OIS.readObject()
+              - pattern: $OIS.readUnshared()
+          - focus-metavariable: $OIS
+      - patterns:
+          - pattern-either:
+              - pattern: (XStream $XS).fromXML($SINK, ...)
+              - pattern: new XStream().fromXML($SINK, ...)
+          - focus-metavariable: $SINK
+      - patterns:
+          - pattern-either:
+              - pattern: JSON.parseObject($SINK, ...)
+              - pattern: JSON.parse($SINK, ...)
+              - pattern: JSON.parseArray($SINK, ...)
+              - pattern: JSONObject.parseObject($SINK, ...)
+              - pattern: JSONObject.parse($SINK, ...)
+              - pattern: JSONArray.parseArray($SINK, ...)
+              - pattern: JSONArray.parse($SINK, ...)
+          - focus-metavariable: $SINK
     options:
       taint_assume_safe_numbers: true
 
   - id: audit.java.xxe-taint
-    languages: [java, kotlin]
+    languages: [java]
     severity: WARNING
     message: 不可信 XML 进入未加固的解析器
     metadata:
       category: security
       subcategory: xxe
-      confidence: MEDIUM
+      confidence: LOW
       impact: 任意文件读取、SSRF、拒绝服务
       audit-hint: >-
         只有解析器没关外部实体时才成立：查同文件或工具类里是否对
         DocumentBuilderFactory / SAXParserFactory / XMLInputFactory 设置了
         disallow-doctype-decl=true 或 FEATURE_SECURE_PROCESSING。JAXB unmarshal、
-        SAXReader.read 同理。解析固定字符串的判误报。
+        SAXReader.read、StAX createXMLStreamReader/createXMLEventReader、JDOM
+        SAXBuilder.build 同理。解析固定字符串的判误报。
     mode: taint
     pattern-sources:
       - pattern-either:
           - pattern: (HttpServletRequest $R).getParameter(...)
           - pattern: (HttpServletRequest $R).getParameterMap()
+          - pattern: (HttpServletRequest $R).getParameterValues(...)
           - pattern: (HttpServletRequest $R).getHeader(...)
           - pattern: (HttpServletRequest $R).getQueryString()
           - pattern: (HttpServletRequest $R).getRequestURI()
+          - pattern: (HttpServletRequest $R).getPathInfo()
           - pattern: (HttpServletRequest $R).getInputStream()
           - pattern: (HttpServletRequest $R).getReader()
           - pattern: (HttpServletRequest $R).getCookies()
+          - pattern: (HttpServletRequest $R).getParts()
           - pattern: $MF.getOriginalFilename()
+          # Spring WebFlux：ServerHttpRequest / ServerWebExchange 的查询参数、表单与请求头。
+          - pattern: (ServerHttpRequest $R).getQueryParams()
+          - pattern: (ServerHttpRequest $R).getHeaders()
+          - pattern: (ServerWebExchange $E).getRequest().getQueryParams()
+          - pattern: (ServerWebExchange $E).getRequest().getHeaders()
+          - pattern: (ServerWebExchange $E).getFormData()
+          # jakarta.servlet（Spring Boot 3+）命名空间与 javax 同形。
+          - pattern: (jakarta.servlet.http.HttpServletRequest $R).getParameter(...)
+          - pattern: (jakarta.servlet.http.HttpServletRequest $R).getHeader(...)
+          - pattern: (jakarta.servlet.http.HttpServletRequest $R).getQueryString()
+          - pattern: (jakarta.servlet.http.HttpServletRequest $R).getInputStream()
+          - pattern: (jakarta.servlet.http.HttpServletRequest $R).getReader()
       # Spring 注解参数：必须用 pattern-inside 落在方法签名上再取 $V。
       # 单独写 `@RequestParam $T $V` 当 pattern 永远匹配不到参数（实测 0 命中），
-      # 这五类注解是 Spring 控制器最常见的入口，缺了它们规则只在
+      # 这些注解是 Spring 控制器最常见的入口，缺了它们规则只在
       # HttpServletRequest 直接入参时生效。
       - patterns:
           - pattern-inside: |
@@ -295,43 +487,117 @@ rules:
           - pattern-inside: |
               $RET $M(..., @RequestBody(...) $T $V, ...) { ... }
           - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @ModelAttribute(...) $T $V, ...) { ... }
+          - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @RequestPart(...) $T $V, ...) { ... }
+          - pattern: $V
     pattern-sinks:
-      - pattern-either:
-          - pattern: $DB.parse(...)
-          - pattern: $SAX.parse(...)
-          - pattern: $SAXR.read(...)
-          - pattern: $U.unmarshal(...)
+      # DocumentBuilder / SAXParser / XMLReader 先按类型约束。
+      - patterns:
+          - pattern-either:
+              - pattern: (DocumentBuilder $DB).parse($SINK, ...)
+              - pattern: (SAXParser $DB).parse($SINK, ...)
+              - pattern: (XMLReader $DB).parse($SINK, ...)
+          - focus-metavariable: $SINK
+      # 名称 regex 兜底（含 parser|b|dBuilder 等常见命名）；JsonParser 显式排除，
+      # 避免把 Gson/Jackson 的 JSON 解析当 XXE。
+      - patterns:
+          - pattern-either:
+              - pattern: $DB.parse($SINK)
+              - pattern: $DB.parse($SINK, ...)
+          - metavariable-regex:
+              metavariable: $DB
+              regex: (?i)^(?:db|documentBuilder|docBuilder|saxParser|sax|sp|xmlReader|xr|xmlParser|dom|domParser|parser|b|dBuilder)$
+          - pattern-not: (JsonParser $JP).parse(...)
+          - focus-metavariable: $SINK
+      - patterns:
+          - pattern-either:
+              - pattern: $SAXR.read($SINK)
+              - pattern: $SAXR.read($SINK, ...)
+          - metavariable-regex:
+              metavariable: $SAXR
+              regex: (?i)^(saxr|saxReader|xmlReader|xr|reader|domReader)$
+          - focus-metavariable: $SINK
+      - patterns:
+          - pattern-either:
+              - pattern: $U.unmarshal($SINK)
+              - pattern: $U.unmarshal($SINK, ...)
+          - metavariable-regex:
+              metavariable: $U
+              regex: (?i)^(u|um|unmarshaller|jaxb|jaxbUnmarshaller|xmlDecoder)$
+          - focus-metavariable: $SINK
+      # JDOM SAXBuilder.build。
+      - patterns:
+          - pattern-either:
+              - pattern: (SAXBuilder $SB).build($SINK, ...)
+              - pattern: new SAXBuilder().build($SINK, ...)
+          - focus-metavariable: $SINK
+      # 链式构造：DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(...) 等。
+      - patterns:
+          - pattern-either:
+              - pattern: $F.newDocumentBuilder().parse($SINK)
+              - pattern: $F.newDocumentBuilder().parse($SINK, ...)
+              - pattern: $F.newSAXParser().parse($SINK)
+              - pattern: $F.newSAXParser().parse($SINK, ...)
+              - pattern: new SAXReader().read($SINK)
+              - pattern: new SAXReader().read($SINK, ...)
+              - pattern: $CTX.createUnmarshaller().unmarshal($SINK)
+              - pattern: $CTX.createUnmarshaller().unmarshal($SINK, ...)
+              # StAX：XMLInputFactory.createXMLStreamReader / createXMLEventReader。
+              - pattern: $F.createXMLStreamReader($SINK, ...)
+              - pattern: $F.createXMLEventReader($SINK, ...)
+          - focus-metavariable: $SINK
     options:
       taint_assume_safe_numbers: true
 
   - id: audit.java.expression-injection-taint
-    languages: [java, kotlin]
-    severity: ERROR
+    languages: [java]
+    severity: WARNING
     message: 请求参数进入表达式引擎
     metadata:
       category: security
       subcategory: rce
-      confidence: MEDIUM
+      confidence: LOW
       impact: SpEL / OGNL / 脚本引擎求值导致 RCE
       audit-hint: >-
-        SpEL 的 parseExpression、OGNL 的 getValue、ScriptEngine 的 eval 只要表达式串
-        可控即成立——"标准表达式"不等于"不可执行"。如果只有上下文变量可控、表达式是
-        常量模板，则退化为 SSTI：看模板里能否注入 ${...} 或 #{...}。
+        SpEL 的 parseExpression、OGNL 的 getValue/parseExpression、ScriptEngine 的 eval
+        只要表达式串可控即成立——"标准表达式"不等于"不可执行"。Groovy 的
+        GroovyShell.evaluate、GroovyClassLoader.parseClass、Eval.me 同型。如果只有
+        上下文变量可控、表达式是常量模板，则退化为 SSTI：看模板里能否注入 ${...} 或 #{...}。
     mode: taint
     pattern-sources:
       - pattern-either:
           - pattern: (HttpServletRequest $R).getParameter(...)
           - pattern: (HttpServletRequest $R).getParameterMap()
+          - pattern: (HttpServletRequest $R).getParameterValues(...)
           - pattern: (HttpServletRequest $R).getHeader(...)
           - pattern: (HttpServletRequest $R).getQueryString()
           - pattern: (HttpServletRequest $R).getRequestURI()
+          - pattern: (HttpServletRequest $R).getPathInfo()
           - pattern: (HttpServletRequest $R).getInputStream()
           - pattern: (HttpServletRequest $R).getReader()
           - pattern: (HttpServletRequest $R).getCookies()
+          - pattern: (HttpServletRequest $R).getParts()
           - pattern: $MF.getOriginalFilename()
+          # Spring WebFlux：ServerHttpRequest / ServerWebExchange 的查询参数、表单与请求头。
+          - pattern: (ServerHttpRequest $R).getQueryParams()
+          - pattern: (ServerHttpRequest $R).getHeaders()
+          - pattern: (ServerWebExchange $E).getRequest().getQueryParams()
+          - pattern: (ServerWebExchange $E).getRequest().getHeaders()
+          - pattern: (ServerWebExchange $E).getFormData()
+          # jakarta.servlet（Spring Boot 3+）命名空间与 javax 同形。
+          - pattern: (jakarta.servlet.http.HttpServletRequest $R).getParameter(...)
+          - pattern: (jakarta.servlet.http.HttpServletRequest $R).getHeader(...)
+          - pattern: (jakarta.servlet.http.HttpServletRequest $R).getQueryString()
+          - pattern: (jakarta.servlet.http.HttpServletRequest $R).getInputStream()
+          - pattern: (jakarta.servlet.http.HttpServletRequest $R).getReader()
       # Spring 注解参数：必须用 pattern-inside 落在方法签名上再取 $V。
       # 单独写 `@RequestParam $T $V` 当 pattern 永远匹配不到参数（实测 0 命中），
-      # 这五类注解是 Spring 控制器最常见的入口，缺了它们规则只在
+      # 这些注解是 Spring 控制器最常见的入口，缺了它们规则只在
       # HttpServletRequest 直接入参时生效。
       - patterns:
           - pattern-inside: |
@@ -353,19 +619,71 @@ rules:
           - pattern-inside: |
               $RET $M(..., @RequestBody(...) $T $V, ...) { ... }
           - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @ModelAttribute(...) $T $V, ...) { ... }
+          - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @RequestPart(...) $T $V, ...) { ... }
+          - pattern: $V
     pattern-sinks:
-      - pattern-either:
-          - pattern: $P.parseExpression(...)
-          - pattern: Ognl.getValue(...)
-          - pattern: $E.eval(...)
-          - pattern: $E.createExpression(...)
+      # OGNL：getValue / parseExpression 第一参是表达式串。
+      - patterns:
+          - pattern-either:
+              - pattern: Ognl.getValue($SINK, ...)
+              - pattern: Ognl.parseExpression($SINK, ...)
+          - focus-metavariable: $SINK
+      - patterns:
+          - pattern-either:
+              - pattern: $OGNL.getValue($SINK, ...)
+              - pattern: $OGNL.parseExpression($SINK, ...)
+          - metavariable-regex:
+              metavariable: $OGNL
+              regex: (?i)^(?:ognl|ognlContext|ognlOps|ognlParser)$
+          - focus-metavariable: $SINK
+      - patterns:
+          - pattern-either:
+              - pattern: $E.eval($SINK, ...)
+              - pattern: $E.createExpression($SINK, ...)
+          - metavariable-regex:
+              metavariable: $E
+              regex: (?i)^(?:scriptEngine|expressionEngine|jsEngine|groovyEngine|spelEngine|shellEngine|.*ScriptEngine|.*ExpressionEngine)$
+          - focus-metavariable: $SINK
+      - patterns:
+          - pattern: $P.parseExpression($SINK, ...)
+          - metavariable-regex:
+              metavariable: $P
+              regex: (?i)^(?:parser|spel|spelParser|expressionParser|exprParser|.*Spel.*)$
+          - focus-metavariable: $SINK
+      - patterns:
+          - pattern-either:
+              - pattern: new GroovyShell(...).evaluate($SINK, ...)
+              - pattern: GroovyShell.evaluate($SINK, ...)
+          - focus-metavariable: $SINK
+      - patterns:
+          - pattern: (GroovyShell $GS).evaluate($SINK, ...)
+          - focus-metavariable: $SINK
+      - patterns:
+          - pattern: $GS.evaluate($SINK, ...)
+          - metavariable-regex:
+              metavariable: $GS
+              regex: (?i)^(?:gs|groovyShell|groovy)$
+          - focus-metavariable: $SINK
+      # GroovyClassLoader.parseClass / Eval.me。
+      - patterns:
+          - pattern-either:
+              - pattern: (GroovyClassLoader $GCL).parseClass($SINK, ...)
+              - pattern: new GroovyClassLoader(...).parseClass($SINK, ...)
+              - pattern: Eval.me($SINK, ...)
+          - focus-metavariable: $SINK
     options:
       taint_assume_safe_numbers: true
 
   # SSRF 与路径穿越分开：危害、验证方法、误报判据都不同，合在一起 subcategory
   # 只能二选一，leads 分组必然把一半线索归错类。
   - id: audit.java.ssrf-taint
-    languages: [java, kotlin]
+    languages: [java]
     severity: WARNING
     message: 请求参数流入出站 URL
     metadata:
@@ -382,16 +700,31 @@ rules:
       - pattern-either:
           - pattern: (HttpServletRequest $R).getParameter(...)
           - pattern: (HttpServletRequest $R).getParameterMap()
+          - pattern: (HttpServletRequest $R).getParameterValues(...)
           - pattern: (HttpServletRequest $R).getHeader(...)
           - pattern: (HttpServletRequest $R).getQueryString()
           - pattern: (HttpServletRequest $R).getRequestURI()
+          - pattern: (HttpServletRequest $R).getPathInfo()
           - pattern: (HttpServletRequest $R).getInputStream()
           - pattern: (HttpServletRequest $R).getReader()
           - pattern: (HttpServletRequest $R).getCookies()
+          - pattern: (HttpServletRequest $R).getParts()
           - pattern: $MF.getOriginalFilename()
+          # Spring WebFlux：ServerHttpRequest / ServerWebExchange 的查询参数、表单与请求头。
+          - pattern: (ServerHttpRequest $R).getQueryParams()
+          - pattern: (ServerHttpRequest $R).getHeaders()
+          - pattern: (ServerWebExchange $E).getRequest().getQueryParams()
+          - pattern: (ServerWebExchange $E).getRequest().getHeaders()
+          - pattern: (ServerWebExchange $E).getFormData()
+          # jakarta.servlet（Spring Boot 3+）命名空间与 javax 同形。
+          - pattern: (jakarta.servlet.http.HttpServletRequest $R).getParameter(...)
+          - pattern: (jakarta.servlet.http.HttpServletRequest $R).getHeader(...)
+          - pattern: (jakarta.servlet.http.HttpServletRequest $R).getQueryString()
+          - pattern: (jakarta.servlet.http.HttpServletRequest $R).getInputStream()
+          - pattern: (jakarta.servlet.http.HttpServletRequest $R).getReader()
       # Spring 注解参数：必须用 pattern-inside 落在方法签名上再取 $V。
       # 单独写 `@RequestParam $T $V` 当 pattern 永远匹配不到参数（实测 0 命中），
-      # 这五类注解是 Spring 控制器最常见的入口，缺了它们规则只在
+      # 这些注解是 Spring 控制器最常见的入口，缺了它们规则只在
       # HttpServletRequest 直接入参时生效。
       - patterns:
           - pattern-inside: |
@@ -413,17 +746,63 @@ rules:
           - pattern-inside: |
               $RET $M(..., @RequestBody(...) $T $V, ...) { ... }
           - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @ModelAttribute(...) $T $V, ...) { ... }
+          - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @RequestPart(...) $T $V, ...) { ... }
+          - pattern: $V
     pattern-sinks:
+      # RestTemplate / WebClient 变量按名称收敛：避免 Map.put / repository.delete 误报。
       - patterns:
           - pattern-either:
-              - pattern: new URL($SINK)
-              - pattern: URI.create($SINK)
               - pattern: $RT.getForObject($SINK, ...)
               - pattern: $RT.postForObject($SINK, ...)
               - pattern: $RT.exchange($SINK, ...)
+              - pattern: $RT.getForEntity($SINK, ...)
+              - pattern: $RT.postForEntity($SINK, ...)
+              - pattern: $RT.put($SINK, ...)
+              - pattern: $RT.delete($SINK)
+              - pattern: $RT.delete($SINK, ...)
+              - pattern: $RT.execute($SINK, ...)
+              - pattern: $RT.patchForObject($SINK, ...)
+              - pattern: $RT.headForHeaders($SINK, ...)
+          - metavariable-regex:
+              metavariable: $RT
+              regex: (?i)^(?:this\.)?(?:rt|rest|.*(?:restTemplate|webClient|httpClient|restClient|apiClient).*)$
+          - focus-metavariable: $SINK
+      - patterns:
+          - pattern-either:
               - pattern: $WC.getForObject($SINK, ...)
               - pattern: $WC.postForObject($SINK, ...)
               - pattern: $WC.exchange($SINK, ...)
+              - pattern: $WC.get().uri($SINK)
+              - pattern: $WC.post().uri($SINK)
+              - pattern: $WC.put().uri($SINK)
+              - pattern: $WC.delete().uri($SINK)
+          - metavariable-regex:
+              metavariable: $WC
+              regex: (?i)^(?:this\.)?(?:wc|.*(?:webClient|httpClient|restClient|apiClient).*)$
+          - focus-metavariable: $SINK
+      - patterns:
+          - pattern-either:
+              # 只构造 URL 对象不发请求，单独 new URL/URI.create 不报；openConnection/openStream 才是出站。
+              - pattern: new URL($SINK).openConnection()
+              - pattern: new URL($SINK).openStream()
+              - pattern: new URL($SINK).getContent(...)
+              - pattern: URI.create($SINK).toURL().openConnection()
+              - pattern: new Request.Builder().url($SINK)
+              - pattern: HttpUrl.parse($SINK)
+              - pattern: HttpRequest.newBuilder().uri($SINK)
+              - pattern: HttpRequest.newBuilder($SINK)
+              - pattern: new HttpGet($SINK)
+              - pattern: new HttpPost($SINK)
+              - pattern: new HttpPut($SINK)
+              - pattern: new HttpDelete($SINK)
+              - pattern: new HttpHead($SINK)
+              - pattern: WebClient.create($SINK)
           - focus-metavariable: $SINK
     pattern-sanitizers:
       - pattern-either:
@@ -433,7 +812,7 @@ rules:
       taint_assume_safe_numbers: true
 
   - id: audit.java.path-traversal-taint
-    languages: [java, kotlin]
+    languages: [java]
     severity: WARNING
     message: 请求参数流入文件路径
     metadata:
@@ -443,24 +822,41 @@ rules:
       impact: 任意文件读写、覆盖配置或落 webshell
       audit-hint: >-
         看输入是否参与目录部分：new File(固定根, 输入) 仍可 ../ 穿越，必须
-        FilenameUtils.getName 截断，或 normalize 后校验前缀。MultipartFile 的
-        getOriginalFilename 直接拼路径是典型上传穿越。写入类（new FileOutputStream
-        / Files.write）影响大于读取类。
+        FilenameUtils.getName 截断或 normalize 后校验前缀。MultipartFile.getOriginalFilename
+        拼路径是典型上传穿越。写入类（FileOutputStream/Files.write/copy/move/create*、
+        PrintWriter/PrintStream）影响大于读取类；Files.read*/lines/list/walk、
+        Path.resolve/resolveSibling、ZipFile/JarFile、ClassLoader/ResourceLoader.getResource*
+        同样按路径处理。ZipInputStream 可控时另查 zip-slip（ZipEntry.getName 拼落盘路径）。
     mode: taint
     pattern-sources:
       - pattern-either:
           - pattern: (HttpServletRequest $R).getParameter(...)
           - pattern: (HttpServletRequest $R).getParameterMap()
+          - pattern: (HttpServletRequest $R).getParameterValues(...)
           - pattern: (HttpServletRequest $R).getHeader(...)
           - pattern: (HttpServletRequest $R).getQueryString()
           - pattern: (HttpServletRequest $R).getRequestURI()
+          - pattern: (HttpServletRequest $R).getPathInfo()
           - pattern: (HttpServletRequest $R).getInputStream()
           - pattern: (HttpServletRequest $R).getReader()
           - pattern: (HttpServletRequest $R).getCookies()
+          - pattern: (HttpServletRequest $R).getParts()
           - pattern: $MF.getOriginalFilename()
+          # Spring WebFlux：ServerHttpRequest / ServerWebExchange 的查询参数、表单与请求头。
+          - pattern: (ServerHttpRequest $R).getQueryParams()
+          - pattern: (ServerHttpRequest $R).getHeaders()
+          - pattern: (ServerWebExchange $E).getRequest().getQueryParams()
+          - pattern: (ServerWebExchange $E).getRequest().getHeaders()
+          - pattern: (ServerWebExchange $E).getFormData()
+          # jakarta.servlet（Spring Boot 3+）命名空间与 javax 同形。
+          - pattern: (jakarta.servlet.http.HttpServletRequest $R).getParameter(...)
+          - pattern: (jakarta.servlet.http.HttpServletRequest $R).getHeader(...)
+          - pattern: (jakarta.servlet.http.HttpServletRequest $R).getQueryString()
+          - pattern: (jakarta.servlet.http.HttpServletRequest $R).getInputStream()
+          - pattern: (jakarta.servlet.http.HttpServletRequest $R).getReader()
       # Spring 注解参数：必须用 pattern-inside 落在方法签名上再取 $V。
       # 单独写 `@RequestParam $T $V` 当 pattern 永远匹配不到参数（实测 0 命中），
-      # 这五类注解是 Spring 控制器最常见的入口，缺了它们规则只在
+      # 这些注解是 Spring 控制器最常见的入口，缺了它们规则只在
       # HttpServletRequest 直接入参时生效。
       - patterns:
           - pattern-inside: |
@@ -482,21 +878,97 @@ rules:
           - pattern-inside: |
               $RET $M(..., @RequestBody(...) $T $V, ...) { ... }
           - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @ModelAttribute(...) $T $V, ...) { ... }
+          - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @RequestPart(...) $T $V, ...) { ... }
+          - pattern: $V
     pattern-sinks:
       - patterns:
           - pattern-either:
-              - pattern: new File($SINK)
+              - pattern: new File($SINK, ...)
               - pattern: new File($DIR, $SINK)
+              - pattern: Paths.get($SINK)
               - pattern: Paths.get($SINK, ...)
               - pattern: Paths.get($DIR, $SINK, ...)
-              - pattern: new FileInputStream($SINK)
-              - pattern: new FileOutputStream($SINK)
-              - pattern: new FileReader($SINK)
-              - pattern: new FileWriter($SINK)
+              - pattern: Path.of($SINK)
+              - pattern: Path.of($SINK, ...)
+              - pattern: Path.of($DIR, $SINK, ...)
+              - pattern: new RandomAccessFile($SINK, ...)
+              - pattern: new FileInputStream($SINK, ...)
+              - pattern: new FileOutputStream($SINK, ...)
+              - pattern: new FileReader($SINK, ...)
+              - pattern: new FileWriter($SINK, ...)
+              - pattern: new PrintWriter($SINK, ...)
+              - pattern: new PrintStream($SINK, ...)
+              - pattern: new ZipFile($SINK, ...)
+              - pattern: new JarFile($SINK, ...)
               - pattern: Files.readAllBytes($SINK)
+              - pattern: Files.readAllLines($SINK)
+              - pattern: Files.readAllLines($SINK, ...)
               - pattern: Files.newInputStream($SINK)
+              - pattern: Files.newOutputStream($SINK)
+              - pattern: Files.newOutputStream($SINK, ...)
+              - pattern: Files.newBufferedReader($SINK, ...)
+              - pattern: Files.newBufferedWriter($SINK, ...)
+              - pattern: Files.delete($SINK)
+              - pattern: Files.deleteIfExists($SINK)
+              - pattern: Files.createFile($SINK, ...)
+              - pattern: Files.createDirectory($SINK, ...)
+              - pattern: Files.createDirectories($SINK, ...)
+              - pattern: Files.createSymbolicLink($SINK, ...)
+              - pattern: Files.createSymbolicLink($LINK, $SINK, ...)
               - pattern: Files.write($SINK, ...)
               - pattern: Files.copy($SINK, ...)
+              - pattern: Files.copy($SRC, $SINK, ...)
+              - pattern: Files.move($SINK, ...)
+              - pattern: Files.move($SRC, $SINK, ...)
+              - pattern: Files.readString($SINK)
+              - pattern: Files.readString($SINK, ...)
+              - pattern: Files.writeString($SINK, ...)
+              - pattern: Files.lines($SINK)
+              - pattern: Files.lines($SINK, ...)
+              - pattern: Files.list($SINK)
+              - pattern: Files.walk($SINK)
+              - pattern: Files.walk($SINK, ...)
+              - pattern: new ZipInputStream($SINK)
+              - pattern: new ZipInputStream($SINK, ...)
+          - focus-metavariable: $SINK
+      # Path.resolve / resolveSibling：按类型约束 + 名称兜底。
+      - patterns:
+          - pattern-either:
+              - pattern: (Path $P).resolve($SINK)
+              - pattern: (Path $P).resolveSibling($SINK)
+          - focus-metavariable: $SINK
+      - patterns:
+          - pattern-either:
+              - pattern: $P.resolve($SINK)
+              - pattern: $P.resolveSibling($SINK)
+          - metavariable-regex:
+              metavariable: $P
+              regex: (?i)^(?:path|p|base|root|dir|targetPath|filePath)$
+          - focus-metavariable: $SINK
+      # ClassLoader.getResourceAsStream：按类型/链式与精确名称约束。
+      - patterns:
+          - pattern-either:
+              - pattern: (ClassLoader $CL).getResourceAsStream($SINK)
+              - pattern: (Class $C).getResourceAsStream($SINK)
+              - pattern: Thread.currentThread().getContextClassLoader().getResourceAsStream($SINK)
+          - focus-metavariable: $SINK
+      - patterns:
+          - pattern: $CL.getResourceAsStream($SINK)
+          - metavariable-regex:
+              metavariable: $CL
+              regex: (?i)^(?:cl|classLoader|classloader|loader|resourceLoader)$
+          - focus-metavariable: $SINK
+      - patterns:
+          - pattern: $RL.getResource($SINK)
+          - metavariable-regex:
+              metavariable: $RL
+              regex: (?i)^(?:rl|resourceLoader|.*resourceLoader.*|.*loader)$
           - focus-metavariable: $SINK
     pattern-sanitizers:
       - pattern-either:
@@ -507,7 +979,7 @@ rules:
       taint_assume_safe_numbers: true
 
   - id: audit.java.jndi-lookup
-    languages: [java, kotlin]
+    languages: [java]
     severity: WARNING
     message: 运行时拼接的 JNDI 名称（Log4Shell 同型）
     metadata:
@@ -518,18 +990,21 @@ rules:
       audit-hint: >-
         常量名（java:comp/env/jdbc/...）是正常用法，判误报。要顺着名称的构造看来源：
         日志内容、请求头、可热更新的配置——log4j2 的 ${jndi:ldap://...} 走的就是
-        这条路径。名称完全来自用户输入时确认为 JNDI 注入。
+        这条路径；JndiTemplate.lookup 同型。名称完全来自用户输入时确认为 JNDI 注入。
     patterns:
       - pattern-either:
           - pattern: $CTX.lookup($NAME)
           - pattern: $CTX.lookupLink($NAME)
+      - metavariable-regex:
+          metavariable: $CTX
+          regex: (?i)^(?:ctx|context|ic|dc|jndi|jndiCtx|jndiContext|initCtx|initialContext|dirCtx|dirContext|.*Context|.*Ctx|.*jndi.*|jndiTemplate|.*JndiTemplate)$
       - pattern-not: $CTX.lookup("...")
       - pattern-not: $CTX.lookupLink("...")
 
   # Jackson 多态反序列化：CVE 高发区。enableDefaultTyping / activateDefaultTyping
   # 打开后，JSON 里的 @class 能指定任意类，配合 gadget 即 RCE。
   - id: audit.java.jackson-default-typing
-    languages: [java, kotlin]
+    languages: [java]
     severity: ERROR
     message: Jackson 开启了多态反序列化（autoType）
     metadata:
@@ -548,11 +1023,20 @@ rules:
           - pattern: $M.activateDefaultTyping(...)
           - pattern: $M.enableDefaultTypingAsProperty(...)
           - pattern: JsonTypeInfo.Id.CLASS
+          - pattern: JsonTypeInfo.Id.MINIMAL_CLASS
+      # 显式传入白名单型 PolymorphicTypeValidator（变量名可辨识）时按误报排除；
+      # 只认 whitelist/allowlist/white 与 safe/strict/trusted 前缀，Unsafe* / AllowAll* 仍命中。
+      - pattern-not:
+          patterns:
+            - pattern: $M.activateDefaultTyping($PTV, ...)
+            - metavariable-regex:
+                metavariable: $PTV
+                regex: '(?i)^(?!.*(?:unsafe|un_safe|notsafe|not_safe|nosafe|no_safe|nonwhitelist|non_whitelist|notwhitelist|not_whitelist|distrust|restricted|allowall|allow_all|blacklist|denylist|blocklist))(?:.*(?:whitelist|allowlist|white|safetype|safe|strict|trusted).*)$'
 
   # XMLDecoder 天生不安全：它能实例化任意类并调用 setter，等价于"反射式反序列化"。
   # 这里不做污点，因为只要出现就值得看一眼输入来源。
   - id: audit.java.xmldecoder
-    languages: [java, kotlin]
+    languages: [java]
     severity: WARNING
     message: 使用 XMLDecoder 解析外部 XML（反射式反序列化）
     metadata:
@@ -570,7 +1054,7 @@ rules:
   # SnakeYAML 默认构造器允许 !!java.net.URL 这类 tag 实例化任意类；
   # SafeConstructor 之后才安全。
   - id: audit.java.unsafe-yaml
-    languages: [java, kotlin]
+    languages: [java]
     severity: WARNING
     message: SnakeYAML 使用默认构造器（可实例化任意类）
     metadata:
@@ -579,42 +1063,70 @@ rules:
       confidence: MEDIUM
       impact: 构造的 YAML 可触发任意类加载，导致 RCE
       audit-hint: >-
-        看输入来源：解析外部 YAML 即成立。已传 SafeConstructor（或
-        Constructor 子类做了类白名单）的判误报。new Yaml() 只读自家 application.yml
-        这类不可写配置时降级为提示。
+        看输入来源：解析外部 YAML 即成立。已传 SafeConstructor（含先赋给变量再传入
+        new Yaml(sc)）的判误报。new Yaml() 只读自家 application.yml 这类不可写配置时降级为提示。
     patterns:
       - pattern: new Yaml(...)
       - pattern-not: new Yaml(new SafeConstructor(...))
-      - pattern-not: new Yaml(new Constructor(...))
+      - pattern-not: new Yaml(new SafeConstructor(...), ...)
+      # 变量形式：SafeConstructor sc = new SafeConstructor(); new Yaml(sc)。
+      - pattern-not:
+          patterns:
+            - pattern-inside: |
+                SafeConstructor $SC = new SafeConstructor(...);
+                ...
+            - pattern: new Yaml($SC, ...)
+      - pattern-not:
+          patterns:
+            - pattern-inside: |
+                $SC = new SafeConstructor(...);
+                ...
+            - pattern: new Yaml($SC, ...)
 
   - id: audit.java.template-injection-taint
-    languages: [java, kotlin]
-    severity: ERROR
+    languages: [java]
+    severity: WARNING
     message: 请求参数被当作模板源码
     metadata:
       category: security
       subcategory: ssti
-      confidence: MEDIUM
+      confidence: LOW
       impact: 模板注入可直接 RCE（Thymeleaf/Freemarker 表达式）
       audit-hint: >-
         process($SINK, ctx) 的模板名由输入决定时：先看能否 ../ 读模板文件，再看能否
-        让模板内容包含表达式（Thymeleaf 的 __${...}__ 预处理）。模板是常量、只有
-        上下文变量来自输入时判误报——那是正常用法。
+        让模板内容包含表达式（Thymeleaf 的 __${...}__ 预处理）；new Template(name, source)
+        的第二参是模板源码，可控即 SSTI。模板是常量、只有上下文变量来自输入时判误报——那是正常用法。
+        Velocity.evaluate 的模板串参数可控同样按 SSTI 确认。
     mode: taint
     pattern-sources:
       - pattern-either:
           - pattern: (HttpServletRequest $R).getParameter(...)
           - pattern: (HttpServletRequest $R).getParameterMap()
+          - pattern: (HttpServletRequest $R).getParameterValues(...)
           - pattern: (HttpServletRequest $R).getHeader(...)
           - pattern: (HttpServletRequest $R).getQueryString()
           - pattern: (HttpServletRequest $R).getRequestURI()
+          - pattern: (HttpServletRequest $R).getPathInfo()
           - pattern: (HttpServletRequest $R).getInputStream()
           - pattern: (HttpServletRequest $R).getReader()
           - pattern: (HttpServletRequest $R).getCookies()
+          - pattern: (HttpServletRequest $R).getParts()
           - pattern: $MF.getOriginalFilename()
+          # Spring WebFlux：ServerHttpRequest / ServerWebExchange 的查询参数、表单与请求头。
+          - pattern: (ServerHttpRequest $R).getQueryParams()
+          - pattern: (ServerHttpRequest $R).getHeaders()
+          - pattern: (ServerWebExchange $E).getRequest().getQueryParams()
+          - pattern: (ServerWebExchange $E).getRequest().getHeaders()
+          - pattern: (ServerWebExchange $E).getFormData()
+          # jakarta.servlet（Spring Boot 3+）命名空间与 javax 同形。
+          - pattern: (jakarta.servlet.http.HttpServletRequest $R).getParameter(...)
+          - pattern: (jakarta.servlet.http.HttpServletRequest $R).getHeader(...)
+          - pattern: (jakarta.servlet.http.HttpServletRequest $R).getQueryString()
+          - pattern: (jakarta.servlet.http.HttpServletRequest $R).getInputStream()
+          - pattern: (jakarta.servlet.http.HttpServletRequest $R).getReader()
       # Spring 注解参数：必须用 pattern-inside 落在方法签名上再取 $V。
       # 单独写 `@RequestParam $T $V` 当 pattern 永远匹配不到参数（实测 0 命中），
-      # 这五类注解是 Spring 控制器最常见的入口，缺了它们规则只在
+      # 这些注解是 Spring 控制器最常见的入口，缺了它们规则只在
       # HttpServletRequest 直接入参时生效。
       - patterns:
           - pattern-inside: |
@@ -636,45 +1148,89 @@ rules:
           - pattern-inside: |
               $RET $M(..., @RequestBody(...) $T $V, ...) { ... }
           - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @ModelAttribute(...) $T $V, ...) { ... }
+          - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @RequestPart(...) $T $V, ...) { ... }
+          - pattern: $V
     pattern-sinks:
       - patterns:
+          - pattern: (TemplateEngine $TE).process($SINK, ...)
+          - focus-metavariable: $SINK
+      - patterns:
+          - pattern: $TE.process($SINK, ...)
+          - metavariable-regex:
+              metavariable: $TE
+              regex: (?i)^(?:templateEngine|templateEngineImpl|springTemplateEngine|freemarker|thymeleaf|velocity|velocityEngine|.*TemplateEngine.*)$
+          - focus-metavariable: $SINK
+      - patterns:
           - pattern-either:
-              - pattern: $TE.process($SINK, ...)
-              - pattern: new Template($SINK, ...)
+              - pattern: new Template($NAME, $SINK, ...)
+              - pattern: new Template($NAME, new StringReader($SINK), ...)
               - pattern: $CFG.getTemplate($SINK, ...)
+          - focus-metavariable: $SINK
+      - patterns:
+          - pattern-either:
+              - pattern: Velocity.evaluate($CTX, $OUT, $TAG, $SINK)
+              - pattern: Velocity.evaluate($CTX, $OUT, $TAG, $SINK, ...)
+          - focus-metavariable: $SINK
+      - patterns:
+          - pattern: $VE.evaluate($CTX, $OUT, $TAG, $SINK, ...)
+          - metavariable-regex:
+              metavariable: $VE
+              regex: (?i)^(?:ve|.*velocityEngine.*)$
           - focus-metavariable: $SINK
     options:
       taint_assume_safe_numbers: true
 
   - id: audit.java.ldap-injection-taint
-    languages: [java, kotlin]
+    languages: [java]
     severity: WARNING
     message: 请求参数拼进 LDAP 过滤器
     metadata:
       category: security
       subcategory: injection
-      confidence: MEDIUM
+      confidence: LOW
       impact: 绕过登录校验、枚举目录数据
       audit-hint: >-
-        只看过滤器参数（search 的第二个参数）：LDAP 转义应使用
-        LdapEncoder.filterEncode / Spring 的 LdapUtils；输入直接拼 (uid= + 输入 + )
-        时成立，能构造 *)(uid=* 绕过。DN 可控（search 的第一个参数）是另一类问题，
-        同样值得登记。
+        本规则重点看过滤器参数（search 的第二个参数）：LDAP 转义应使用
+        LdapEncoder.filterEncode 或 LdapName 转义；输入直接拼 (uid= + 输入 + )
+        时成立，能构造 *)(uid=* 绕过。LdapTemplate.search 的第一个参数也单独分支
+        （filter/base 可控时同样看）；普通 DirContext 的 DN 可控属于另一类问题，
+        需单独人工确认。
     mode: taint
     pattern-sources:
       - pattern-either:
           - pattern: (HttpServletRequest $R).getParameter(...)
           - pattern: (HttpServletRequest $R).getParameterMap()
+          - pattern: (HttpServletRequest $R).getParameterValues(...)
           - pattern: (HttpServletRequest $R).getHeader(...)
           - pattern: (HttpServletRequest $R).getQueryString()
           - pattern: (HttpServletRequest $R).getRequestURI()
+          - pattern: (HttpServletRequest $R).getPathInfo()
           - pattern: (HttpServletRequest $R).getInputStream()
           - pattern: (HttpServletRequest $R).getReader()
           - pattern: (HttpServletRequest $R).getCookies()
+          - pattern: (HttpServletRequest $R).getParts()
           - pattern: $MF.getOriginalFilename()
+          # Spring WebFlux：ServerHttpRequest / ServerWebExchange 的查询参数、表单与请求头。
+          - pattern: (ServerHttpRequest $R).getQueryParams()
+          - pattern: (ServerHttpRequest $R).getHeaders()
+          - pattern: (ServerWebExchange $E).getRequest().getQueryParams()
+          - pattern: (ServerWebExchange $E).getRequest().getHeaders()
+          - pattern: (ServerWebExchange $E).getFormData()
+          # jakarta.servlet（Spring Boot 3+）命名空间与 javax 同形。
+          - pattern: (jakarta.servlet.http.HttpServletRequest $R).getParameter(...)
+          - pattern: (jakarta.servlet.http.HttpServletRequest $R).getHeader(...)
+          - pattern: (jakarta.servlet.http.HttpServletRequest $R).getQueryString()
+          - pattern: (jakarta.servlet.http.HttpServletRequest $R).getInputStream()
+          - pattern: (jakarta.servlet.http.HttpServletRequest $R).getReader()
       # Spring 注解参数：必须用 pattern-inside 落在方法签名上再取 $V。
       # 单独写 `@RequestParam $T $V` 当 pattern 永远匹配不到参数（实测 0 命中），
-      # 这五类注解是 Spring 控制器最常见的入口，缺了它们规则只在
+      # 这些注解是 Spring 控制器最常见的入口，缺了它们规则只在
       # HttpServletRequest 直接入参时生效。
       - patterns:
           - pattern-inside: |
@@ -696,19 +1252,37 @@ rules:
           - pattern-inside: |
               $RET $M(..., @RequestBody(...) $T $V, ...) { ... }
           - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @ModelAttribute(...) $T $V, ...) { ... }
+          - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @RequestPart(...) $T $V, ...) { ... }
+          - pattern: $V
     pattern-sinks:
       - patterns:
           - pattern: $CTX.search($BASE, $SINK, ...)
+          - metavariable-regex:
+              metavariable: $CTX
+              regex: (?i)^(?:ctx|context|dirCtx|dirContext|ldapCtx|ldapContext|searchCtx|.*Context|.*Ctx|.*ldap.*|ldapTemplate|.*LdapTemplate)$
+          - focus-metavariable: $SINK
+      # LdapTemplate 常把过滤条件作为第一个参数（如 search(filter, controls)），
+      # 或把 base 放在第一个参数；这里对第一个参数也单独做一条分支。
+      - patterns:
+          - pattern: $LT.search($SINK, ...)
+          - metavariable-regex:
+              metavariable: $LT
+              regex: (?i)^(?:lt|.*ldap.*|ldapTemplate|.*LdapTemplate)$
           - focus-metavariable: $SINK
     pattern-sanitizers:
       - pattern-either:
           - pattern: LdapEncoder.filterEncode(...)
-          - pattern: LdapUtils.convertLdapException(...)
     options:
       taint_assume_safe_numbers: true
 
   - id: audit.java.open-redirect-taint
-    languages: [java, kotlin]
+    languages: [java]
     severity: WARNING
     message: 请求参数直接作为跳转目标
     metadata:
@@ -719,22 +1293,38 @@ rules:
       audit-hint: >-
         看目标是否被限制为同站相对路径：Spring 的 RedirectView 默认会展开相对路径，
         sendRedirect 不会；校验了以 / 开头且拒绝 //evil.com、或过域名白名单时判误报。
-        只拼 query（/login?next=固定）不算。
+        只拼 query（/login?next=固定）不算。ResponseEntity.location/created/seeOther、
+        HttpHeaders.setLocation/set(LOCATION, ...) 与 RedirectView.setUrl 同型。
     mode: taint
     pattern-sources:
       - pattern-either:
           - pattern: (HttpServletRequest $R).getParameter(...)
           - pattern: (HttpServletRequest $R).getParameterMap()
+          - pattern: (HttpServletRequest $R).getParameterValues(...)
           - pattern: (HttpServletRequest $R).getHeader(...)
           - pattern: (HttpServletRequest $R).getQueryString()
           - pattern: (HttpServletRequest $R).getRequestURI()
+          - pattern: (HttpServletRequest $R).getPathInfo()
           - pattern: (HttpServletRequest $R).getInputStream()
           - pattern: (HttpServletRequest $R).getReader()
           - pattern: (HttpServletRequest $R).getCookies()
+          - pattern: (HttpServletRequest $R).getParts()
           - pattern: $MF.getOriginalFilename()
+          # Spring WebFlux：ServerHttpRequest / ServerWebExchange 的查询参数、表单与请求头。
+          - pattern: (ServerHttpRequest $R).getQueryParams()
+          - pattern: (ServerHttpRequest $R).getHeaders()
+          - pattern: (ServerWebExchange $E).getRequest().getQueryParams()
+          - pattern: (ServerWebExchange $E).getRequest().getHeaders()
+          - pattern: (ServerWebExchange $E).getFormData()
+          # jakarta.servlet（Spring Boot 3+）命名空间与 javax 同形。
+          - pattern: (jakarta.servlet.http.HttpServletRequest $R).getParameter(...)
+          - pattern: (jakarta.servlet.http.HttpServletRequest $R).getHeader(...)
+          - pattern: (jakarta.servlet.http.HttpServletRequest $R).getQueryString()
+          - pattern: (jakarta.servlet.http.HttpServletRequest $R).getInputStream()
+          - pattern: (jakarta.servlet.http.HttpServletRequest $R).getReader()
       # Spring 注解参数：必须用 pattern-inside 落在方法签名上再取 $V。
       # 单独写 `@RequestParam $T $V` 当 pattern 永远匹配不到参数（实测 0 命中），
-      # 这五类注解是 Spring 控制器最常见的入口，缺了它们规则只在
+      # 这些注解是 Spring 控制器最常见的入口，缺了它们规则只在
       # HttpServletRequest 直接入参时生效。
       - patterns:
           - pattern-inside: |
@@ -756,11 +1346,49 @@ rules:
           - pattern-inside: |
               $RET $M(..., @RequestBody(...) $T $V, ...) { ... }
           - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @ModelAttribute(...) $T $V, ...) { ... }
+          - pattern: $V
+      - patterns:
+          - pattern-inside: |
+              $RET $M(..., @RequestPart(...) $T $V, ...) { ... }
+          - pattern: $V
     pattern-sinks:
       - patterns:
           - pattern-either:
               - pattern: $RESP.sendRedirect($SINK, ...)
               - pattern: $RESP.setHeader("Location", $SINK)
+              - pattern: new RedirectView($SINK)
+              - pattern: new RedirectView($SINK, ...)
+              - pattern: '"redirect:" + $SINK'
+              - pattern: ResponseEntity.location($SINK, ...)
+              - pattern: ResponseEntity.created($SINK, ...)
+              - pattern: ResponseEntity.seeOther($SINK, ...)
+              - pattern: ResponseEntity.temporaryRedirect($SINK, ...)
+              - pattern: ResponseEntity.permanentRedirect($SINK, ...)
+              - pattern: $B.addHeader("Location", $SINK)
+              - pattern: $H.set(HttpHeaders.LOCATION, $SINK)
+              - pattern: $H.set("Location", $SINK)
+              - pattern: $H.add(HttpHeaders.LOCATION, $SINK)
+          - focus-metavariable: $SINK
+      # HttpHeaders.setLocation / RedirectView.setUrl：按类型 + 名称约束。
+      - patterns:
+          - pattern-either:
+              - pattern: (HttpHeaders $H).setLocation($SINK)
+              - pattern: (RedirectView $RV).setUrl($SINK)
+          - focus-metavariable: $SINK
+      - patterns:
+          - pattern: $H.setLocation($SINK)
+          - metavariable-regex:
+              metavariable: $H
+              regex: (?i)^(?:h|headers|httpHeaders|responseHeaders)$
+          - focus-metavariable: $SINK
+      - patterns:
+          - pattern: $RV.setUrl($SINK)
+          - metavariable-regex:
+              metavariable: $RV
+              regex: (?i)^(?:rv|redirectView|redirect)$
           - focus-metavariable: $SINK
     options:
       taint_assume_safe_numbers: true
@@ -784,13 +1412,10 @@ rules:
         看拼接内容里有没有输入。
     paths:
       include:
-        - "*Mapper.xml"
-        - "*mapper.xml"
-        - "*Dao.xml"
-        - "*dao.xml"
+        - "*.xml"
       exclude:
-        - "*/target/*"
-        - "*/build/*"
+        - "**/target/**"
+        - "**/build/**"
     patterns:
       # 限定在 <mapper> 块内：--test 会忽略 paths，且真实仓库里也只想认映射文件
       # 的 SQL 文本，不想把普通 XML 里的 ${}（如 pom 属性）算进来。
@@ -799,9 +1424,14 @@ rules:
           ...
           </mapper>
       - pattern-regex: '\$\{[^}]+\}'
+      # MyBatis-Plus 的 ew.sqlSegment / ew.customSqlSegment 是代码生成的已知安全片段。
+      - pattern-not-regex: '\$\{\s*ew\.(?:sqlSegment|customSqlSegment)\s*\}'
+      # XML 注释里的 ${} 不参与 SQL 拼接（含多行注释）。
+      - pattern-not-inside: |
+          <!-- ... -->
 
   - id: audit.java.mybatis-dollar-annotation
-    languages: [java, kotlin]
+    languages: [java]
     severity: WARNING
     message: MyBatis 注解 SQL 用 ${} 直接拼接参数
     metadata:
@@ -816,11 +1446,14 @@ rules:
     paths:
       include:
         - "*.java"
-        - "*.kt"
     patterns:
       - pattern-either:
           - pattern: "@Select(...)"
           - pattern: "@Update(...)"
           - pattern: "@Insert(...)"
           - pattern: "@Delete(...)"
+          - pattern: "@org.apache.ibatis.annotations.Select(...)"
+          - pattern: "@org.apache.ibatis.annotations.Update(...)"
+          - pattern: "@org.apache.ibatis.annotations.Insert(...)"
+          - pattern: "@org.apache.ibatis.annotations.Delete(...)"
       - pattern-regex: '\$\{[^}]+\}'

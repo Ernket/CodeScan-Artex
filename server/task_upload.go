@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"os"
 	"path"
@@ -139,7 +140,7 @@ func (s *Server) uploadTaskSource(w http.ResponseWriter, r *http.Request) {
 	}
 
 	sourceDir := filepath.Join(dir, "source")
-	stats, err := extractZipArchive(zipPath, sourceDir)
+	stats, err := extractZipArchiveCtx(r.Context(), zipPath, sourceDir)
 	if err != nil {
 		cleanup()
 		writeErr(w, 400, "解压失败: "+err.Error())
@@ -392,10 +393,17 @@ type extractOptions struct {
 }
 
 // extractZipArchive unpacks src into dest with the upload path's defaults.
+// Callers that have a request/job context should use extractZipArchiveCtx.
 func extractZipArchive(src, dest string) (zipStats, error) {
+	return extractZipArchiveCtx(context.Background(), src, dest)
+}
+
+// extractZipArchiveCtx is extractZipArchive with cancellation tied to ctx.
+func extractZipArchiveCtx(ctx context.Context, src, dest string) (zipStats, error) {
 	return extractZipArchiveOpts(src, dest, extractOptions{
 		MaxBytes: maxExtractBytes,
 		MaxFiles: maxExtractFiles,
+		Context:  ctx,
 	})
 }
 
@@ -438,10 +446,10 @@ func extractZipArchiveOpts(src, dest string, opt extractOptions) (zipStats, erro
 	}
 	cleanupRaw := func() { _ = os.RemoveAll(raw) }
 
-	for i, f := range zr.File {
-		if i%200 == 0 && ctx.Err() != nil {
+	for _, f := range zr.File {
+		if err := ctx.Err(); err != nil {
 			cleanupRaw()
-			return stats, ctx.Err()
+			return stats, err
 		}
 		rel, ok := safeZipPath(f.Name)
 		if !ok || rel == "" {
@@ -467,9 +475,22 @@ func extractZipArchiveOpts(src, dest string, opt extractOptions) (zipStats, erro
 			cleanupRaw()
 			return stats, err
 		}
-		if !unlimitedBytes && stats.Bytes+int64(f.UncompressedSize64) > maxBytes {
-			cleanupRaw()
-			return stats, fmt.Errorf("%w（%d MiB）", errTooLargeExtract, maxBytes>>20)
+		// Compare in uint64 space: UncompressedSize64 comes straight from the
+		// archive header and can be >= 2^63. Converting it to int64 (or adding
+		// it to stats.Bytes) overflows to a negative number and silently
+		// bypasses the limit.
+		remaining := int64(0)
+		if unlimitedBytes {
+			if f.UncompressedSize64 > math.MaxInt64 {
+				cleanupRaw()
+				return stats, fmt.Errorf("%w：条目声明大小非法", errTooLargeExtract)
+			}
+		} else {
+			remaining = maxBytes - stats.Bytes
+			if remaining < 0 || f.UncompressedSize64 > uint64(remaining) {
+				cleanupRaw()
+				return stats, fmt.Errorf("%w（%d MiB）", errTooLargeExtract, maxBytes>>20)
+			}
 		}
 		rc, err := f.Open()
 		if err != nil {
@@ -482,16 +503,30 @@ func extractZipArchiveOpts(src, dest string, opt extractOptions) (zipStats, erro
 			cleanupRaw()
 			return stats, err
 		}
-		n, err := io.Copy(out, io.LimitReader(rc, maxBytes))
+		n, err := copyZipEntry(ctx, out, rc, remaining, !unlimitedBytes)
 		_ = rc.Close()
 		closeErr := out.Close()
 		if err != nil {
 			cleanupRaw()
+			if errors.Is(err, errTooLargeExtract) {
+				return stats, fmt.Errorf("%w（%d MiB）", errTooLargeExtract, maxBytes>>20)
+			}
 			return stats, err
 		}
 		if closeErr != nil {
 			cleanupRaw()
 			return stats, closeErr
+		}
+		// Re-check the cumulative size after the copy: the declared size is
+		// attacker-controlled, so the actual bytes written must also fit.
+		if unlimitedBytes {
+			if n < 0 || n > math.MaxInt64-stats.Bytes {
+				cleanupRaw()
+				return stats, fmt.Errorf("%w：累计大小溢出", errTooLargeExtract)
+			}
+		} else if n > remaining || stats.Bytes > maxBytes-n {
+			cleanupRaw()
+			return stats, fmt.Errorf("%w（%d MiB）", errTooLargeExtract, maxBytes>>20)
 		}
 		stats.Files++
 		stats.Bytes += n
@@ -522,6 +557,52 @@ func extractZipArchiveOpts(src, dest string, opt extractOptions) (zipStats, erro
 
 	stats.Entries = topLevelEntries(dest)
 	return stats, nil
+}
+
+// ctxReader makes a single large entry's copy cancellable: io.Copy/io.CopyN
+// only see the context error between chunks instead of running to completion.
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
+}
+
+// copyZipEntry streams one archive entry into out. When limited, it reads at
+// most remaining+1 bytes: reaching that count proves the entry exceeds the
+// budget. Stopping earlier returns io.EOF from CopyN, which is the normal
+// completion path and lets zip's checksumReader verify the declared size/CRC
+// at EOF. When unlimited, it copies the whole entry.
+func copyZipEntry(ctx context.Context, out io.Writer, rc io.Reader, remaining int64, limited bool) (int64, error) {
+	src := ctxReader{ctx: ctx, r: rc}
+	if !limited {
+		return io.Copy(out, src)
+	}
+	if remaining < 0 {
+		return 0, errTooLargeExtract
+	}
+	// remaining+1 probes for "one byte over budget"; guard against int64
+	// overflow when remaining is MaxInt64.
+	limit := remaining
+	if limit < math.MaxInt64 {
+		limit++
+	}
+	n, err := io.CopyN(out, src, limit)
+	if errors.Is(err, io.EOF) && n <= remaining {
+		err = nil
+	}
+	if err != nil {
+		return n, err
+	}
+	if n > remaining {
+		return n, errTooLargeExtract
+	}
+	return n, nil
 }
 
 // safeZipPath normalises a zip entry name and reports whether it stays inside the

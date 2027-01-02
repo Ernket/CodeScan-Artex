@@ -26,7 +26,7 @@ import (
 // version is the build version, injected at release time via
 // -ldflags "-X main.version=<tag>". Defaults to the current release so a plain
 // `go build` produces a binary that selfupdate can still compare against.
-var version = "0.4.6"
+var version = "0.4.7"
 
 const banner = `
  ___   ___   _        _    _   _  ___    ___  _____
@@ -160,6 +160,13 @@ func run() int {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = httpSrv.Shutdown(shutdownCtx)
+	// Cancel in-flight semgrep scans and wait for their CLI processes to exit so no
+	// orphan scanner survives the server process.
+	scanCtx, cancelScans := context.WithTimeout(context.Background(), 10*time.Second)
+	if err := srv.CancelAllSemgrepScans(scanCtx); err != nil {
+		log.Printf("[semgrep] 等待扫描进程退出超时: %v", err)
+	}
+	cancelScans()
 	return code
 }
 

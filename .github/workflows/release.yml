@@ -20,6 +20,17 @@ jobs:
           go-version: "1.26"
           cache: true
       - run: go build ./...
+      # 不依赖 PostgreSQL 的 Go 单元测试：规则解析/写盘/生命周期、索引、配置与 Agent 提示词。
+      # db / server 的集成测试需要真实 PostgreSQL，不在 release CI 里跑。
+      - name: Run Go unit tests
+        run: go test -short -count=1 ./semgrep ./srcindex ./config ./agent
+      # 不依赖 PostgreSQL 的离线用例：Semgrep 生命周期/配置/API、线索处置与导出、报告与 DB 纯逻辑。
+      # 需要真实 PostgreSQL 的 server/db 集成测试不在 release CI 里跑。
+      - name: Run offline Semgrep, report and DB tests
+        run: |
+          go test -short -count=1 ./server -run "TestSemgrep|TestTaskLeads|TestRescan|TestLaunchSemgrep|TestRunSemgrep|TestEnsureSemgrep|TestRecordSemgrep|TestNormalizeSemgrep|TestValidateSemgrep|TestPatchIndexSkipped|TestWaitTaskQuiescent|TestCancelAllSemgrep|TestNewSemgrep|TestNotifyLeads|TestContentDisposition|TestRFC5987|TestAsciiFilenameFallback|TestReseedPromptsSemgrepLeadsMigration|TestBaselineSourceLeadsPath|TestFindingDTOIncludesSourceFields|TestRecordFindingToDTOIncludesSourceFields" -skip "TestZipSkipsOnlyPacketsWhenBodiesNotLoaded"
+          go test -short -count=1 ./report
+          go test -short -count=1 ./db -run "Dedupe|Finding|Lead|Archive|SanitizeSemgrep"
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -33,6 +44,15 @@ jobs:
           SEMGREP_SETTINGS_FILE: ${{ runner.temp }}/settings.yml
         # audit-*.{py,ts,java,php,go} 带注释断言：命中行必须有对应 id，清洗过的那行不许命中。
         run: semgrep --test --config semgrep/rules semgrep/rules
+      # 实时集成测试：integration_test.go 中的 5 个用例只在显式提供 SEMGREP_BIN 时运行
+      # （未设置时自动 skip，因此上面的单元测试步骤不会触发它们）。
+      - name: Run semgrep integration tests
+        env:
+          SEMGREP_BIN: semgrep
+          SEMGREP_SETTINGS_FILE: ${{ runner.temp }}/settings.yml
+        run: >-
+          go test -count=1 ./semgrep -run
+          '^TestRun(AgainstFixture|SurvivesStdlibShadowInSource|AcceptsRelativeSrcRoot|IgnoresNosemgrepComment|ScansHiddenEnv)$'
 
   # ② 前端静态导出（一次），产物给交叉编译各平台复用
   frontend:

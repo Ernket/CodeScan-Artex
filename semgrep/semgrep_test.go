@@ -1,16 +1,33 @@
 package semgrep
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
 )
+
+// validTestRuleYAML is a minimal rule file accepted by InspectRulesDir's structural
+// validation (id + subcategory/confidence/audit-hint metadata).
+const validTestRuleYAML = `rules:
+  - id: audit.test.one
+    languages: [generic]
+    severity: ERROR
+    message: test rule
+    metadata:
+      category: security
+      subcategory: test
+      confidence: HIGH
+      audit-hint: test hint
+    pattern: $X
+`
 
 const sampleJSON = `{
   "results": [
@@ -129,7 +146,7 @@ func TestPatchIndexIsIdempotent(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, IndexFile), []byte(orig), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	res := &Result{Total: 3, Files: 9, RulesHash: "abc123", Version: "1.189.0",
+	res := &Result{Total: 3, Files: 9, RulesHash: "abc123", Version: "1.157.0",
 		BySeverity: map[string]int{SeverityError: 1, SeverityWarning: 2},
 		Leads:      []Lead{{Severity: SeverityError, RuleID: "r", RelPath: "a", Line: 1}}}
 
@@ -217,8 +234,8 @@ func TestInspectRulesDirValidatesAndHashes(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	writeRule("custom.yml", "rules:\n  - id: audit.custom.one\n")
-	writeRule("python/extra.yaml", "rules:\n  - id: audit.custom.two\n")
+	writeRule("custom.yml", validTestRuleYAML)
+	writeRule("python/extra.yaml", strings.ReplaceAll(validTestRuleYAML, "audit.test.one", "audit.custom.two"))
 	writeRule("notes.md", "# ignored\n")
 
 	abs, hash1, err := InspectRulesDir(dir)
@@ -253,7 +270,7 @@ func TestInspectRulesDirValidatesAndHashes(t *testing.T) {
 		t.Fatalf("非规则文件变化不应改变 hash: %q vs %q (%v)", hashIgnored, hash1, err)
 	}
 	// 修改既有规则 -> hash 变化（下一次扫描自动使用新内容）。
-	writeRule("custom.yml", "rules:\n  - id: audit.custom.one\n    severity: ERROR\n")
+	writeRule("custom.yml", strings.Replace(validTestRuleYAML, "message: test rule", "message: changed", 1))
 	_, hash2, err := InspectRulesDir(dir)
 	if err != nil {
 		t.Fatalf("修改后仍应有效: %v", err)
@@ -262,7 +279,7 @@ func TestInspectRulesDirValidatesAndHashes(t *testing.T) {
 		t.Fatal("修改规则内容后 hash 未变化")
 	}
 	// 新增 .yaml -> hash 变化。
-	writeRule("extra.yaml", "rules:\n  - id: audit.custom.three\n")
+	writeRule("extra.yaml", strings.ReplaceAll(validTestRuleYAML, "audit.test.one", "audit.custom.three"))
 	_, hash3, err := InspectRulesDir(dir)
 	if err != nil {
 		t.Fatalf("新增规则后仍应有效: %v", err)
@@ -358,6 +375,13 @@ func TestChildEnvOverridesInheritedMetrics(t *testing.T) {
 	t.Setenv("SEMGREP_SETTINGS_FILE", "/inherited/settings.yml")
 	t.Setenv("PYTHONHOME", "/host/python")
 	t.Setenv("PYTHONPATH", "/host/site-packages")
+	t.Setenv("PYTHONNOUSERSITE", "0")
+	t.Setenv("ARTEX_PG_DSN", "postgres://secret")
+	t.Setenv("ARTEX_SEMGREP_BIN", "/secret/semgrep")
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-secret")
+	t.Setenv("OPENAI_API_KEY", "sk-secret")
+	t.Setenv("SEMGREP_CUSTOM_SECRET", "leak")
+	t.Setenv("SOME_HOST_SECRET", "leak")
 
 	env := childEnv("/our/settings.yml")
 	seen := map[string]string{}
@@ -377,16 +401,33 @@ func TestChildEnvOverridesInheritedMetrics(t *testing.T) {
 	}
 	// 宿主机上的 Python 变量必须整个消失：用户自装的 semgrep 也可能是 Python 脚本，
 	// PYTHONHOME/PYTHONPATH 会被继承进扫描进程。
-	if v, ok := seen["PYTHONHOME"]; ok {
-		t.Fatalf("PYTHONHOME 未被清除：%q", v)
+	for _, k := range []string{"PYTHONHOME", "PYTHONPATH"} {
+		if v, ok := seen[k]; ok {
+			t.Fatalf("%s 未被清除：%q", k, v)
+		}
 	}
-	if v, ok := seen["PYTHONPATH"]; ok {
-		t.Fatalf("PYTHONPATH 未被清除：%q", v)
+	// 最小白名单：ARTEX_*、SEMGREP_*、LLM key 等宿主机秘密不得进入子进程。
+	for _, k := range []string{"ARTEX_PG_DSN", "ARTEX_SEMGREP_BIN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "SEMGREP_CUSTOM_SECRET", "SOME_HOST_SECRET"} {
+		if v, ok := seen[k]; ok {
+			t.Fatalf("敏感环境变量 %s 泄漏进子进程：%q", k, v)
+		}
 	}
 	// PYTHONSAFEPATH 相反：必须被强制为 1。它把 cwd（=被审计源码根）挡在 sys.path 之外，
 	// 否则仓库里的 json.py 会顶替标准库并在扫描进程里执行（semgrep 通常以 Python 脚本运行）。
 	if v := seen["PYTHONSAFEPATH"]; v != "1" {
 		t.Fatalf("PYTHONSAFEPATH = %q, want 1", v)
+	}
+	if v := seen["PYTHONUTF8"]; v != "1" {
+		t.Fatalf("PYTHONUTF8 = %q, want 1", v)
+	}
+	if v := seen["PYTHONNOUSERSITE"]; v != "1" {
+		t.Fatalf("PYTHONNOUSERSITE = %q, want 1", v)
+	}
+	// 运行必需项仍应继承（PATH 必然存在）。
+	if _, ok := seen["PATH"]; !ok {
+		if _, okPath := seen["Path"]; !okPath {
+			t.Fatal("PATH 未被保留，子进程无法解析命令/运行")
+		}
 	}
 }
 
@@ -531,7 +572,8 @@ func TestScanSurfaceWarnings(t *testing.T) {
 		t.Fatalf(".semgrepignore 未被告警: %v", got)
 	}
 
-	// .gitignore 只有在 .git 存在时才影响扫描（semgrep 那时只扫 git 跟踪的文件）。
+	// .git 单独存在（目录或 worktree/submodule 的 .git 文件）就会让 semgrep 只扫
+	// git 跟踪的文件；不再要求同时存在 .gitignore。
 	if err := os.WriteFile(filepath.Join(root, ".gitignore"), []byte("*\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -542,8 +584,16 @@ func TestScanSurfaceWarnings(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := scanSurfaceWarnings(root)
-	if len(got) != 2 {
-		t.Fatalf(".git + .gitignore 未被告警: %v", got)
+	if len(got) != 2 || !strings.Contains(got[1], ".git") {
+		t.Fatalf(".git 存在即应告警: %v", got)
+	}
+	// .git 是普通文件（git worktree / submodule）也要告警。
+	root2 := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root2, ".git"), []byte("gitdir: ../x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got2 := scanSurfaceWarnings(root2); len(got2) != 1 || !strings.Contains(got2[0], ".git") {
+		t.Fatalf(".git 文件也应告警: %v", got2)
 	}
 	// 证据树只读：探测不得删除或改写任何文件。
 	if _, err := os.Stat(filepath.Join(root, ".semgrepignore")); err != nil {
@@ -639,7 +689,7 @@ func TestHiddenEnvTargets(t *testing.T) {
 	mk("node_modules/pkg/.env")
 	mk("src/app.py")
 
-	got := hiddenEnvTargets(root)
+	got, warnings := hiddenEnvTargets(context.Background(), root, Defaults().MaxTargetBytes)
 	var rel []string
 	for _, p := range got {
 		r, err := filepath.Rel(root, p)
@@ -651,5 +701,401 @@ func TestHiddenEnvTargets(t *testing.T) {
 	want := []string{".env", ".env.production", "backend/.env.local"}
 	if strings.Join(rel, ",") != strings.Join(want, ",") {
 		t.Fatalf("hiddenEnvTargets = %v, want %v", rel, want)
+	}
+	// node_modules exists in this fixture and is a default-excluded dir, so the walk
+	// must report that the surface was narrowed.
+	if len(warnings) == 0 || !strings.Contains(strings.Join(warnings, " "), "node_modules") {
+		t.Fatalf("默认排除目录未产生告警: %v", warnings)
+	}
+	// 已取消的 ctx 应立即停止遍历，不再返回目标。
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if got, _ := hiddenEnvTargets(canceled, root, Defaults().MaxTargetBytes); len(got) != 0 {
+		t.Fatalf("取消后的遍历仍返回了目标: %v", got)
+	}
+}
+
+// TestPatchIndexConcurrentWriters: concurrent patchBlock calls must never lose the
+// original INDEX.md content or leave a torn/duplicated block, and no fixed-name temp
+// file may be left behind.
+func TestPatchIndexConcurrentWriters(t *testing.T) {
+	dir := t.TempDir()
+	orig := "# 源码索引\n\n原有内容，不能被吞。\n"
+	if err := os.WriteFile(filepath.Join(dir, IndexFile), []byte(orig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	const writers = 16
+	var wg sync.WaitGroup
+	errCh := make(chan error, writers)
+	for i := 0; i < writers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			if i%2 == 0 {
+				res := &Result{Total: i, Files: 1, RulesHash: "h", Version: "v",
+					BySeverity: map[string]int{SeverityError: i}, ScannedAt: time.Now()}
+				if err := PatchIndexMD(dir, res); err != nil {
+					errCh <- err
+				}
+				return
+			}
+			if err := PatchIndexMDFailed(dir, "失败原因"); err != nil {
+				errCh <- err
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent patch failed: %v", err)
+	}
+	doc := string(mustRead(t, filepath.Join(dir, IndexFile)))
+	if !strings.Contains(doc, "原有内容，不能被吞") {
+		t.Fatal("original INDEX.md content was destroyed by concurrent patch")
+	}
+	if n := strings.Count(doc, IndexMarkStart); n != 1 {
+		t.Fatalf("start marker appears %d times, want 1\n%s", n, doc)
+	}
+	if n := strings.Count(doc, IndexMarkEnd); n != 1 {
+		t.Fatalf("end marker appears %d times, want 1\n%s", n, doc)
+	}
+	if !strings.HasPrefix(doc, orig) {
+		t.Fatalf("original prefix was altered:\n%s", doc)
+	}
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range ents {
+		if strings.HasPrefix(e.Name(), ".semgrep-") || e.Name() == IndexFile+".semgrep.tmp" {
+			t.Fatalf("temp file left behind: %s", e.Name())
+		}
+	}
+}
+
+// TestHasIndexBlock checks the marker parser used by the task-start reuse decision.
+func TestHasIndexBlock(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, IndexFile)
+	cases := []struct {
+		name string
+		doc  string
+		want bool
+	}{
+		{"missing file", "", false},
+		{"no block", "# 索引\n\n正文\n", false},
+		{"start only", "# 索引\n" + IndexMarkStart + "\n内容\n", false},
+		{"end before start", IndexMarkEnd + "\n" + IndexMarkStart + "\n", false},
+		{"complete", "# 索引\n" + IndexMarkStart + "\n块\n" + IndexMarkEnd + "\n", true},
+	}
+	for _, c := range cases {
+		if c.name == "missing file" {
+			if HasIndexBlock(p) {
+				t.Fatal("missing file reported as having block")
+			}
+			continue
+		}
+		if err := os.WriteFile(p, []byte(c.doc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got := HasIndexBlock(p); got != c.want {
+			t.Errorf("%s: HasIndexBlock=%v want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// TestWriteLeadsIfExistsNeverRecreatesTarget: a scan that finishes after the task was
+// deleted/archived must fail with ErrTargetGone instead of resurrecting the task
+// directory or sourceref/. If the task directory still exists but sourceref/ was not
+// created yet, the write must succeed by creating sourceref/index inside it.
+func TestWriteLeadsIfExistsNeverRecreatesTarget(t *testing.T) {
+	base := t.TempDir()
+	missingTask := filepath.Join(base, "task-gone")
+	outDir := filepath.Join(missingTask, "sourceref")
+	if _, err := WriteLeadsIfExists(outDir, &Result{Total: 1}); !errors.Is(err, ErrTargetGone) {
+		t.Fatalf("missing task dir: err=%v want ErrTargetGone", err)
+	}
+	if _, err := os.Stat(missingTask); !os.IsNotExist(err) {
+		t.Fatalf("WriteLeadsIfExists recreated task dir %s", missingTask)
+	}
+	if _, err := os.Stat(outDir); !os.IsNotExist(err) {
+		t.Fatalf("WriteLeadsIfExists recreated %s", outDir)
+	}
+
+	// Task dir exists, sourceref/ missing: create sourceref/index and write.
+	taskDir := filepath.Join(base, "task-alive")
+	if err := os.MkdirAll(taskDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	createdOutDir := filepath.Join(taskDir, "sourceref")
+	p, err := WriteLeadsIfExists(createdOutDir, &Result{Leads: []Lead{{Severity: SeverityError, RuleID: "r", RelPath: "a", Line: 1}}})
+	if err != nil {
+		t.Fatalf("existing task dir with missing sourceref: %v", err)
+	}
+	if _, err := os.Stat(p); err != nil {
+		t.Fatalf("leads.txt not written when sourceref was created: %v", err)
+	}
+
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p, err = WriteLeadsIfExists(outDir, &Result{Leads: []Lead{{Severity: SeverityError, RuleID: "r", RelPath: "a", Line: 1}}})
+	if err != nil {
+		t.Fatalf("existing target: %v", err)
+	}
+	if _, err := os.Stat(p); err != nil {
+		t.Fatalf("leads.txt not written: %v", err)
+	}
+}
+
+// TestParseSanitizesTSVAndRejectsDotDotPaths: every column that reaches leads.txt must
+// be free of TSV-breaking control characters, and relative paths must never escape the
+// source root via `..` segments.
+func TestParseSanitizesTSVAndRejectsDotDotPaths(t *testing.T) {
+	root := t.TempDir()
+	raw := `{
+  "results": [
+    {"check_id":"rule\twith\nnewline\u0000null","path":"src/a\tb.java",
+     "start":{"line":5},
+     "extra":{"message":"msg\twith\nlines","severity":"warning",
+       "metadata":{"subcategory":"sink\tX","confidence":"high\n","audit-hint":"hint\r\nmore"}}},
+    {"check_id":"rule.dotdot","path":"../outside.java","start":{"line":1},
+     "extra":{"severity":"ERROR","metadata":{}}},
+    {"check_id":"rule.dotdot2","path":"a/../../outside.java","start":{"line":1},
+     "extra":{"severity":"ERROR","metadata":{}}},
+    {"check_id":"rule.ok","path":"src/ok.java","start":{"line":2},
+     "extra":{"severity":"INFO","metadata":{}}}
+  ],
+  "paths": {"scanned": ["src/ok.java"], "skipped": ["vendor/a.js", "secret/.env"]}
+}`
+	res, err := parse(root, []byte(raw))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if res.Total != 2 || len(res.Leads) != 2 {
+		t.Fatalf("total=%d leads=%d, want 2/2 (leads: %+v)", res.Total, len(res.Leads), res.Leads)
+	}
+	for _, l := range res.Leads {
+		for _, field := range []string{l.Severity, l.RuleID, l.RelPath, l.Sink, l.Confidence, l.Message, l.Hint} {
+			if strings.ContainsAny(field, "\t\r\n\x00") {
+				t.Fatalf("lead field still carries control chars: %q (%+v)", field, l)
+			}
+		}
+	}
+	// The sanitized warning lead (sorted after INFO? WARNING before INFO) is second.
+	var warn Lead
+	for _, l := range res.Leads {
+		if l.RuleID == "rule with newline null" {
+			warn = l
+		}
+	}
+	if warn.RuleID == "" {
+		t.Fatalf("sanitized lead missing: %+v", res.Leads)
+	}
+	if warn.RelPath != "src/a b.java" || warn.Sink != "sink X" || warn.Confidence != "HIGH" ||
+		warn.Message != "msg with lines" || warn.Hint != "hint more" {
+		t.Fatalf("sanitized fields wrong: %+v", warn)
+	}
+	if len(res.Warnings) == 0 || !strings.Contains(res.Warnings[0], "跳过") {
+		t.Fatalf("paths.skipped should become a coverage warning: %v", res.Warnings)
+	}
+}
+
+func TestWriteLeadsSanitizesAllColumns(t *testing.T) {
+	dir := t.TempDir()
+	res := &Result{Leads: []Lead{{
+		Severity: "ERROR\t", RuleID: "r\t1\n", RelPath: "a\tb\r\nc.php", Line: 3,
+		Sink: "s\tink", Confidence: "HI\tGH", Message: "m\nsg\x00x", Hint: "h\tr\ni",
+	}}}
+	p, err := WriteLeads(dir, res)
+	if err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	body, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := strings.TrimSuffix(string(body), "\n")
+	if strings.ContainsAny(line, "\r\x00") {
+		t.Fatalf("control chars survived into leads.txt: %q", line)
+	}
+	if strings.Count(line, "\t") != 6 {
+		t.Fatalf("want 6 column separators, got %d: %q", strings.Count(line, "\t"), line)
+	}
+	if strings.Contains(line, "\n") {
+		t.Fatalf("record was torn across lines: %q", line)
+	}
+	got, err := ReadLeads(dir)
+	if err != nil || len(got) != 1 {
+		t.Fatalf("read back: %d leads, %v", len(got), err)
+	}
+	if got[0].Severity != "ERROR" || got[0].RuleID != "r 1" || got[0].RelPath != "a b  c.php" ||
+		got[0].Line != 3 || got[0].Sink != "s ink" || got[0].Confidence != "HI GH" ||
+		got[0].Message != "m sg x" || got[0].Hint != "h r i" {
+		t.Fatalf("roundtrip fields wrong: %+v", got[0])
+	}
+}
+
+func TestSortLeadsUsesConfidence(t *testing.T) {
+	leads := []Lead{
+		{Severity: SeverityWarning, Confidence: "LOW", RelPath: "a.java", Line: 1, RuleID: "low"},
+		{Severity: SeverityWarning, Confidence: "HIGH", RelPath: "z.java", Line: 9, RuleID: "high"},
+		{Severity: SeverityWarning, Confidence: "", RelPath: "a.java", Line: 1, RuleID: "unknown"},
+		{Severity: SeverityWarning, Confidence: "MEDIUM", RelPath: "m.java", Line: 2, RuleID: "medium"},
+		{Severity: SeverityError, Confidence: "LOW", RelPath: "z.java", Line: 1, RuleID: "err-low"},
+	}
+	sortLeads(leads)
+	want := []string{"err-low", "high", "medium", "low", "unknown"}
+	for i, id := range want {
+		if leads[i].RuleID != id {
+			t.Fatalf("position %d = %q, want %q (all: %+v)", i, leads[i].RuleID, id, leads)
+		}
+	}
+}
+
+func TestPrepareRulesRepairsCorruptCache(t *testing.T) {
+	cache := t.TempDir()
+	dir, hash, err := PrepareRules(cache)
+	if err != nil {
+		t.Fatalf("PrepareRules: %v", err)
+	}
+	ents, err := os.ReadDir(dir)
+	if err != nil || len(ents) == 0 {
+		t.Fatalf("read rules dir: %v (%d entries)", err, len(ents))
+	}
+	victim := filepath.Join(dir, ents[0].Name())
+	orig, err := os.ReadFile(victim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Corrupt one cached rule file: the cache must be rebuilt, not reused.
+	if err := os.WriteFile(victim, []byte("corrupted: true\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dir2, hash2, err := PrepareRules(cache)
+	if err != nil {
+		t.Fatalf("PrepareRules after corruption: %v", err)
+	}
+	if dir2 != dir || hash2 != hash {
+		t.Fatalf("dir/hash changed: %q/%q vs %q/%q", dir2, hash2, dir, hash)
+	}
+	repaired, err := os.ReadFile(victim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(repaired) != string(orig) {
+		t.Fatal("corrupt cache file was not re-extracted")
+	}
+	// Missing rule file must also be restored.
+	if err := os.Remove(victim); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := PrepareRules(cache); err != nil {
+		t.Fatalf("PrepareRules after deletion: %v", err)
+	}
+	ents2, err := os.ReadDir(dir)
+	if err != nil || len(ents2) != len(ents) {
+		t.Fatalf("cache file count after repair = %d, want %d (%v)", len(ents2), len(ents), err)
+	}
+}
+
+func TestInspectRulesDirRejectsOversizedFile(t *testing.T) {
+	dir := t.TempDir()
+	big := make([]byte, maxRuleFileBytes+1)
+	for i := range big {
+		big[i] = 'a'
+	}
+	if err := os.WriteFile(filepath.Join(dir, "huge.yml"), big, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := InspectRulesDir(dir); err == nil || !strings.Contains(err.Error(), "过大") {
+		t.Fatalf("oversized rule file should be rejected, got %v", err)
+	}
+}
+
+func TestPatchIndexMDSkippedReplacesSuccessBlock(t *testing.T) {
+	dir := t.TempDir()
+	orig := "# 源码索引\n\n原有内容，不能被吞。\n"
+	if err := os.WriteFile(filepath.Join(dir, IndexFile), []byte(orig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ok := &Result{Total: 37, Files: 120, RulesHash: "abc123", Version: "1.157.0",
+		BySeverity: map[string]int{SeverityError: 2}, ScannedAt: time.Now()}
+	if err := PatchIndexMD(dir, ok); err != nil {
+		t.Fatalf("patch ok: %v", err)
+	}
+	if err := PatchIndexMDSkipped(dir, "扫描器不可用（本次未扫描，旧线索可能已过期）"); err != nil {
+		t.Fatalf("patch skipped: %v", err)
+	}
+	doc := string(mustRead(t, filepath.Join(dir, IndexFile)))
+	if !strings.Contains(doc, "原有内容，不能被吞") {
+		t.Fatal("原有 INDEX.md 内容被破坏")
+	}
+	if n := strings.Count(doc, IndexMarkStart); n != 1 {
+		t.Fatalf("块出现 %d 次，want 1", n)
+	}
+	if strings.Contains(doc, "命中：共 37 条") {
+		t.Fatalf("未扫描后仍保留成功计数（Agent 会把它当本次结果）:\n%s", doc)
+	}
+	if !strings.Contains(doc, "本次未扫描/不可用") || !strings.Contains(doc, "可能已过期") {
+		t.Fatalf("未扫描块文案不对:\n%s", doc)
+	}
+}
+
+func TestRenderBlockHasGrepOutputModeAndTruncationWarning(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, IndexFile), []byte("# 源码索引\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res := &Result{Total: 10, Files: 3, BySeverity: map[string]int{SeverityError: 10},
+		Leads:     []Lead{{Severity: SeverityError, RuleID: "r", RelPath: "a", Line: 1}},
+		Truncated: true, ScannedAt: time.Now()}
+	if err := PatchIndexMD(dir, res); err != nil {
+		t.Fatalf("patch: %v", err)
+	}
+	doc := string(mustRead(t, filepath.Join(dir, IndexFile)))
+	if !strings.Contains(doc, `output_mode="content"`) {
+		t.Fatalf("Grep 指引缺少 output_mode=\"content\":\n%s", doc)
+	}
+	if !strings.Contains(doc, "⚠️") || !strings.Contains(doc, "清单不全") {
+		t.Fatalf("截断告警缺失:\n%s", doc)
+	}
+}
+
+// TestResolveBinaryBareNameDoesNotFallBackToCwd: a bare command name is resolved ONLY
+// through PATH. A file with the same name in the working directory must not silently
+// become the configured engine.
+func TestResolveBinaryBareNameDoesNotFallBackToCwd(t *testing.T) {
+	name := "semgrep-bare-cwd-test"
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, name), []byte("fake"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+	t.Setenv("PATH", t.TempDir())
+	if got := ResolveBinary(name); got != name {
+		t.Fatalf("ResolveBinary(%q) = %q, want unchanged", name, got)
+	}
+	if _, err := ResolveRunner(name); !errors.Is(err, ErrNotAvailable) {
+		t.Fatalf("bare name missing from PATH must be unavailable even if present in cwd, got %v", err)
+	}
+}
+
+func TestResolveRunnerRequiresExecutableBitOnUnix(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows has no execute-bit mode; regular-file check is covered elsewhere")
+	}
+	p := filepath.Join(t.TempDir(), "semgrep")
+	if err := os.WriteFile(p, []byte("#!/bin/sh\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ResolveRunner(p); !errors.Is(err, ErrNotAvailable) {
+		t.Fatalf("non-executable file must be rejected on Unix, got %v", err)
+	}
+	if err := os.Chmod(p, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ResolveRunner(p); err != nil {
+		t.Fatalf("executable file should resolve: %v", err)
 	}
 }

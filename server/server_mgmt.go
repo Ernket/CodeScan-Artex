@@ -212,13 +212,21 @@ func writeCommittedTaskDelete(w http.ResponseWriter, result DeleteTaskResult, er
 }
 
 func (s *Server) waitTaskQuiescent(ctx context.Context, taskID string) error {
+	// Cancel any in-flight semgrep scan first and wait for its process to exit: the CLI
+	// holds the source tree open (Windows rename fails) and a late WriteLeads would
+	// recreate the task directory after deletion/archival on Unix.
+	s.cancelSemgrepScan(taskID)
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		s.chatMu.Lock()
 		chatBusy := s.chatBusy[taskID]
 		s.chatMu.Unlock()
-		if s.engine.inflightCount(taskID) == 0 && !chatBusy {
+		scanBusy := s.semgrepScanActive(taskID)
+		if scanBusy {
+			s.cancelSemgrepScan(taskID)
+		}
+		if s.engine.inflightCount(taskID) == 0 && !chatBusy && !scanBusy {
 			return nil
 		}
 		select {

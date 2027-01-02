@@ -91,6 +91,8 @@ type findingHTML struct {
 	SeverityName string
 	Title        string
 	VulnClass    string
+	SourceRuleID string
+	SourceLead   string
 	Status       string
 	StatusKey    string
 	Task         string
@@ -210,6 +212,8 @@ func buildFindingHTML(f *db.DBFinding) findingHTML {
 		SeverityName: meta.label,
 		Title:        findingTitle(f),
 		VulnClass:    f.VulnClass,
+		SourceRuleID: strings.TrimSpace(f.SourceRuleID),
+		SourceLead:   strings.TrimSpace(f.SourceLead),
 		Status:       nz(statusHTML[status], status),
 		StatusKey:    status,
 		Task:         strings.TrimSpace(f.TaskDescription),
@@ -517,6 +521,8 @@ footer{margin:18px 0 24px;padding-top:12px;border-top:1px solid var(--line);colo
 
     <dl class="facts">
       {{if .VulnClass}}<div><dt>类别</dt><dd>{{.VulnClass}}</dd></div>{{end}}
+      {{if .SourceRuleID}}<div><dt>来源规则</dt><dd>{{.SourceRuleID}}</dd></div>{{end}}
+      {{if .SourceLead}}<div><dt>来源线索</dt><dd>{{.SourceLead}}</dd></div>{{end}}
       {{if .Task}}<div><dt>所属任务</dt><dd>{{.Task}}</dd></div>{{end}}
       <div><dt>发现时间</dt><dd>{{.CreatedAt}}</dd></div>
     </dl>

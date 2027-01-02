@@ -277,10 +277,109 @@ func Index(srcRoot, outDir string, opt Options) (*Stats, error) {
 	if err := writeLines(filepath.Join(idxDir, "sinks.txt"), w.sinks); err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(filepath.Join(outDir, IndexFile), []byte(renderIndexMD(st)), 0o644); err != nil {
+	indexPath := filepath.Join(outDir, IndexFile)
+	md := renderIndexMD(st)
+	// INDEX.md is shared: srcindex owns the map, semgrep appends a delimited leads
+	// block. A rebuild must carry that block forward, otherwise the block vanishes
+	// while leads.txt stays on disk — the agent then never learns the leads exist.
+	if old, rerr := os.ReadFile(indexPath); rerr == nil {
+		md = preserveSemgrepBlock(md, string(old))
+	}
+	if err := writeFileAtomic(indexPath, []byte(md), 0o644); err != nil {
 		return nil, err
 	}
 	return st, nil
+}
+
+// Markers of the block owned by package semgrep (kept in sync with
+// semgrep.IndexMarkStart / IndexMarkEnd; duplicated so srcindex stays independent).
+const (
+	semgrepBlockStart = "<!-- semgrep-leads:start -->"
+	semgrepBlockEnd   = "<!-- semgrep-leads:end -->"
+)
+
+// preserveSemgrepBlock appends the existing semgrep block (if any) to a freshly
+// rendered INDEX.md. Missing/malformed markers are ignored rather than copied.
+func preserveSemgrepBlock(doc, oldDoc string) string {
+	i := strings.Index(oldDoc, semgrepBlockStart)
+	if i < 0 {
+		return doc
+	}
+	j := strings.Index(oldDoc[i+len(semgrepBlockStart):], semgrepBlockEnd)
+	if j < 0 {
+		return doc
+	}
+	block := oldDoc[i : i+len(semgrepBlockStart)+j+len(semgrepBlockEnd)]
+	if !strings.HasSuffix(block, "\n") {
+		block += "\n"
+	}
+	base := strings.TrimRight(doc, "\n")
+	if base != "" {
+		base += "\n\n"
+	}
+	return base + block
+}
+
+// renameRetryAttempts / renameRetryDelay bound the retry loop around os.Rename.
+//
+// On Windows, replacing INDEX.md while a concurrent reader (agent or API) holds it
+// open fails with "Access is denied" / a sharing violation. A short retry usually
+// succeeds once the read closes, instead of failing the whole index rebuild. Mirrors
+// semgrep/write.go's renameWithRetry (kept local so srcindex stays independent).
+const (
+	renameRetryAttempts = 5
+	renameRetryDelay    = 20 * time.Millisecond
+)
+
+func renameWithRetry(oldpath, newpath string) error {
+	return renameWithRetryUsing(os.Rename, oldpath, newpath, renameRetryAttempts, renameRetryDelay)
+}
+
+func renameWithRetryUsing(rename func(string, string) error, oldpath, newpath string, attempts int, delay time.Duration) error {
+	if attempts <= 0 {
+		attempts = 1
+	}
+	var err error
+	for i := 0; i < attempts; i++ {
+		if err = rename(oldpath, newpath); err == nil {
+			return nil
+		}
+		if i < attempts-1 && delay > 0 {
+			time.Sleep(delay)
+		}
+	}
+	return err
+}
+
+// writeFileAtomic writes p via a same-directory temp file plus rename, so a concurrent
+// reader (agent or API) never sees a truncated INDEX.md.
+func writeFileAtomic(p string, data []byte, mode os.FileMode) error {
+	tmp, err := os.CreateTemp(filepath.Dir(p), ".index-*")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(name)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(name)
+		return err
+	}
+	if err := os.Chmod(name, mode); err != nil {
+		_ = os.Remove(name)
+		return err
+	}
+	if err := renameWithRetry(name, p); err != nil {
+		_ = os.Remove(name)
+		return err
+	}
+	return nil
 }
 
 // mergeExternal appends rows the built-in scanner did not already see, deduplicated by

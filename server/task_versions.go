@@ -195,6 +195,8 @@ func (s *Server) listTaskVersions(w http.ResponseWriter, r *http.Request) {
 // and a full source archive. It extracts into the version's own directory,
 // computes a stable tree digest, then registers the row. Any failure removes the
 // partial version directory; the original task source is never touched.
+// It deliberately does NOT run a static scan on the uploaded version: source_leads
+// only describes the task baseline; version-fix reviews must Read/Grep target source.
 func (s *Server) uploadTaskVersion(w http.ResponseWriter, r *http.Request) {
 	t, u, ok := s.taskForVersionRequest(w, r, true)
 	if !ok {
@@ -369,7 +371,10 @@ func (s *Server) uploadTaskVersion(w http.ResponseWriter, r *http.Request) {
 	success = true
 	v.SourceAvailable = true
 	log.Printf("[task-version] 任务 #%d 新增版本 %s（%s）：%d 个文件 / %.1f MB / %s", taskID, v.Label, v.ID, v.FileCount, float64(v.SizeBytes)/(1<<20), shortDigest(v.Digest))
-	writeJSON(w, 201, map[string]any{"version": v})
+	writeJSON(w, 201, map[string]any{
+		"version": v,
+		"note":    "上传版本不会自动运行静态扫描；静态扫描线索（source_leads）只覆盖任务基线版本，不适用于目标版本，版本核验时请直接 Read/Grep 目标版本源码。",
+	})
 }
 
 // deleteTaskVersion detaches a candidate version's own directory before the

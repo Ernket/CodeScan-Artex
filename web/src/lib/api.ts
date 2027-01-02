@@ -140,6 +140,56 @@ function getToken(): string | null {
   return localStorage.getItem("artex_token");
 }
 
+// decodeLegacyFilename recovers a UTF-8 filename that an older backend wrote
+// raw into `filename="..."`. fetch decodes header bytes as Latin-1, so a raw
+// UTF-8 name arrives as mojibake; re-encode those code units as bytes and try
+// strict UTF-8 decoding, falling back to the original string on failure.
+function decodeLegacyFilename(raw: string): string {
+  if (!raw) return raw;
+  for (let i = 0; i < raw.length; i++) {
+    if (raw.charCodeAt(i) > 0xff) return raw; // already a proper Unicode string
+  }
+  try {
+    const bytes = Uint8Array.from(raw, (c) => c.charCodeAt(0));
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    return raw;
+  }
+}
+
+// filenameFromDisposition extracts the download filename from a
+// Content-Disposition header. RFC 5987 `filename*` wins over `filename`; the
+// legacy quoted/unquoted `filename` form is decoded leniently for old servers.
+export function filenameFromDisposition(disp: string | null): string | undefined {
+  if (!disp) return undefined;
+
+  const star = disp.match(/filename\*\s*=\s*([^']*)'[^']*'([^;]+)/i);
+  if (star) {
+    const charset = star[1].trim().toLowerCase();
+    if (charset === "" || charset === "utf-8" || charset === "utf8") {
+      let value = star[2].trim();
+      const quoted =
+        value.length >= 2 &&
+        ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'")));
+      if (quoted) value = value.slice(1, -1);
+      try {
+        const decoded = decodeURIComponent(value);
+        if (decoded) return decoded;
+      } catch {
+        // Malformed percent-encoding: fall through to filename=.
+      }
+    }
+  }
+
+  const plain = disp.match(/(?:^|;)\s*filename\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^;]*))/i);
+  if (plain) {
+    const raw = plain[1] !== undefined ? plain[1].replace(/\\(.)/g, "$1") : plain[2].trim();
+    const decoded = decodeLegacyFilename(raw.trim());
+    if (decoded) return decoded;
+  }
+  return undefined;
+}
+
 export async function http<T>(path: string, init?: RequestInit): Promise<T> {
   if (MOCK) return mockHandle<T>(init?.method ?? "GET", path, init?.body ?? null);
   const token = getToken();
@@ -752,6 +802,7 @@ export const api = {
   },
   workspaceDownload: async (path: string) => {
     let blob: Blob;
+    let filename = path.split("/").pop() || "download";
     if (MOCK) {
       blob = new Blob([`（demo）${path} 的下载内容示例。`], { type: "text/plain" });
     } else {
@@ -760,12 +811,13 @@ export const api = {
         headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
       });
       if (!r.ok) throw new Error(`下载失败: ${r.status}`);
+      filename = filenameFromDisposition(r.headers.get("Content-Disposition")) ?? filename;
       blob = await r.blob();
     }
     const objUrl = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = objUrl;
-    a.download = path.split("/").pop() || "download";
+    a.download = filename;
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -894,10 +946,16 @@ export const api = {
     });
     if (!r.ok) throw new Error(`export: ${r.status}`);
     const blob = await r.blob();
-    // 文件名优先取后端 Content-Disposition,取不到则用默认名。
-    const disp = r.headers.get("Content-Disposition") ?? "";
-    const m = disp.match(/filename="?([^"]+)"?/);
-    const filename = m?.[1] ?? `findings-export`;
+    // 文件名优先取后端 Content-Disposition,取不到则用带扩展名的默认名。
+    const extByFormat: Record<typeof opts.format, string> = {
+      "md-single": "md",
+      "md-zip": "zip",
+      csv: "csv",
+      json: "json",
+      html: "html",
+    };
+    const filename =
+      filenameFromDisposition(r.headers.get("Content-Disposition")) ?? `findings-export.${extByFormat[opts.format]}`;
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
@@ -974,8 +1032,11 @@ export const api = {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `evidence-${bindingId}-${side}.bin`;
+    a.download =
+      filenameFromDisposition(response.headers.get("Content-Disposition")) ?? `evidence-${bindingId}-${side}.bin`;
+    document.body.appendChild(a);
     a.click();
+    a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   },
   // 原始报文：head + 空行 + 正文，可直接复制粘贴到 Repeater/curl 复测。
@@ -1002,8 +1063,11 @@ export const api = {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `finding-${id}-${side}.http`;
+    a.download =
+      filenameFromDisposition(response.headers.get("Content-Disposition")) ?? `finding-${id}-${side}.http`;
+    document.body.appendChild(a);
     a.click();
+    a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   },
   // 推演复测报文（模型依据源码生成，非抓包证据）：读 / 人工修订 / 清除。
@@ -1036,7 +1100,9 @@ export const api = {
     const a = document.createElement("a");
     a.href = url;
     a.download = `finding-${id}-${side}.llm.http`;
+    document.body.appendChild(a);
     a.click();
+    a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   },
   // 漏洞链路:该漏洞节点回溯到任务初始节点的子图(节点 + 关系)。

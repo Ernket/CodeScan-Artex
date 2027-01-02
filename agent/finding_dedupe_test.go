@@ -99,17 +99,74 @@ func TestReportFindingKeepsDistinctDefects(t *testing.T) {
 	}
 }
 
-// TestFindingDedupeKeyIgnoresCaseAndWhitespace: 类别大小写、证据空白差异不应绕过幂等。
+// TestFindingDedupeKeyIgnoresCaseAndWhitespace: 类别大小写、证据空白差异不应绕过幂等；
+// 证据里能解析出 path:line 时使用任务内位置键（不再因换措辞而重复）。
 func TestFindingDedupeKeyIgnoresCaseAndWhitespace(t *testing.T) {
-	a := findingDedupeKey("SQL注入", "src/Dao.java:12")
-	b := findingDedupeKey("  sql注入 ", "src/Dao.java:12\n")
+	a := findingDedupeKey("SQL注入", "src/Dao.java:12", "", "")
+	b := findingDedupeKey("  sql注入 ", "src/Dao.java:12\n", "", "")
 	if a != b {
 		t.Fatalf("规范化后应同键: %q vs %q", a, b)
 	}
-	if a == findingDedupeKey("SQL注入", "src/Dao.java:13") {
-		t.Fatal("证据不同不应同键")
+	if a != "loc:src/Dao.java:12:sql注入" {
+		t.Fatalf("应使用位置键，实际 %q", a)
 	}
-	if len(a) != 16 {
-		t.Fatalf("键长应为 16，实际 %d", len(a))
+	if a == findingDedupeKey("SQL注入", "src/Dao.java:13", "", "") {
+		t.Fatal("证据不同位置不应同键")
+	}
+	// 同一位置换措辞、换证据文本仍是同一处缺陷（位置键不依赖证据措辞）。
+	c := findingDedupeKey("SQL注入", "见 src/Dao.java:12，拼接 SQL 字符串", "", "")
+	if c != a {
+		t.Fatalf("同一位置换措辞应同键: %q vs %q", a, c)
+	}
+	// source/ 前缀与 ./ 归一化后仍是同一位置。
+	d := findingDedupeKey("SQL注入", "source/src/Dao.java:12", "", "")
+	if d != a {
+		t.Fatalf("路径归一化后应同键: %q vs %q", a, d)
+	}
+	// 没有位置时退回文本哈希（16 位十六进制）。
+	fallback := findingDedupeKey("SQL注入", "没有坐标的说明文本", "", "")
+	if len(fallback) != 16 {
+		t.Fatalf("兜底文本键长应为 16，实际 %d (%q)", len(fallback), fallback)
+	}
+	if fallback != findingDedupeKey("  sql注入 ", "没有坐标的说明文本\n", "", "") {
+		t.Fatal("兜底文本键应忽略大小写与空白")
+	}
+}
+
+// TestFindingDedupeKeyUsesSourceLead: 有位置（source_lead 或 evidence 中的
+// path:line）时统一用 loc:<path>:<line>:<vulnclass>；rule_id 不进入键，所以同一
+// 位置填/不填 source_lead 都命中同一条记录。
+func TestFindingDedupeKeyUsesSourceLead(t *testing.T) {
+	lead := "audit.java.sql-concat-taint@src/main/java/com/x/UserController.java:88"
+	a := findingDedupeKey("SQL注入", "第一次证据文本", lead, "")
+	b := findingDedupeKey("SQL注入", "完全不同的证据措辞", lead, "")
+	if a != b {
+		t.Fatalf("同一位置同一类别应同键: %q vs %q", a, b)
+	}
+	if a != "loc:src/main/java/com/x/UserController.java:88:sql注入" {
+		t.Fatalf("位置键应为 loc:<path>:<line>:<vulnclass>，实际 %q", a)
+	}
+	// rule_id 不进键：同位置换规则/只给 evidence 都命中同一键。
+	sameLocOtherRule := findingDedupeKey("SQL注入", "第一次证据文本", "audit.java.command-taint@src/main/java/com/x/UserController.java:88", "")
+	if sameLocOtherRule != a {
+		t.Fatalf("rule_id 不应影响去重键: %q vs %q", sameLocOtherRule, a)
+	}
+	withEvidenceOnly := findingDedupeKey("SQL注入", "src/main/java/com/x/UserController.java:88 片段", "", "audit.java.sql-concat-taint")
+	if withEvidenceOnly != a {
+		t.Fatalf("不填 source_lead 只给证据位置应与填 lead 同键: %q vs %q", withEvidenceOnly, a)
+	}
+	// 不同类别即使同一位置也是不同缺陷。
+	otherClass := findingDedupeKey("命令注入", "第一次证据文本", lead, "")
+	if otherClass == a {
+		t.Fatalf("不同 vulnclass 不应同键: %q", otherClass)
+	}
+	other := findingDedupeKey("SQL注入", "第一次证据文本", "audit.java.sql-concat-taint@src/main/java/com/x/UserController.java:89", "")
+	if other == a {
+		t.Fatal("不同行不应同键")
+	}
+	// source_lead 只有 path:line（无 rule）时仍用 vulnclass。
+	bare := findingDedupeKey("SQL注入", "", "src/main/java/com/x/UserController.java:88", "")
+	if bare != a {
+		t.Fatalf("无 rule 的 lead 应与带 rule 同键，实际 %q", bare)
 	}
 }

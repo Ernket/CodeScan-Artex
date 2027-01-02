@@ -17,9 +17,11 @@ rules:
       impact: 远程命令执行
       audit-hint: >-
         只看 shell 语义：shell=True（以及 os.system / getoutput 这类自带 shell 的接口）
-        才有元字符注入；shell=False 且命令为列表时，只有程序名本身可控才成立。
-        参数已过 shlex.quote / int() / 白名单枚举的判误报。eval/exec 的入参可控即成立，
-        不要因为"看起来是内部表达式"放过。
+        才有元字符注入；shell=False 且命令为列表并非天然安全——出现解释器
+        sh/bash -c、cmd /c、powershell -Command 时仍是完整命令注入。
+        int()/float()/白名单枚举可判误报；shlex.quote 只对 shell=True 的整条命令字符串
+        有效，不能保护程序名或 argv 列表，也不防选项注入，不能仅凭它判误报。
+        eval/exec 入参可控即成立，不要因为"看起来是内部表达式"放过。
     mode: taint
     pattern-sources:
       - pattern-either:
@@ -28,37 +30,58 @@ rules:
           - pattern: request.args.get(...)
           - pattern: request.args.getlist(...)
           - pattern: request.args[...]
+          - pattern: request.form
           - pattern: request.form.get(...)
           - pattern: request.form.getlist(...)
           - pattern: request.form[...]
+          - pattern: request.json
+          - pattern: request.json.get(...)
           - pattern: request.json[...]
           - pattern: request.get_json(...)
+          - pattern: request.values
           - pattern: request.values.get(...)
+          - pattern: request.values[...]
+          - pattern: request.headers
           - pattern: request.headers.get(...)
           - pattern: request.headers[...]
+          - pattern: request.cookies
           - pattern: request.cookies.get(...)
           - pattern: request.cookies[...]
+          - pattern: request.files
           - pattern: request.files.get(...)
+          - pattern: request.files.getlist(...)
           - pattern: request.files[...]
           - pattern: request.FILES.get(...)
+          - pattern: request.FILES.getlist(...)
           - pattern: request.FILES[...]
+          - pattern: request.GET
           - pattern: request.GET.get(...)
+          - pattern: request.GET.getlist(...)
           - pattern: request.GET[...]
+          - pattern: request.POST
           - pattern: request.POST.get(...)
+          - pattern: request.POST.getlist(...)
           - pattern: request.POST[...]
+          - pattern: request.META
+          - pattern: request.META.get(...)
           - pattern: request.META[...]
+          - pattern: request.COOKIES
+          - pattern: request.COOKIES.get(...)
+          - pattern: request.COOKIES[...]
           - pattern: request.body
           - pattern: request.data
           - pattern: request.data.get(...)
           - pattern: request.data[...]
+          - pattern: request.get_data()
+          - pattern: request.get_data(...)
+          - pattern: request.stream
+          - pattern: request.query_params
           - pattern: request.query_params.get(...)
           - pattern: request.query_params[...]
     pattern-sinks:
       - pattern-either:
           - pattern: os.system(...)
           - pattern: os.popen(...)
-          - pattern: os.execv(...)
-          - pattern: os.execvp(...)
           - pattern: subprocess.run(..., shell=True, ...)
           - pattern: subprocess.Popen(..., shell=True, ...)
           - pattern: subprocess.call(..., shell=True, ...)
@@ -69,9 +92,67 @@ rules:
           - pattern: subprocess.getstatusoutput(...)
           - pattern: eval(...)
           - pattern: exec(...)
+      # 程序名（第一个参数）可控：exec*/spawn*/pty.spawn 即使 shell=False 也成立。
+      - patterns:
+          - pattern-either:
+              - pattern: os.execv($SINK, ...)
+              - pattern: os.execvp($SINK, ...)
+              - pattern: os.execve($SINK, ...)
+              - pattern: os.execvpe($SINK, ...)
+              - pattern: os.execl($SINK, ...)
+              - pattern: os.execlp($SINK, ...)
+              - pattern: os.execle($SINK, ...)
+              - pattern: os.execlpe($SINK, ...)
+              - pattern: os.posix_spawn($SINK, ...)
+              - pattern: os.posix_spawnp($SINK, ...)
+              - pattern: pty.spawn($SINK, ...)
+          - focus-metavariable: $SINK
+      # os.spawn*(mode, path, ...)：程序名是第二个参数。
+      - patterns:
+          - pattern-either:
+              - pattern: os.spawnl($MODE, $SINK, ...)
+              - pattern: os.spawnlp($MODE, $SINK, ...)
+              - pattern: os.spawnle($MODE, $SINK, ...)
+              - pattern: os.spawnlpe($MODE, $SINK, ...)
+              - pattern: os.spawnv($MODE, $SINK, ...)
+              - pattern: os.spawnvp($MODE, $SINK, ...)
+              - pattern: os.spawnve($MODE, $SINK, ...)
+              - pattern: os.spawnvpe($MODE, $SINK, ...)
+          - focus-metavariable: $SINK
+      # asyncio 的 shell 接口固定走 shell；exec 接口的第一个参数是程序名。
+      - patterns:
+          - pattern-either:
+              - pattern: asyncio.create_subprocess_shell($SINK, ...)
+              - pattern: asyncio.create_subprocess_exec($SINK, ...)
+          - focus-metavariable: $SINK
+      # shell=False 的列表形式并非天然安全：解释器 -c / cmd /c / powershell -Command
+      # 之后仍是完整命令文本。
+      - patterns:
+          - pattern-either:
+              - pattern: subprocess.$F(["sh", "-c", $SINK], ...)
+              - pattern: subprocess.$F(["sh", "-lc", $SINK], ...)
+              - pattern: subprocess.$F(["bash", "-c", $SINK], ...)
+              - pattern: subprocess.$F(["bash", "-lc", $SINK], ...)
+              - pattern: subprocess.$F(["/bin/sh", "-c", $SINK], ...)
+              - pattern: subprocess.$F(["/bin/bash", "-c", $SINK], ...)
+              - pattern: subprocess.$F(["/usr/bin/bash", "-c", $SINK], ...)
+              - pattern: subprocess.$F(["cmd", "/c", $SINK], ...)
+              - pattern: subprocess.$F(["cmd.exe", "/c", $SINK], ...)
+              - pattern: subprocess.$F(["powershell", "-Command", $SINK], ...)
+              - pattern: subprocess.$F(["powershell.exe", "-Command", $SINK], ...)
+          - metavariable-regex:
+              metavariable: $F
+              regex: ^(run|Popen|call|check_call|check_output)$
+          - focus-metavariable: $SINK
+      # 列表第一个元素是程序名：程序名本身可控时也成立。
+      - patterns:
+          - pattern: subprocess.$F([$SINK, ...], ...)
+          - metavariable-regex:
+              metavariable: $F
+              regex: ^(run|Popen|call|check_call|check_output)$
+          - focus-metavariable: $SINK
     pattern-sanitizers:
       - pattern-either:
-          - pattern: shlex.quote(...)
           - pattern: int(...)
           - pattern: float(...)
           - pattern: uuid.UUID(...)
@@ -91,10 +172,11 @@ rules:
       confidence: MEDIUM
       impact: pickle/yaml gadget 可直接 RCE
       audit-hint: >-
-        pickle / dill / marshal / jsonpickle 只要输入可控就成立（没有安全的 loader）。
-        yaml.load 例外：Loader 为 SafeLoader / yaml.safe_load 是安全的，判误报；
-        yaml.unsafe_load 与不传 Loader 的 yaml.load 一律成立。torch.load 在加载
-        不可信权重时同样是 pickle 通道。
+        pickle/dill/marshal/joblib/jsonpickle/pandas.read_pickle 输入可控即成立（无安全 loader）。
+        yaml.safe_load 及 SafeLoader/BaseLoader/CSafeLoader/CBaseLoader（含位置参数与导入裸名）判误报；
+        yaml.load/full_load/load_all/unsafe_load/unsafe_load_all 默认不限制对象构造，一律成立，
+        别名 as 导入的安全 Loader 需人工确认。numpy.load 仅 allow_pickle=True 成立。
+        torch.load 仅显式 weights_only=False 或 PyTorch<2.6 成立，weights_only=True 判误报。
     mode: taint
     pattern-sources:
       - pattern-either:
@@ -103,29 +185,52 @@ rules:
           - pattern: request.args.get(...)
           - pattern: request.args.getlist(...)
           - pattern: request.args[...]
+          - pattern: request.form
           - pattern: request.form.get(...)
           - pattern: request.form.getlist(...)
           - pattern: request.form[...]
+          - pattern: request.json
+          - pattern: request.json.get(...)
           - pattern: request.json[...]
           - pattern: request.get_json(...)
+          - pattern: request.values
           - pattern: request.values.get(...)
+          - pattern: request.values[...]
+          - pattern: request.headers
           - pattern: request.headers.get(...)
           - pattern: request.headers[...]
+          - pattern: request.cookies
           - pattern: request.cookies.get(...)
           - pattern: request.cookies[...]
+          - pattern: request.files
           - pattern: request.files.get(...)
+          - pattern: request.files.getlist(...)
           - pattern: request.files[...]
           - pattern: request.FILES.get(...)
+          - pattern: request.FILES.getlist(...)
           - pattern: request.FILES[...]
+          - pattern: request.GET
           - pattern: request.GET.get(...)
+          - pattern: request.GET.getlist(...)
           - pattern: request.GET[...]
+          - pattern: request.POST
           - pattern: request.POST.get(...)
+          - pattern: request.POST.getlist(...)
           - pattern: request.POST[...]
+          - pattern: request.META
+          - pattern: request.META.get(...)
           - pattern: request.META[...]
+          - pattern: request.COOKIES
+          - pattern: request.COOKIES.get(...)
+          - pattern: request.COOKIES[...]
           - pattern: request.body
           - pattern: request.data
           - pattern: request.data.get(...)
           - pattern: request.data[...]
+          - pattern: request.get_data()
+          - pattern: request.get_data(...)
+          - pattern: request.stream
+          - pattern: request.query_params
           - pattern: request.query_params.get(...)
           - pattern: request.query_params[...]
     pattern-sinks:
@@ -133,13 +238,40 @@ rules:
           - pattern-either:
               - pattern: pickle.loads($SINK)
               - pattern: pickle.load($SINK)
+              - pattern: pickle.Unpickler($SINK, ...)
               - pattern: dill.loads($SINK)
+              - pattern: dill.load($SINK)
               - pattern: marshal.loads($SINK)
+              - pattern: marshal.load($SINK)
+              - pattern: joblib.load($SINK)
               - pattern: jsonpickle.decode($SINK)
+              - pattern: pandas.read_pickle($SINK, ...)
+              - pattern: numpy.load($SINK, ..., allow_pickle=True, ...)
               - pattern: yaml.load($SINK)
               - pattern: yaml.load($SINK, ...)
-              - pattern: yaml.unsafe_load($SINK)
+              - pattern: yaml.full_load($SINK, ...)
+              - pattern: yaml.load_all($SINK, ...)
+              - pattern: yaml.unsafe_load($SINK, ...)
+              - pattern: yaml.unsafe_load_all($SINK, ...)
               - pattern: torch.load($SINK, ...)
+          # 安全 Loader 不是反序列化 gadget 入口；torch.load 显式 weights_only=True 同理。
+          - pattern-not: yaml.load($X, Loader=yaml.SafeLoader)
+          - pattern-not: yaml.load($X, Loader=yaml.BaseLoader)
+          - pattern-not: yaml.load($X, Loader=yaml.CSafeLoader)
+          - pattern-not: yaml.load($X, Loader=yaml.CBaseLoader)
+          - pattern-not: yaml.load($X, yaml.SafeLoader)
+          - pattern-not: yaml.load($X, yaml.BaseLoader)
+          - pattern-not: yaml.load($X, yaml.CSafeLoader)
+          - pattern-not: yaml.load($X, yaml.CBaseLoader)
+          - pattern-not: yaml.load($X, Loader=SafeLoader)
+          - pattern-not: yaml.load($X, Loader=BaseLoader)
+          - pattern-not: yaml.load($X, Loader=CSafeLoader)
+          - pattern-not: yaml.load($X, Loader=CBaseLoader)
+          - pattern-not: yaml.load($X, SafeLoader)
+          - pattern-not: yaml.load($X, BaseLoader)
+          - pattern-not: yaml.load($X, CSafeLoader)
+          - pattern-not: yaml.load($X, CBaseLoader)
+          - pattern-not: torch.load($X, ..., weights_only=True, ...)
           - focus-metavariable: $SINK
     options:
       taint_assume_safe_numbers: true
@@ -151,18 +283,29 @@ rules:
     metadata:
       category: security
       subcategory: misconfig
-      confidence: HIGH
+      confidence: MEDIUM
       impact: Werkzeug 调试器可导致任意代码执行
       audit-hint: >-
-        只看 app.run(debug=True) 与 Flask(..., ) 后面同文件是否真的作为生产入口被调用
-        （main 块 / gunicorn 不会走这里）。Django 的 DEBUG = True 同理，但要结合
-        ALLOWED_HOSTS 判断。
+        先确认是生产入口：app.run(debug=True) 只在 main 块或生产启动路径中成立，gunicorn /
+        uwsgi 不会走这里；app.debug = True、app.config.update(DEBUG=True)、
+        app.config["DEBUG"] = True 同理。Django 的 settings 模块顶层 DEBUG = True 要结合
+        ALLOWED_HOSTS、部署环境判断，测试/本地开发配置判误报；函数内局部 DEBUG 变量不算。
     patterns:
       - pattern-either:
           - pattern: $APP.run(..., debug=True, ...)
-          - pattern: |
-              DEBUG = True
-          - pattern: $APP.config["DEBUG"] = True
+          - patterns:
+              - pattern: $APP.debug = True
+              - metavariable-regex:
+                  metavariable: $APP
+                  regex: (?i)^(app|application|flask_app|flaskApp|server|api|web|app_obj)$
+          - patterns:
+              - pattern-either:
+                  - pattern: $CFG.update(..., DEBUG=True, ...)
+                  - pattern: $CFG["DEBUG"] = True
+              - metavariable-regex:
+                  metavariable: $CFG
+                  regex: (?i)^(app|application|flask_app|config|cfg|settings|app\.config|flask_app\.config|application\.config)$
+          - pattern-regex: '(?m)^DEBUG[ \t]*=[ \t]*True[ \t]*$'
 
   - id: audit.python.sql-taint
     languages: [python]
@@ -175,8 +318,9 @@ rules:
       impact: 数据库数据泄露或篡改
       audit-hint: >-
         只看语句文本（第一个参数）。% / f-string / format 拼接才是注入；把值放进
-        execute 的第二个参数（占位符 bind）是安全的。Django ORM 的 raw() / extra()
-        与 SQLAlchemy 的 text() 同理，只看字符串部分是否含输入。
+        execute 的第二个参数（占位符 bind）是安全的。Django ORM 的 raw() / extra()、
+        SQLAlchemy 的 text() / sqlalchemy.sql.text() 与 exec_driver_sql() 同理，
+        只看字符串部分是否含输入；表名/列名/排序方向无法占位时由输入决定也算注入。
     mode: taint
     pattern-sources:
       - pattern-either:
@@ -185,29 +329,52 @@ rules:
           - pattern: request.args.get(...)
           - pattern: request.args.getlist(...)
           - pattern: request.args[...]
+          - pattern: request.form
           - pattern: request.form.get(...)
           - pattern: request.form.getlist(...)
           - pattern: request.form[...]
+          - pattern: request.json
+          - pattern: request.json.get(...)
           - pattern: request.json[...]
           - pattern: request.get_json(...)
+          - pattern: request.values
           - pattern: request.values.get(...)
+          - pattern: request.values[...]
+          - pattern: request.headers
           - pattern: request.headers.get(...)
           - pattern: request.headers[...]
+          - pattern: request.cookies
           - pattern: request.cookies.get(...)
           - pattern: request.cookies[...]
+          - pattern: request.files
           - pattern: request.files.get(...)
+          - pattern: request.files.getlist(...)
           - pattern: request.files[...]
           - pattern: request.FILES.get(...)
+          - pattern: request.FILES.getlist(...)
           - pattern: request.FILES[...]
+          - pattern: request.GET
           - pattern: request.GET.get(...)
+          - pattern: request.GET.getlist(...)
           - pattern: request.GET[...]
+          - pattern: request.POST
           - pattern: request.POST.get(...)
+          - pattern: request.POST.getlist(...)
           - pattern: request.POST[...]
+          - pattern: request.META
+          - pattern: request.META.get(...)
           - pattern: request.META[...]
+          - pattern: request.COOKIES
+          - pattern: request.COOKIES.get(...)
+          - pattern: request.COOKIES[...]
           - pattern: request.body
           - pattern: request.data
           - pattern: request.data.get(...)
           - pattern: request.data[...]
+          - pattern: request.get_data()
+          - pattern: request.get_data(...)
+          - pattern: request.stream
+          - pattern: request.query_params
           - pattern: request.query_params.get(...)
           - pattern: request.query_params[...]
     pattern-sinks:
@@ -215,10 +382,27 @@ rules:
           - pattern-either:
               - pattern: $CUR.execute($SQL, ...)
               - pattern: $CUR.executemany($SQL, ...)
-              - pattern: $DB.exec_driver_sql($SQL)
-              - pattern: $S.text($SQL)
-              - pattern: $QS.raw($SQL)
+              - pattern: $DB.exec_driver_sql($SQL, ...)
               - pattern: $QS.extra(..., where=[$SQL], ...)
+              - pattern: $M.objects.raw($SQL, ...)
+          - focus-metavariable: $SQL
+      # text()/raw() 只认 DB 客户端接收者：label.text(tainted) 不是 SQL。
+      - patterns:
+          - pattern: $S.text($SQL)
+          - metavariable-regex:
+              metavariable: $S
+              regex: (?i)^(db|conn|connection|cursor|cur|session|sess|engine|sql|sa|sqlalchemy|query|queryset|qs|raw|model|objects|client|tx)$
+          - focus-metavariable: $SQL
+      - patterns:
+          - pattern-either:
+              - pattern: sqlalchemy.sql.text($SQL, ...)
+              - pattern: sqlalchemy.text($SQL, ...)
+          - focus-metavariable: $SQL
+      - patterns:
+          - pattern: $QS.raw($SQL, ...)
+          - metavariable-regex:
+              metavariable: $QS
+              regex: (?i)^(db|conn|connection|cursor|cur|session|sess|engine|sql|sa|sqlalchemy|query|queryset|qs|raw|model|objects|client|tx)$
           - focus-metavariable: $SQL
     pattern-sanitizers:
       - pattern-either:
@@ -241,7 +425,8 @@ rules:
       audit-hint: >-
         看 URL 的 host 能否被输入整体或改写：只有 path/query 可控时危害降级。
         内网地址黑名单可绕（DNS rebinding、302、IPv6 映射），看到黑名单仍判成立；
-        白名单域名固定、且输入只拼 path 的判误报。
+        白名单域名固定、且输入只拼 path 的判误报。requests/httpx/aiohttp 的
+        Session/Client 变量与 url= 关键字参数均覆盖，非 HTTP 对象的 .get 看接收者排除。
     mode: taint
     pattern-sources:
       - pattern-either:
@@ -250,75 +435,204 @@ rules:
           - pattern: request.args.get(...)
           - pattern: request.args.getlist(...)
           - pattern: request.args[...]
+          - pattern: request.form
           - pattern: request.form.get(...)
           - pattern: request.form.getlist(...)
           - pattern: request.form[...]
+          - pattern: request.json
+          - pattern: request.json.get(...)
           - pattern: request.json[...]
           - pattern: request.get_json(...)
+          - pattern: request.values
           - pattern: request.values.get(...)
+          - pattern: request.values[...]
+          - pattern: request.headers
           - pattern: request.headers.get(...)
           - pattern: request.headers[...]
+          - pattern: request.cookies
           - pattern: request.cookies.get(...)
           - pattern: request.cookies[...]
+          - pattern: request.files
           - pattern: request.files.get(...)
+          - pattern: request.files.getlist(...)
           - pattern: request.files[...]
           - pattern: request.FILES.get(...)
+          - pattern: request.FILES.getlist(...)
           - pattern: request.FILES[...]
+          - pattern: request.GET
           - pattern: request.GET.get(...)
+          - pattern: request.GET.getlist(...)
           - pattern: request.GET[...]
+          - pattern: request.POST
           - pattern: request.POST.get(...)
+          - pattern: request.POST.getlist(...)
           - pattern: request.POST[...]
+          - pattern: request.META
+          - pattern: request.META.get(...)
           - pattern: request.META[...]
+          - pattern: request.COOKIES
+          - pattern: request.COOKIES.get(...)
+          - pattern: request.COOKIES[...]
           - pattern: request.body
           - pattern: request.data
           - pattern: request.data.get(...)
           - pattern: request.data[...]
+          - pattern: request.get_data()
+          - pattern: request.get_data(...)
+          - pattern: request.stream
+          - pattern: request.query_params
           - pattern: request.query_params.get(...)
           - pattern: request.query_params[...]
     pattern-sinks:
+      # 位置参数形式。
       - patterns:
           - pattern-either:
               - pattern: requests.get($SINK, ...)
               - pattern: requests.post($SINK, ...)
               - pattern: requests.put($SINK, ...)
+              - pattern: requests.patch($SINK, ...)
               - pattern: requests.delete($SINK, ...)
+              - pattern: requests.head($SINK, ...)
+              - pattern: requests.options($SINK, ...)
               - pattern: requests.request($M, $SINK, ...)
-              - pattern: requests.Session().send($SINK, ...)
-              # Session / Client 先赋给变量再调用是主流写法（requests.Session()、
-              # httpx.Client()）。$S.get 会与源同形（request.args.get 等），必须
-              # 用 pattern-not 把请求对象上的 .get 摘掉，否则每个取值语句都自命中。
-              - pattern: $S.send($SINK, ...)
-              - pattern: $S.request($M, $SINK, ...)
-              - pattern: $S.get($SINK, ...)
-              - pattern: $S.post($SINK, ...)
-              - pattern: $S.put($SINK, ...)
-              - pattern: $S.delete($SINK, ...)
+              - pattern: requests.Session().get($SINK, ...)
+              - pattern: requests.Session().post($SINK, ...)
+              - pattern: requests.Session().put($SINK, ...)
+              - pattern: requests.Session().patch($SINK, ...)
+              - pattern: requests.Session().delete($SINK, ...)
+              - pattern: requests.Session().head($SINK, ...)
+              - pattern: requests.Session().options($SINK, ...)
+              - pattern: requests.Session().request($M, $SINK, ...)
               - pattern: urllib.request.urlopen($SINK, ...)
               - pattern: urllib.request.urlretrieve($SINK, ...)
               - pattern: urllib2.urlopen($SINK, ...)
               - pattern: httpx.get($SINK, ...)
               - pattern: httpx.post($SINK, ...)
+              - pattern: httpx.put($SINK, ...)
+              - pattern: httpx.patch($SINK, ...)
+              - pattern: httpx.delete($SINK, ...)
+              - pattern: httpx.head($SINK, ...)
+              - pattern: httpx.options($SINK, ...)
+              - pattern: httpx.request($M, $SINK, ...)
+              - pattern: httpx.Client().get($SINK, ...)
+              - pattern: httpx.Client().post($SINK, ...)
+              - pattern: httpx.Client().put($SINK, ...)
+              - pattern: httpx.Client().patch($SINK, ...)
+              - pattern: httpx.Client().delete($SINK, ...)
+              - pattern: httpx.Client().head($SINK, ...)
+              - pattern: httpx.Client().options($SINK, ...)
+              - pattern: httpx.Client().request($M, $SINK, ...)
               - pattern: aiohttp.ClientSession().get($SINK, ...)
-          # 源对象上的取值调用不是出站请求：$S.get 必须排除这些形状。
-          - pattern-not: request.args.get(...)
-          - pattern-not: request.args.getlist(...)
-          - pattern-not: request.form.get(...)
-          - pattern-not: request.form.getlist(...)
-          - pattern-not: request.values.get(...)
-          - pattern-not: request.headers.get(...)
-          - pattern-not: request.cookies.get(...)
-          - pattern-not: request.files.get(...)
-          - pattern-not: request.FILES.get(...)
-          - pattern-not: request.GET.get(...)
-          - pattern-not: request.POST.get(...)
-          - pattern-not: request.data.get(...)
-          - pattern-not: request.query_params.get(...)
-          - pattern-not: flask.request.args.get(...)
-          - pattern-not: flask.request.form.get(...)
-          - pattern-not: flask.request.values.get(...)
-          - pattern-not: flask.request.headers.get(...)
-          - pattern-not: flask.request.cookies.get(...)
-          - pattern-not: flask.request.files.get(...)
+              - pattern: aiohttp.ClientSession().post($SINK, ...)
+              - pattern: aiohttp.ClientSession().put($SINK, ...)
+              - pattern: aiohttp.ClientSession().patch($SINK, ...)
+              - pattern: aiohttp.ClientSession().delete($SINK, ...)
+              - pattern: aiohttp.ClientSession().head($SINK, ...)
+              - pattern: aiohttp.ClientSession().options($SINK, ...)
+              - pattern: aiohttp.ClientSession().request($M, $SINK, ...)
+          - focus-metavariable: $SINK
+      # url= 关键字参数形式。
+      - patterns:
+          - pattern-either:
+              - pattern: requests.get(..., url=$SINK, ...)
+              - pattern: requests.post(..., url=$SINK, ...)
+              - pattern: requests.put(..., url=$SINK, ...)
+              - pattern: requests.patch(..., url=$SINK, ...)
+              - pattern: requests.delete(..., url=$SINK, ...)
+              - pattern: requests.head(..., url=$SINK, ...)
+              - pattern: requests.options(..., url=$SINK, ...)
+              - pattern: requests.request(..., url=$SINK, ...)
+              - pattern: requests.Session().get(..., url=$SINK, ...)
+              - pattern: requests.Session().post(..., url=$SINK, ...)
+              - pattern: requests.Session().request(..., url=$SINK, ...)
+              - pattern: urllib.request.urlopen(url=$SINK, ...)
+              - pattern: httpx.get(..., url=$SINK, ...)
+              - pattern: httpx.post(..., url=$SINK, ...)
+              - pattern: httpx.put(..., url=$SINK, ...)
+              - pattern: httpx.patch(..., url=$SINK, ...)
+              - pattern: httpx.delete(..., url=$SINK, ...)
+              - pattern: httpx.head(..., url=$SINK, ...)
+              - pattern: httpx.options(..., url=$SINK, ...)
+              - pattern: httpx.request(..., url=$SINK, ...)
+              - pattern: httpx.Client().get(..., url=$SINK, ...)
+              - pattern: httpx.Client().post(..., url=$SINK, ...)
+              - pattern: httpx.Client().request(..., url=$SINK, ...)
+              - pattern: aiohttp.ClientSession().get(..., url=$SINK, ...)
+              - pattern: aiohttp.ClientSession().post(..., url=$SINK, ...)
+              - pattern: aiohttp.ClientSession().request(..., url=$SINK, ...)
+          - focus-metavariable: $SINK
+      # 任意变量名的 Session/Client：$S = requests.Session() / httpx.Client() /
+      # aiohttp.ClientSession() 之后，$S.get($SINK) 无论变量叫什么都是出站请求。
+      - patterns:
+          - pattern-inside: |
+              $S = requests.Session()
+              ...
+          - pattern-either:
+              - pattern: $S.get($SINK, ...)
+              - pattern: $S.post($SINK, ...)
+              - pattern: $S.put($SINK, ...)
+              - pattern: $S.patch($SINK, ...)
+              - pattern: $S.delete($SINK, ...)
+              - pattern: $S.head($SINK, ...)
+              - pattern: $S.options($SINK, ...)
+              - pattern: $S.request($M, $SINK, ...)
+              - pattern: $S.get(..., url=$SINK, ...)
+              - pattern: $S.post(..., url=$SINK, ...)
+              - pattern: $S.request(..., url=$SINK, ...)
+          - focus-metavariable: $SINK
+      - patterns:
+          - pattern-inside: |
+              $S = httpx.Client()
+              ...
+          - pattern-either:
+              - pattern: $S.get($SINK, ...)
+              - pattern: $S.post($SINK, ...)
+              - pattern: $S.put($SINK, ...)
+              - pattern: $S.patch($SINK, ...)
+              - pattern: $S.delete($SINK, ...)
+              - pattern: $S.head($SINK, ...)
+              - pattern: $S.options($SINK, ...)
+              - pattern: $S.request($M, $SINK, ...)
+              - pattern: $S.get(..., url=$SINK, ...)
+              - pattern: $S.post(..., url=$SINK, ...)
+              - pattern: $S.request(..., url=$SINK, ...)
+          - focus-metavariable: $SINK
+      - patterns:
+          - pattern-inside: |
+              $S = aiohttp.ClientSession()
+              ...
+          - pattern-either:
+              - pattern: $S.get($SINK, ...)
+              - pattern: $S.post($SINK, ...)
+              - pattern: $S.put($SINK, ...)
+              - pattern: $S.patch($SINK, ...)
+              - pattern: $S.delete($SINK, ...)
+              - pattern: $S.head($SINK, ...)
+              - pattern: $S.options($SINK, ...)
+              - pattern: $S.request($M, $SINK, ...)
+              - pattern: $S.get(..., url=$SINK, ...)
+              - pattern: $S.post(..., url=$SINK, ...)
+              - pattern: $S.request(..., url=$SINK, ...)
+          - focus-metavariable: $SINK
+      # 具名客户端变量：按 HTTP 客户端常见命名做白名单收敛，去掉裸 session（Flask
+      # session 同名）、api/rest/req/request 与 JS 风格名，避免 dict.get / cache.get /
+      # redis_client.get 误报；redis_client 不在白名单，非 HTTP 对象不再命中。
+      - patterns:
+          - pattern-either:
+              - pattern: $S.request($M, $SINK, ...)
+              - pattern: $S.get($SINK, ...)
+              - pattern: $S.post($SINK, ...)
+              - pattern: $S.put($SINK, ...)
+              - pattern: $S.patch($SINK, ...)
+              - pattern: $S.delete($SINK, ...)
+              - pattern: $S.head($SINK, ...)
+              - pattern: $S.options($SINK, ...)
+              - pattern: $S.request(..., url=$SINK, ...)
+              - pattern: $S.get(..., url=$SINK, ...)
+              - pattern: $S.post(..., url=$SINK, ...)
+          - metavariable-regex:
+              metavariable: $S
+              regex: (?i)^(requests|httpx|aiohttp|sess|client|http|https|http_client|api_client|httpClient|apiClient|webclient|self\.session|self\.client|self\.http|self\.http_client|self\.api_client|http_session|api_session|requests_session|requestsSession|session_obj)$
           - focus-metavariable: $SINK
     pattern-sanitizers:
       - pattern-either:
@@ -338,7 +652,9 @@ rules:
       audit-hint: >-
         看输入是否参与了目录部分：拼在固定根后面仍可 ../ 穿越，必须 os.path.basename
         截断或 resolve 后校验前缀。Flask 的 send_from_directory 自带前缀校验，判误报；
-        send_file 不做。写入类（open(..., "w") / shutil.copy）比读取类影响更大。
+        send_file / aiofiles.open / FileResponse 不做。写入、删除、建目录类
+        （open(..., "w") / shutil.rmtree / shutil.copy 的目标 / (Path(...) / 输入).write_text）
+        比读取类影响更大。
     mode: taint
     pattern-sources:
       - pattern-either:
@@ -347,29 +663,52 @@ rules:
           - pattern: request.args.get(...)
           - pattern: request.args.getlist(...)
           - pattern: request.args[...]
+          - pattern: request.form
           - pattern: request.form.get(...)
           - pattern: request.form.getlist(...)
           - pattern: request.form[...]
+          - pattern: request.json
+          - pattern: request.json.get(...)
           - pattern: request.json[...]
           - pattern: request.get_json(...)
+          - pattern: request.values
           - pattern: request.values.get(...)
+          - pattern: request.values[...]
+          - pattern: request.headers
           - pattern: request.headers.get(...)
           - pattern: request.headers[...]
+          - pattern: request.cookies
           - pattern: request.cookies.get(...)
           - pattern: request.cookies[...]
+          - pattern: request.files
           - pattern: request.files.get(...)
+          - pattern: request.files.getlist(...)
           - pattern: request.files[...]
           - pattern: request.FILES.get(...)
+          - pattern: request.FILES.getlist(...)
           - pattern: request.FILES[...]
+          - pattern: request.GET
           - pattern: request.GET.get(...)
+          - pattern: request.GET.getlist(...)
           - pattern: request.GET[...]
+          - pattern: request.POST
           - pattern: request.POST.get(...)
+          - pattern: request.POST.getlist(...)
           - pattern: request.POST[...]
+          - pattern: request.META
+          - pattern: request.META.get(...)
           - pattern: request.META[...]
+          - pattern: request.COOKIES
+          - pattern: request.COOKIES.get(...)
+          - pattern: request.COOKIES[...]
           - pattern: request.body
           - pattern: request.data
           - pattern: request.data.get(...)
           - pattern: request.data[...]
+          - pattern: request.get_data()
+          - pattern: request.get_data(...)
+          - pattern: request.stream
+          - pattern: request.query_params
           - pattern: request.query_params.get(...)
           - pattern: request.query_params[...]
     pattern-sinks:
@@ -378,17 +717,78 @@ rules:
               - pattern: open($SINK, ...)
               - pattern: os.open($SINK, ...)
               - pattern: os.remove($SINK)
+              - pattern: os.unlink($SINK)
               - pattern: os.rename($SINK, ...)
               - pattern: os.rename(..., $SINK)
+              - pattern: os.replace($SINK, ...)
+              - pattern: os.replace(..., $SINK)
               - pattern: shutil.copy($SINK, ...)
+              - pattern: shutil.copy($SRC, $SINK, ...)
               - pattern: shutil.copyfile($SINK, ...)
+              - pattern: shutil.copyfile($SRC, $SINK, ...)
               - pattern: shutil.move($SINK, ...)
+              - pattern: shutil.move($SRC, $SINK, ...)
+              - pattern: shutil.unpack_archive($SINK, ...)
+              - pattern: shutil.unpack_archive($SRC, $SINK, ...)
+              - pattern: shutil.rmtree($SINK, ...)
+              - pattern: shutil.copytree($SINK, ...)
+              - pattern: shutil.copytree($SRC, $SINK, ...)
               - pattern: send_file($SINK, ...)
-              - pattern: pathlib.Path($SINK)
+              - pattern: flask.send_file($SINK, ...)
+              - pattern: aiofiles.open($SINK, ...)
+              - pattern: FileResponse($SINK, ...)
+              - pattern: django.http.FileResponse($SINK, ...)
+              - pattern: starlette.responses.FileResponse($SINK, ...)
+              - pattern: os.makedirs($SINK, ...)
+              - pattern: os.mkdir($SINK, ...)
+              - pattern: os.chdir($SINK)
+              - pattern: os.listdir($SINK)
+              - pattern: os.scandir($SINK)
+              - pattern: os.symlink($SINK, ...)
+              - pattern: os.symlink($SRC, $SINK)
+              - pattern: os.link($SINK, ...)
+              - pattern: os.link($SRC, $SINK)
+              - pattern: pathlib.Path($SINK, ...)
+              - pattern: pathlib.Path($DIR, $SINK, ...)
+              - pattern: Path($SINK, ...)
+              - pattern: Path($DIR, $SINK, ...)
+              - pattern: zipfile.ZipFile($SINK, ...)
+              - pattern: zipfile.ZipFile(...).extractall($SINK, ...)
+              - pattern: zipfile.ZipFile(...).extract($MEMBER, $SINK, ...)
+              - pattern: tarfile.open($SINK, ...)
+              - pattern: tarfile.open(...).extractall($SINK, ...)
+              - pattern: (Path($DIR) / $SINK).write_text(...)
+              - pattern: (Path($DIR) / $SINK).write_bytes(...)
+              - pattern: (Path($DIR) / $SINK).read_text(...)
+              - pattern: (Path($DIR) / $SINK).read_bytes(...)
+          - focus-metavariable: $SINK
+      # Path 变量方法：$P 是接收者（路径对象），必须 focus 到 $P；之前 focus $SINK
+      # 但 $SINK 未绑定，Semgrep 会丢弃这些分支，write_text/read_text 从不命中。
+      - patterns:
+          - pattern-either:
+              - pattern: $P.write_text(...)
+              - pattern: $P.write_bytes(...)
+              - pattern: $P.read_text(...)
+              - pattern: $P.read_bytes(...)
+              - pattern: $P.mkdir(...)
+              - pattern: $P.unlink(...)
+              - pattern: $P.rmdir(...)
+              - pattern: $P.iterdir(...)
+              - pattern: $P.open(...)
+          - focus-metavariable: $P
+      # Flask / Werkzeug 上传文件落盘：目标路径是 save() 的参数。
+      - patterns:
+          - pattern: $FILE.save($SINK)
+          - metavariable-regex:
+              metavariable: $FILE
+              regex: (?i)^(file|f|upload|uploaded|upload_file|uploadFile|fileStorage|storage|attachment|photo|image|avatar|fs)$
           - focus-metavariable: $SINK
     pattern-sanitizers:
       - pattern-either:
           - pattern: os.path.basename(...)
+          - pattern: werkzeug.utils.secure_filename(...)
+          - pattern: werkzeug.secure_filename(...)
+          - pattern: secure_filename(...)
           - pattern: int(...)
     options:
       taint_assume_safe_numbers: true
@@ -403,10 +803,10 @@ rules:
       confidence: MEDIUM
       impact: 模板注入可直接 RCE（MRO 链）
       audit-hint: >-
-        render_template_string / Template(...).render / Environment.from_string 把
+        render_template_string / jinja2.Template(...).render / Environment.from_string 把
         输入当模板源码时成立。只要模板是常量、只有变量值来自输入，就是正常用法，
-        判误报。Django 的 render(request, 常量模板) 同理不算。确认成立时用 {{7*7}}
-        或 {{config}} 做无害验证。
+        判误报。Django 的 render(request, 常量模板) 同理不算。string.Template 是标准库
+        字符串替换，不做代码求值，判误报；确认成立时用 {{7*7}} 或 {{config}} 做无害验证。
     mode: taint
     pattern-sources:
       - pattern-either:
@@ -415,37 +815,77 @@ rules:
           - pattern: request.args.get(...)
           - pattern: request.args.getlist(...)
           - pattern: request.args[...]
+          - pattern: request.form
           - pattern: request.form.get(...)
           - pattern: request.form.getlist(...)
           - pattern: request.form[...]
+          - pattern: request.json
+          - pattern: request.json.get(...)
           - pattern: request.json[...]
           - pattern: request.get_json(...)
+          - pattern: request.values
           - pattern: request.values.get(...)
+          - pattern: request.values[...]
+          - pattern: request.headers
           - pattern: request.headers.get(...)
           - pattern: request.headers[...]
+          - pattern: request.cookies
           - pattern: request.cookies.get(...)
           - pattern: request.cookies[...]
+          - pattern: request.files
           - pattern: request.files.get(...)
+          - pattern: request.files.getlist(...)
           - pattern: request.files[...]
           - pattern: request.FILES.get(...)
+          - pattern: request.FILES.getlist(...)
           - pattern: request.FILES[...]
+          - pattern: request.GET
           - pattern: request.GET.get(...)
+          - pattern: request.GET.getlist(...)
           - pattern: request.GET[...]
+          - pattern: request.POST
           - pattern: request.POST.get(...)
+          - pattern: request.POST.getlist(...)
           - pattern: request.POST[...]
+          - pattern: request.META
+          - pattern: request.META.get(...)
           - pattern: request.META[...]
+          - pattern: request.COOKIES
+          - pattern: request.COOKIES.get(...)
+          - pattern: request.COOKIES[...]
           - pattern: request.body
           - pattern: request.data
           - pattern: request.data.get(...)
           - pattern: request.data[...]
+          - pattern: request.get_data()
+          - pattern: request.get_data(...)
+          - pattern: request.stream
+          - pattern: request.query_params
           - pattern: request.query_params.get(...)
           - pattern: request.query_params[...]
     pattern-sinks:
-      - pattern-either:
-          - pattern: render_template_string(...)
-          - pattern: Template(...)
-          - pattern: $ENV.from_string(...)
-          - pattern: $ENV.from_string(...).render(...)
+      - patterns:
+          - pattern-either:
+              - pattern: render_template_string($SINK, ...)
+              - pattern: jinja2.Template($SINK, ...)
+              - pattern: flask.Template($SINK, ...)
+              - pattern: Template($SINK, ...)
+              - pattern: jinja2.Environment(...).from_string($SINK, ...)
+          # string.Template 是标准库字符串模板，不做代码求值，不是 SSTI。
+          - pattern-not-inside: |
+              from string import Template
+              ...
+              Template($SINK, ...)
+          - focus-metavariable: $SINK
+      # Environment 变量：收敛到 env/jinja_env 等命名，避免任意对象的 from_string 误报。
+      - patterns:
+          - pattern-either:
+              - pattern: $ENV.from_string($SINK, ...)
+              - pattern: $ENV.from_string($SINK, ...).render(...)
+          - metavariable-regex:
+              metavariable: $ENV
+              regex: (?i)^(env|jinja_env|jinjaEnv|jinja|j2env|j2_env|environment|template_env|templateEnv|flask_env|app\.jinja_env|self\.env|self\.jinja_env)$
+          - focus-metavariable: $SINK
     pattern-sanitizers:
       - pattern-either:
           - pattern: int(...)
@@ -455,6 +895,7 @@ rules:
 
   # XXE：Python 侧此前的唯一空白。lxml 默认 resolve_entities=True，
   # 而 defusedxml 与 etree.XMLParser(resolve_entities=False) 是安全写法。
+  # stdlib 解析器默认不展开外部实体，主要风险是实体膨胀 DoS，不是 XXE 文件读取。
   - id: audit.python.xxe-taint
     languages: [python]
     severity: WARNING
@@ -462,12 +903,15 @@ rules:
     metadata:
       category: security
       subcategory: xxe
-      confidence: MEDIUM
-      impact: 任意文件读取、SSRF、拒绝服务
+      confidence: LOW
+      impact: lxml 可任意文件读取/SSRF；stdlib 主要是实体膨胀拒绝服务
       audit-hint: >-
-        只有解析器没关外部实体时才成立：查同文件是否用 defusedxml，或
-        etree.XMLParser(resolve_entities=False, no_network=True)、
-        minidom 的 forbid_dtd。解析常量字符串、或输入只作为 XPath 参数的判误报。
+        按导入与实际解析器判断：from lxml import etree / lxml.etree.* 的
+        parse/fromstring/XML 默认 resolve_entities=True，是真正 XXE（任意文件读取/SSRF）；
+        ET.parse/fromstring 可能是 from lxml import etree as ET（危险），也可能是 stdlib
+        （默认不展开外部实体，主要是实体膨胀 DoS），必须看 import。defusedxml.*（含 as
+        别名导入）与内联 parser=XMLParser(resolve_entities=False, no_network=True) 判误报；
+        解析常量字符串、或输入只作为 XPath 参数的判误报。
     mode: taint
     pattern-sources:
       - pattern-either:
@@ -476,42 +920,139 @@ rules:
           - pattern: request.args.get(...)
           - pattern: request.args.getlist(...)
           - pattern: request.args[...]
+          - pattern: request.form
           - pattern: request.form.get(...)
           - pattern: request.form.getlist(...)
           - pattern: request.form[...]
+          - pattern: request.json
+          - pattern: request.json.get(...)
           - pattern: request.json[...]
           - pattern: request.get_json(...)
+          - pattern: request.values
           - pattern: request.values.get(...)
+          - pattern: request.values[...]
+          - pattern: request.headers
           - pattern: request.headers.get(...)
           - pattern: request.headers[...]
+          - pattern: request.cookies
           - pattern: request.cookies.get(...)
           - pattern: request.cookies[...]
+          - pattern: request.files
           - pattern: request.files.get(...)
+          - pattern: request.files.getlist(...)
           - pattern: request.files[...]
           - pattern: request.FILES.get(...)
+          - pattern: request.FILES.getlist(...)
           - pattern: request.FILES[...]
+          - pattern: request.GET
           - pattern: request.GET.get(...)
+          - pattern: request.GET.getlist(...)
           - pattern: request.GET[...]
+          - pattern: request.POST
           - pattern: request.POST.get(...)
+          - pattern: request.POST.getlist(...)
           - pattern: request.POST[...]
+          - pattern: request.META
+          - pattern: request.META.get(...)
           - pattern: request.META[...]
+          - pattern: request.COOKIES
+          - pattern: request.COOKIES.get(...)
+          - pattern: request.COOKIES[...]
           - pattern: request.body
           - pattern: request.data
           - pattern: request.data.get(...)
           - pattern: request.data[...]
+          - pattern: request.get_data()
+          - pattern: request.get_data(...)
+          - pattern: request.stream
+          - pattern: request.query_params
           - pattern: request.query_params.get(...)
           - pattern: request.query_params[...]
     pattern-sinks:
       - patterns:
           - pattern-either:
-              - pattern: $ET.parse($SINK, ...)
-              - pattern: $ET.fromstring($SINK, ...)
+              # lxml：默认 resolve_entities=True，真正的 XXE。
+              - pattern: etree.parse($SINK, ...)
+              - pattern: etree.fromstring($SINK, ...)
               - pattern: etree.XML($SINK, ...)
-              - pattern: minidom.parseString($SINK)
-              - pattern: minidom.parse($SINK)
+              - pattern: lxml.etree.parse($SINK, ...)
+              - pattern: lxml.etree.fromstring($SINK, ...)
+              - pattern: lxml.etree.XML($SINK, ...)
+              - pattern: ET.parse($SINK, ...)
+              - pattern: ET.fromstring($SINK, ...)
+              - pattern: ET.XML($SINK, ...)
+              # stdlib：默认不展开外部实体，主要风险是实体膨胀 DoS。
+              - pattern: minidom.parseString($SINK, ...)
+              - pattern: minidom.parse($SINK, ...)
+              - pattern: xml.dom.minidom.parseString($SINK, ...)
+              - pattern: xml.dom.minidom.parse($SINK, ...)
               - pattern: xml.sax.parseString($SINK, ...)
               - pattern: xml.sax.parse($SINK, ...)
-              - pattern: $SUITE.parseString($SINK, ...)
+              - pattern: xml.etree.ElementTree.parse($SINK, ...)
+              - pattern: xml.etree.ElementTree.fromstring($SINK, ...)
+              - pattern: ElementTree.parse($SINK, ...)
+              - pattern: ElementTree.fromstring($SINK, ...)
+          # 显式 resolve_entities=False 的 lxml parser 不展开外部实体；defusedxml 用
+          # 别名导入时由 hint 人工判误报（不写宽范围 pattern-not-inside，避免压掉同文件
+          # 后续真实的 lxml 解析）。
+          - pattern-not: etree.parse($SINK, parser=etree.XMLParser(resolve_entities=False, ...))
+          - pattern-not: etree.fromstring($SINK, parser=etree.XMLParser(resolve_entities=False, ...))
+          - pattern-not: etree.XML($SINK, parser=etree.XMLParser(resolve_entities=False, ...))
+          - pattern-not: etree.parse($SINK, parser=XMLParser(resolve_entities=False, ...))
+          - pattern-not: etree.fromstring($SINK, parser=XMLParser(resolve_entities=False, ...))
+          - pattern-not: etree.XML($SINK, parser=XMLParser(resolve_entities=False, ...))
+          - pattern-not: lxml.etree.parse($SINK, parser=lxml.etree.XMLParser(resolve_entities=False, ...))
+          - pattern-not: lxml.etree.fromstring($SINK, parser=lxml.etree.XMLParser(resolve_entities=False, ...))
+          - pattern-not: lxml.etree.XML($SINK, parser=lxml.etree.XMLParser(resolve_entities=False, ...))
+          # 显式以解析调用收尾的序列：范围一定覆盖到调用本身。
+          - pattern-not-inside: |
+              import defusedxml.ElementTree as $ALIAS
+              ...
+              $ALIAS.parse($SINK, ...)
+          - pattern-not-inside: |
+              import defusedxml.ElementTree as $ALIAS
+              ...
+              $ALIAS.fromstring($SINK, ...)
+          - pattern-not-inside: |
+              import defusedxml.ElementTree as $ALIAS
+              ...
+              $ALIAS.XML($SINK, ...)
+          - pattern-not-inside: |
+              from defusedxml import ElementTree as $ALIAS
+              ...
+              $ALIAS.parse($SINK, ...)
+          - pattern-not-inside: |
+              from defusedxml import ElementTree as $ALIAS
+              ...
+              $ALIAS.fromstring($SINK, ...)
+          - pattern-not-inside: |
+              from defusedxml import ElementTree as $ALIAS
+              ...
+              $ALIAS.XML($SINK, ...)
+          - pattern-not-inside: |
+              $P = etree.XMLParser(resolve_entities=False, ...)
+              ...
+              etree.parse($SINK, parser=$P)
+          - pattern-not-inside: |
+              $P = etree.XMLParser(resolve_entities=False, ...)
+              ...
+              etree.fromstring($SINK, parser=$P)
+          - pattern-not-inside: |
+              $P = etree.XMLParser(resolve_entities=False, ...)
+              ...
+              etree.XML($SINK, parser=$P)
+          - pattern-not-inside: |
+              $P = lxml.etree.XMLParser(resolve_entities=False, ...)
+              ...
+              lxml.etree.parse($SINK, parser=$P)
+          - pattern-not-inside: |
+              $P = lxml.etree.XMLParser(resolve_entities=False, ...)
+              ...
+              lxml.etree.fromstring($SINK, parser=$P)
+          - pattern-not-inside: |
+              $P = lxml.etree.XMLParser(resolve_entities=False, ...)
+              ...
+              lxml.etree.XML($SINK, parser=$P)
           - focus-metavariable: $SINK
     options:
       taint_assume_safe_numbers: true
@@ -529,7 +1070,8 @@ rules:
       audit-hint: >-
         看目标是否被限制为同站相对路径：以 / 开头且校验了 //evil.com、白名单域名、
         或 django 的 url_has_allowed_host_and_scheme 时判误报。只拼 query 参数
-        （url?next=固定）不算。
+        （url?next=固定）不算。flask/django 的 redirect、Django 的 HttpResponseRedirect
+        与 Starlette 的 RedirectResponse（含 url= 关键字）均覆盖。
     mode: taint
     pattern-sources:
       - pattern-either:
@@ -538,37 +1080,173 @@ rules:
           - pattern: request.args.get(...)
           - pattern: request.args.getlist(...)
           - pattern: request.args[...]
+          - pattern: request.form
           - pattern: request.form.get(...)
           - pattern: request.form.getlist(...)
           - pattern: request.form[...]
+          - pattern: request.json
+          - pattern: request.json.get(...)
           - pattern: request.json[...]
           - pattern: request.get_json(...)
+          - pattern: request.values
           - pattern: request.values.get(...)
+          - pattern: request.values[...]
+          - pattern: request.headers
           - pattern: request.headers.get(...)
           - pattern: request.headers[...]
+          - pattern: request.cookies
           - pattern: request.cookies.get(...)
           - pattern: request.cookies[...]
+          - pattern: request.files
           - pattern: request.files.get(...)
+          - pattern: request.files.getlist(...)
           - pattern: request.files[...]
           - pattern: request.FILES.get(...)
+          - pattern: request.FILES.getlist(...)
           - pattern: request.FILES[...]
+          - pattern: request.GET
           - pattern: request.GET.get(...)
+          - pattern: request.GET.getlist(...)
           - pattern: request.GET[...]
+          - pattern: request.POST
           - pattern: request.POST.get(...)
+          - pattern: request.POST.getlist(...)
           - pattern: request.POST[...]
+          - pattern: request.META
+          - pattern: request.META.get(...)
           - pattern: request.META[...]
+          - pattern: request.COOKIES
+          - pattern: request.COOKIES.get(...)
+          - pattern: request.COOKIES[...]
           - pattern: request.body
           - pattern: request.data
           - pattern: request.data.get(...)
           - pattern: request.data[...]
+          - pattern: request.get_data()
+          - pattern: request.get_data(...)
+          - pattern: request.stream
+          - pattern: request.query_params
           - pattern: request.query_params.get(...)
           - pattern: request.query_params[...]
     pattern-sinks:
       - patterns:
           - pattern-either:
-              - pattern: redirect($SINK, ...)
+              - pattern: flask.redirect($SINK, ...)
+              - pattern: django.shortcuts.redirect($SINK, ...)
               - pattern: HttpResponseRedirect($SINK)
               - pattern: HttpResponsePermanentRedirect($SINK)
+              - pattern: RedirectResponse($SINK, ...)
+              - pattern: RedirectResponse(url=$SINK, ...)
+              - pattern: starlette.responses.RedirectResponse($SINK, ...)
+              - pattern: starlette.responses.RedirectResponse(url=$SINK, ...)
           - focus-metavariable: $SINK
+      # 裸 redirect 只认 flask / django 的导入，避免任意 redirect(...) 误报。
+      - patterns:
+          - pattern-inside: |
+              from flask import redirect
+              ...
+          - pattern: redirect($SINK, ...)
+          - focus-metavariable: $SINK
+      - patterns:
+          - pattern-inside: |
+              from django.shortcuts import redirect
+              ...
+          - pattern: redirect($SINK, ...)
+          - focus-metavariable: $SINK
+    options:
+      taint_assume_safe_numbers: true
+
+  # 反射型 XSS：把请求输入直接标记为可信 HTML 或塞进响应体。
+  - id: audit.python.xss-taint
+    languages: [python]
+    severity: WARNING
+    message: 请求输入直接作为 HTML 响应输出
+    metadata:
+      category: security
+      subcategory: xss
+      confidence: MEDIUM
+      impact: 反射型 XSS
+      audit-hint: >-
+        mark_safe / Markup / HttpResponse / flask.Response 把请求输入直接作为 HTML 响应时
+        成立；输入先过 html.escape / markupsafe.escape / django.utils.html.escape 判误报。
+        模板层 {{ x|safe }} 不在本规则；render_template 默认 autoescape=True 判误报。
+        响应若仅作 JSON/纯文本且设置了 Content-Type，按误报处理。
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: flask.request.$ANY
+          - pattern: request.args
+          - pattern: request.args.get(...)
+          - pattern: request.args.getlist(...)
+          - pattern: request.args[...]
+          - pattern: request.form
+          - pattern: request.form.get(...)
+          - pattern: request.form.getlist(...)
+          - pattern: request.form[...]
+          - pattern: request.json
+          - pattern: request.json.get(...)
+          - pattern: request.json[...]
+          - pattern: request.get_json(...)
+          - pattern: request.values
+          - pattern: request.values.get(...)
+          - pattern: request.values[...]
+          - pattern: request.headers
+          - pattern: request.headers.get(...)
+          - pattern: request.headers[...]
+          - pattern: request.cookies
+          - pattern: request.cookies.get(...)
+          - pattern: request.cookies[...]
+          - pattern: request.files
+          - pattern: request.files.get(...)
+          - pattern: request.files.getlist(...)
+          - pattern: request.files[...]
+          - pattern: request.FILES.get(...)
+          - pattern: request.FILES.getlist(...)
+          - pattern: request.FILES[...]
+          - pattern: request.GET
+          - pattern: request.GET.get(...)
+          - pattern: request.GET.getlist(...)
+          - pattern: request.GET[...]
+          - pattern: request.POST
+          - pattern: request.POST.get(...)
+          - pattern: request.POST.getlist(...)
+          - pattern: request.POST[...]
+          - pattern: request.META
+          - pattern: request.META.get(...)
+          - pattern: request.META[...]
+          - pattern: request.COOKIES
+          - pattern: request.COOKIES.get(...)
+          - pattern: request.COOKIES[...]
+          - pattern: request.body
+          - pattern: request.data
+          - pattern: request.data.get(...)
+          - pattern: request.data[...]
+          - pattern: request.get_data()
+          - pattern: request.get_data(...)
+          - pattern: request.stream
+          - pattern: request.query_params
+          - pattern: request.query_params.get(...)
+          - pattern: request.query_params[...]
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: mark_safe($SINK, ...)
+              - pattern: django.utils.safestring.mark_safe($SINK, ...)
+              - pattern: safestring.mark_safe($SINK, ...)
+              - pattern: Markup($SINK, ...)
+              - pattern: markupsafe.Markup($SINK, ...)
+              - pattern: HttpResponse($SINK, ...)
+              - pattern: django.http.HttpResponse($SINK, ...)
+              - pattern: flask.Response($SINK, ...)
+              - pattern: flask.make_response($SINK, ...)
+          - focus-metavariable: $SINK
+    pattern-sanitizers:
+      - pattern-either:
+          - pattern: html.escape(...)
+          - pattern: markupsafe.escape(...)
+          - pattern: django.utils.html.escape(...)
+          - pattern: escape(...)
+          - pattern: int(...)
+          - pattern: float(...)
     options:
       taint_assume_safe_numbers: true

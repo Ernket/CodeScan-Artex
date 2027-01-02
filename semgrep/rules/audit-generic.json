@@ -1,0 +1,17 @@
+# JSON 键名与 camelCase 凭证样本（generic 规则不解析 JSON 语法，注释沿用 #）
+# ruleid: audit.generic.hardcoded-secret
+{"password": "Sup3rS3cret99"}
+# ruleid: audit.generic.hardcoded-secret
+{"dbPassword": "Sup3rS3cret99"}
+# ruleid: audit.generic.hardcoded-secret
+{"jwtSecret": "j7f3a9c2e8b1d4f6"}
+# ruleid: audit.generic.hardcoded-secret
+{"accessToken": "a9b8c7d6e5f4a3b2"}
+# ruleid: audit.generic.hardcoded-secret
+{"refreshToken": "r9b8c7d6e5f4a3b2"}
+# ruleid: audit.generic.hardcoded-secret
+{"secretAccessKey": "s9b8c7d6e5f4a3b2"}
+# ok: audit.generic.hardcoded-secret
+{"password": "changeme"}
+# ok: audit.generic.hardcoded-secret
+{"password": "password123"}

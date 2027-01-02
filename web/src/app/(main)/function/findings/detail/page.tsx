@@ -296,6 +296,15 @@ function FindingDetailInner() {
                   )}
                 </FieldRow>
 
+                {/* 来源线索：由静态扫描线索（leads.txt）验证而来时填写，rule@path:line */}
+                {(finding.source_lead || finding.source_rule_id) && (
+                  <FieldRow label="来源线索">
+                    <code className="max-w-[18rem] rounded bg-muted px-1.5 py-0.5 font-mono text-xs break-all">
+                      {finding.source_lead || finding.source_rule_id}
+                    </code>
+                  </FieldRow>
+                )}
+
                 {/* 所需权限：取自漏洞锚定的接口资产，直接决定复测前要准备什么账号 */}
                 <FieldRow label="所需权限">
                   <div className="flex flex-col items-end gap-1">

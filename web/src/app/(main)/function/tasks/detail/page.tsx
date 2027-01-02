@@ -828,7 +828,7 @@ function TaskDetailInner() {
           <DepsTab taskId={id} canWrite={canWrite} />
         </TabsContent>
         <TabsContent value="leads" className="mt-0">
-          <LeadsTab taskId={id} canWrite={canWrite} />
+          <LeadsTab key={id} taskId={id} canWrite={canWrite} />
         </TabsContent>
         <TabsContent value="coverage" className="mt-0">
           <CoverageGraphTab taskId={id} coverageEnabled={task?.coverage_enabled !== false} />

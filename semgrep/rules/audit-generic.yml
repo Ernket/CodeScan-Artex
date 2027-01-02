@@ -33,30 +33,72 @@ rules:
         - "*.json"
         - "*.xml"
         - "*.env"
+        - "**/.env*"
+        - "*.env.*"
         - "*.conf"
         - "*.ini"
+        - "*.toml"
+        - "*.tfvars"
+        - "*.tf"
+        - "*.cfg"
+        - "*.sh"
       exclude:
-        - "*/node_modules/*"
-        - "*/vendor/*"
-        - "*/test/*"
-        - "*/tests/*"
-        - "*/__tests__/*"
+        - "**/node_modules/**"
+        - "**/vendor/**"
+        - "**/test/**"
+        - "**/tests/**"
+        - "**/__tests__/**"
+        - "**/testdata/**"
         - "**/fixtures/**"
+        - "**/examples/**"
+        - "**/docs/**"
+        - "**/*.spec.ts"
+        - "**/*.test.ts"
+        - "**/*_test.py"
+        - "**/*Test.java"
         - "**/__mocks__/**"
         - "**/mock/**"
         - "**/mocks/**"
+        - "**/.env.example"
+        - "**/.env.sample"
+        - "**/.env.template"
+        - "**/.env*.example"
+        - "**/.env*.sample"
+        - "**/.env*.template"
+        - "*.example"
+        - "*.sample"
+        - "*.template"
+        - "*.dist"
         - "*.min.js"
         - "*.lock"
     patterns:
-      # 键名要求前面是行首/非字母（或 _ . - 分隔符）：DB_PASSWORD、spring.datasource.password、
-      # secret_key、client_secret 都要中，bypass / tokenizer / authorization 不能中。
-      # 旧正则漏掉 secret_key / DB_PASS / client_secret（secret 后面还必须紧跟 : 或 =）。
-      - pattern-regex: (?im)(?:^|[^A-Za-z\r\n])(?:password|passwd|pwd|pass|secret(?:[_-]?key)?|client[_-]?secret|access[_-]?key|private[_-]?key|api[_-]?key|auth[_-]?(?:key|token)|token|credential)s?\s*[:=]\s*["'][^"'\s]{8,}["']
-      - pattern-not-regex: (?im)(?:^|[^A-Za-z\r\n])(?:password|passwd|pwd|pass|secret(?:[_-]?key)?|client[_-]?secret|access[_-]?key|private[_-]?key|api[_-]?key|auth[_-]?(?:key|token)|token|credential)s?\s*[:=]\s*["'](\$\{|\{\{|<|%|\*{3,}|x{3,}|changeme|placeholder|example|sample|dummy|fake|mock|test|your[_-]?|todo|none|null|true|false)
+      # 键名要求前面是行首/非字母数字（或 _ . - 分隔符）：DB_PASSWORD、
+      # spring.datasource.password、secret_key、client_secret 都要中，
+      # bypass / tokenizer / authorization 不能中。
+      # 支持 JSON 引号键（"password": "..."）与 camelCase（dbPassword / jwtSecret /
+      # accessToken / refreshToken / secretAccessKey）。值 6+ 字符引号串（hunter2）。
+      # 另补 XML 标签/属性形态：<password>...</password>、<property name="password" value="..."/>。
+      - pattern-either:
+          - pattern-regex: '(?im)(?:^|[^A-Za-z0-9\r\n])(?:"|\x27)?(?:[A-Za-z0-9]*?(?:password|passwd|pwd|secret[_-]?key[_-]?base|secret[_-]?key|secret|token|credential|api[_-]?key|(?:aws[_-]?)?access[_-]?key[_-]?id|access[_-]?key|private[_-]?key[_-]?id|private[_-]?key|client[_-]?secret|auth[_-]?(?:key|token))|pass)s?(?:"|\x27)?\s*[:=]\s*["\x27][^"\x27\s]{6,}["\x27]'
+          - pattern-regex: '(?im)<(?:[A-Za-z0-9_.:-]*?(?:password|passwd|pwd|secret[_-]?key[_-]?base|secret[_-]?key|secret|token|credential|api[_-]?key|(?:aws[_-]?)?access[_-]?key[_-]?id|access[_-]?key|private[_-]?key[_-]?id|private[_-]?key|client[_-]?secret|auth[_-]?(?:key|token))|pass)s?>[ \t]*([^<\s]{6,})[ \t]*</[A-Za-z0-9_.:-]+>'
+          - pattern-regex: '(?im)<[A-Za-z0-9_.:-]+[^>]*\bname\s*=\s*["\x27](?:[A-Za-z0-9_.-]*?(?:password|passwd|pwd|secret[_-]?key[_-]?base|secret[_-]?key|secret|token|credential|api[_-]?key|(?:aws[_-]?)?access[_-]?key[_-]?id|access[_-]?key|private[_-]?key[_-]?id|private[_-]?key|client[_-]?secret|auth[_-]?(?:key|token))|pass)s?["\x27][^>]*\bvalue\s*=\s*["\x27]([^"\x27]{6,})["\x27]'
+          - pattern-regex: '(?im)<[A-Za-z0-9_.:-]+[^>]*\bvalue\s*=\s*["\x27]([^"\x27]{6,})["\x27][^>]*\bname\s*=\s*["\x27](?:[A-Za-z0-9_.-]*?(?:password|passwd|pwd|secret[_-]?key[_-]?base|secret[_-]?key|secret|token|credential|api[_-]?key|(?:aws[_-]?)?access[_-]?key[_-]?id|access[_-]?key|private[_-]?key[_-]?id|private[_-]?key|client[_-]?secret|auth[_-]?(?:key|token))|pass)s?["\x27]'
+      # 占位符必须锚定完整值（紧跟闭合引号/标签/行尾），避免 $ecret123、exampleProd!、
+      # nullifyMe、test12345 这类真实口令被前缀吞掉。
+      - pattern-not-regex: '(?im)(?:^|[^A-Za-z0-9\r\n])(?:"|\x27)?(?:[A-Za-z0-9]*?(?:password|passwd|pwd|secret[_-]?key[_-]?base|secret[_-]?key|secret|token|credential|api[_-]?key|(?:aws[_-]?)?access[_-]?key[_-]?id|access[_-]?key|private[_-]?key[_-]?id|private[_-]?key|client[_-]?secret|auth[_-]?(?:key|token))|pass)s?(?:"|\x27)?\s*[:=]\s*["\x27](?:\$\{[^}]*\}|\{\{[^}]*\}\}|<[^>]*>|%[A-Za-z0-9_]*%?|\*{3,}|x{3,}|changeme|placeholder|example|sample|dummy|fake|mock|test|your[_-]?[A-Za-z0-9_]*|todo|none|null|true|false|password\d*|passw(?:or)?d|123456|qwerty|abc123|letmein|(?-i:\$[A-Z][A-Z0-9_]*))[\x27"]'
+      # XML 标签/属性形态的占位符同样锚定闭合标签/引号。
+      - pattern-not-regex: '(?im)<(?:[A-Za-z0-9_.:-]*?(?:password|passwd|pwd|secret[_-]?key[_-]?base|secret[_-]?key|secret|token|credential|api[_-]?key|(?:aws[_-]?)?access[_-]?key[_-]?id|access[_-]?key|private[_-]?key[_-]?id|private[_-]?key|client[_-]?secret|auth[_-]?(?:key|token))|pass)s?>[ \t]*(?:\$\{[^}]*\}|\{\{[^}]*\}\}|<[^>]*>|%[A-Za-z0-9_]*%?|\*{3,}|x{3,}|changeme|placeholder|example|sample|dummy|fake|mock|test|your[_-]?[A-Za-z0-9_]*|todo|none|null|true|false|password\d*|passw(?:or)?d|123456|qwerty|abc123|letmein|(?-i:\$[A-Z][A-Z0-9_]*))[ \t]*</'
+      - pattern-not-regex: '(?im)\bname\s*=\s*["\x27](?:[A-Za-z0-9_.-]*?(?:password|passwd|pwd|secret[_-]?key[_-]?base|secret[_-]?key|secret|token|credential|api[_-]?key|(?:aws[_-]?)?access[_-]?key[_-]?id|access[_-]?key|private[_-]?key[_-]?id|private[_-]?key|client[_-]?secret|auth[_-]?(?:key|token))|pass)s?["\x27][^>]*\bvalue\s*=\s*["\x27](?:\$\{[^}]*\}|\{\{[^}]*\}\}|<[^>]*>|%[A-Za-z0-9_]*%?|\*{3,}|x{3,}|changeme|placeholder|example|sample|dummy|fake|mock|test|your[_-]?[A-Za-z0-9_]*|todo|none|null|true|false|password\d*|passw(?:or)?d|123456|qwerty|abc123|letmein|(?-i:\$[A-Z][A-Z0-9_]*))[\x27"]'
+      - pattern-not-regex: '(?im)\bvalue\s*=\s*["\x27](?:\$\{[^}]*\}|\{\{[^}]*\}\}|<[^>]*>|%[A-Za-z0-9_]*%?|\*{3,}|x{3,}|changeme|placeholder|example|sample|dummy|fake|mock|test|your[_-]?[A-Za-z0-9_]*|todo|none|null|true|false|password\d*|passw(?:or)?d|123456|qwerty|abc123|letmein|(?-i:\$[A-Z][A-Z0-9_]*))[\x27"][^>]*\bname\s*=\s*["\x27](?:[A-Za-z0-9_.-]*?(?:password|passwd|pwd|secret[_-]?key[_-]?base|secret[_-]?key|secret|token|credential|api[_-]?key|(?:aws[_-]?)?access[_-]?key[_-]?id|access[_-]?key|private[_-]?key[_-]?id|private[_-]?key|client[_-]?secret|auth[_-]?(?:key|token))|pass)s?["\x27]'
+      # 配置里引用 Docker/K8s secret 挂载路径不算明文凭证。
+      - pattern-not-regex: '(?i)["\x27]/run/secrets/[^"\x27]+["\x27]'
+      # 注释行里的示例/文档值不算凭证。
+      - pattern-not-regex: '(?m)^[ \t]*(?:#|//|;|--|\*)[^\n]*$'
 
-  # 配置文件里未加引号的值：application.yml / .properties / .ini / .conf 的真实写法
+  # 配置文件里未加引号的值：application.yml / .properties / .ini / .conf / .env 的真实写法
   # 几乎都不带引号（password: hunter2、db.password=xxx），上面那条引号正则完全看不到。
   # 单独的规则 + 只收配置扩展名：同样的裸值在代码里（password = get_pwd()）不是凭证。
+  # TOML/TFvars/.sh 的引号值由上面 hardcoded-secret 规则处理，这里只看裸值避免双报。
   - id: audit.generic.hardcoded-secret-config
     languages: [generic]
     severity: WARNING
@@ -79,25 +121,47 @@ rules:
         - "*.conf"
         - "*.cfg"
         - "*.env"
+        - "**/.env*"
+        - "*.env.*"
         - "*.toml"
         - "*.tfvars"
+        - "*.tf"
+        - "*.sh"
       exclude:
-        - "*/node_modules/*"
-        - "*/vendor/*"
-        - "*/test/*"
-        - "*/tests/*"
-        - "*/__tests__/*"
+        - "**/node_modules/**"
+        - "**/vendor/**"
+        - "**/test/**"
+        - "**/tests/**"
+        - "**/__tests__/**"
+        - "**/testdata/**"
         - "**/fixtures/**"
+        - "**/examples/**"
+        - "**/docs/**"
+        - "**/*.spec.ts"
+        - "**/*.test.ts"
+        - "**/*_test.py"
+        - "**/*Test.java"
         - "**/__mocks__/**"
         - "**/mock/**"
         - "**/mocks/**"
+        - "**/.env.example"
+        - "**/.env.sample"
+        - "**/.env.template"
+        - "**/.env*.example"
+        - "**/.env*.sample"
+        - "**/.env*.template"
         - "*.example"
         - "*.sample"
         - "*.template"
         - "*.dist"
     patterns:
-      - pattern-regex: (?im)^[ \t]*(?:[\w.-]*[_.-])?(?:password|passwd|pwd|pass|secret(?:[_-]?key)?|client[_-]?secret|access[_-]?key|private[_-]?key|api[_-]?key|auth[_-]?(?:key|token)|token|credential)s?[ \t]*[:=][ \t]*(?!["'])[^\s"'#]{8,}[ \t]*$
-      - pattern-not-regex: (?i)[:=][ \t]*(\$\{|\{\{|<|%|\*{3,}|x{3,}|changeme|placeholder|example|sample|dummy|fake|mock|test|your[_-]?|todo|none|null|true|false|\{\s*$) 
+      # 裸值允许 token 内 #（仅空白后的 #/; 视为注释，如 password: Ab#Cd$Ef # prod）；
+      # 最小长度 6（hunter2）。纯数字开关与占位符由 pattern-not-regex 锚定整值排除。
+      - pattern-regex: '(?im)^[ \t]*(?:export[ \t]+)?(?:[\w.-]*[_.-])?(?:[A-Za-z0-9]*?(?:password|passwd|pwd|secret[_-]?key[_-]?base|secret[_-]?key|secret|token|credential|api[_-]?key|(?:aws[_-]?)?access[_-]?key[_-]?id|access[_-]?key|private[_-]?key[_-]?id|private[_-]?key|client[_-]?secret|auth[_-]?(?:key|token))|pass)s?[ \t]*[:=][ \t]*(?!["\x27])[^\s"\x27]{6,}[ \t]*(?:[#;].*)?$'
+      - pattern-not-regex: '(?im)[:=][ \t]*(?:\$\{[^}]*\}|\{\{[^}]*\}\}|<[^>]*>|%[A-Za-z0-9_]*%?|\*{3,}|x{3,}|changeme|placeholder|example|sample|dummy|fake|mock|test|your[_-]?[A-Za-z0-9_]*|todo|none|null|true|false|password\d*|passw(?:or)?d|123456|qwerty|abc123|letmein|(?-i:\$[A-Z][A-Z0-9_]*)|\d+|\{\s*)[ \t]*(?:[#;].*)?$'
+      # 环境变量名（如 password: DB_PASSWORD）与 /run/secrets 挂载路径不是明文口令。
+      - pattern-not-regex: '(?m)^[ \t]*(?:export[ \t]+)?[A-Za-z0-9_.-]+[ \t]*[:=][ \t]*[A-Z][A-Z0-9_]*[ \t]*(?:[#;].*)?$'
+      - pattern-not-regex: '(?im)[:=][ \t]*/run/secrets/[^\s#;]+'
 
   # 私钥与 AWS 访问密钥：命中即几乎无争议，且当前 generic 规则抓不到（PEM 里没有
   # password= 这样的键值，AKIA... 也不带 token 字样）。两条都排除测试夹具目录。
@@ -115,20 +179,56 @@ rules:
         登记，写明用途（SSH / TLS / JWT 签名）与影响面，并给出轮换建议。
         -----BEGIN CERTIFICATE----- 是公钥证书，不属于本条。
     paths:
+      include:
+        - "*.java"
+        - "*.kt"
+        - "*.py"
+        - "*.js"
+        - "*.ts"
+        - "*.go"
+        - "*.php"
+        - "*.rb"
+        - "*.yml"
+        - "*.yaml"
+        - "*.properties"
+        - "*.json"
+        - "*.xml"
+        - "*.env"
+        - "**/.env*"
+        - "*.env.*"
+        - "*.conf"
+        - "*.ini"
+        - "*.toml"
+        - "*.tfvars"
+        - "*.sh"
+        - "*.tf"
+        - "*.pem"
+        - "*.key"
+        - "*.txt"
       exclude:
-        - "*/node_modules/*"
-        - "*/vendor/*"
-        - "*/test/*"
-        - "*/tests/*"
-        - "*/__tests__/*"
+        - "**/node_modules/**"
+        - "**/vendor/**"
+        - "**/test/**"
+        - "**/tests/**"
+        - "**/__tests__/**"
+        - "**/testdata/**"
         - "**/fixtures/**"
+        - "**/examples/**"
+        - "**/docs/**"
+        - "**/*.spec.ts"
+        - "**/*.test.ts"
+        - "**/*_test.py"
+        - "**/*Test.java"
         - "**/__mocks__/**"
         - "**/mock/**"
         - "**/mocks/**"
+        - "**/.env.example"
+        - "**/.env.sample"
+        - "**/.env.template"
         - "*_test.go"
         - "*_test.py"
     patterns:
-      - pattern-regex: '-----BEGIN (?:[A-Z0-9]+ )?PRIVATE KEY-----'
+      - pattern-regex: '-----BEGIN (?:PGP PRIVATE KEY BLOCK|(?:[A-Z0-9]+ )?PRIVATE KEY)-----'
 
   - id: audit.generic.aws-access-key
     languages: [generic]
@@ -145,11 +245,30 @@ rules:
         文档里的 AKIA...EXAMPLE 是示例，判误报。
     paths:
       exclude:
-        - "*/node_modules/*"
-        - "*/vendor/*"
+        - "**/node_modules/**"
+        - "**/vendor/**"
+        - "**/test/**"
+        - "**/tests/**"
+        - "**/__tests__/**"
+        - "**/testdata/**"
+        - "**/fixtures/**"
+        - "**/examples/**"
+        - "**/docs/**"
+        - "**/*.spec.ts"
+        - "**/*.test.ts"
+        - "**/*_test.py"
+        - "**/*Test.java"
+        - "**/__mocks__/**"
+        - "**/mock/**"
+        - "**/mocks/**"
+        - "**/.env.example"
+        - "**/.env.sample"
+        - "**/.env.template"
+        - "*_test.go"
+        - "*_test.py"
     patterns:
       - pattern-regex: '\b(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA|ABIA|ACCA)[0-9A-Z]{16}\b'
-      - pattern-not-regex: (?i)EXAMPLE
+      - pattern-not-regex: (?i)(EXAMPLE|PLACEHOLDER|DUMMY)
 
   # 已知厂商前缀的访问令牌：前缀 + 固定长度几乎不会出现在正常文本里，
   # 是 secrets 扫描里 precision 最高的一类，一次命中就是一个可用的凭证。
@@ -184,20 +303,38 @@ rules:
         - "*.json"
         - "*.xml"
         - "*.env"
+        - "**/.env*"
+        - "*.env.*"
         - "*.conf"
         - "*.ini"
+        - "*.toml"
+        - "*.tfvars"
+        - "*.tf"
+        - "*.cfg"
         - "*.sh"
-        - "*.md"
       exclude:
-        - "*/node_modules/*"
-        - "*/vendor/*"
-        - "*/test/*"
-        - "*/tests/*"
-        - "*/__tests__/*"
+        - "**/node_modules/**"
+        - "**/vendor/**"
+        - "**/test/**"
+        - "**/tests/**"
+        - "**/__tests__/**"
+        - "**/testdata/**"
         - "**/fixtures/**"
+        - "**/examples/**"
+        - "**/docs/**"
+        - "**/*.spec.ts"
+        - "**/*.test.ts"
+        - "**/*_test.py"
+        - "**/*Test.java"
         - "**/__mocks__/**"
         - "**/mock/**"
         - "**/mocks/**"
+        - "**/.env.example"
+        - "**/.env.sample"
+        - "**/.env.template"
+        - "**/.env*.example"
+        - "**/.env*.sample"
+        - "**/.env*.template"
         - "*.min.js"
         - "*.lock"
     patterns:
@@ -216,7 +353,27 @@ rules:
           - pattern-regex: '\bpypi-AgEIcHlwaS5vcmc[0-9A-Za-z_\-]{20,}'
           - pattern-regex: '\bSG\.[0-9A-Za-z_\-]{22}\.[0-9A-Za-z_\-]{43}\b'
           - pattern-regex: '\bya29\.[0-9A-Za-z_\-]{20,}'
-      - pattern-not-regex: (?i)(example|placeholder|xxxxxxxx|your[_-]|dummy|sample)
+          # OpenAI / Anthropic：sk-proj- / sk-ant- 需在通用 sk- 之前区分；
+          # 通用 sk- 只允许连续字母数字，避免误命中 sk-live- 这类示例串。
+          - pattern-regex: '\bsk-proj-[0-9A-Za-z_\-]{20,}'
+          - pattern-regex: '\bsk-ant-[0-9A-Za-z_\-]{20,}'
+          - pattern-regex: '\bsk-[A-Za-z0-9]{20,}\b'
+          # 其他常见厂商前缀令牌。
+          - pattern-regex: '\brk_live_[0-9A-Za-z]{20,}\b'
+          - pattern-regex: '\bwhsec_[0-9A-Za-z_\-]{20,}\b'
+          - pattern-regex: '\bxapp-[0-9A-Za-z\-]{20,}\b'
+          - pattern-regex: '\bGOCSPX-[0-9A-Za-z_\-]{20,}\b'
+          - pattern-regex: '\bdop_v1_[0-9a-fA-F]{20,}\b'
+          - pattern-regex: '\bhf_[0-9A-Za-z]{20,}\b'
+          - pattern-regex: '\bsq0atp-[0-9A-Za-z_\-]{20,}\b'
+          - pattern-regex: '\bshpat_[0-9A-Za-z]{20,}\b'
+          - pattern-regex: '\bNRAK-[0-9A-Z]{20,}\b'
+          - pattern-regex: '\bkey-[0-9a-fA-F]{20,}\b'
+          - pattern-regex: '\bdapi[0-9a-fA-F]{20,}\b'
+          - pattern-regex: '\bdapp[0-9a-fA-F]{20,}\b'
+          - pattern-regex: 'https://(?:[a-z]+\.)?discord(?:app)?\.com/api/webhooks/[0-9]+/[0-9A-Za-z_\-]{20,}'
+          - pattern-regex: '\b[0-9]{8,10}:[A-Za-z0-9_-]{30,}\b'
+      - pattern-not-regex: (?i)(example|placeholder|xxxxxxxx|your[_-]|dummy|sample|changeme|todo)
 
   # 带凭据的连接串：这是"配置里能直接拿到库"的最短路径，而且格式固定、误报少。
   # 占位符（user:password@）与模板变量（${...}）用 pattern-not-regex 排掉。
@@ -232,7 +389,8 @@ rules:
       audit-hint: >-
         先确认这段连接串指向的是生产实例还是本地开发（localhost / 127.0.0.1 /
         dev 库降级）。生产库的明文口令按凭证泄露登记，说明该账号权限，并检查同一
-        文件里有没有公网地址。占位符（user:password@、${DB_PASS}）已排除。
+        文件里有没有公网地址。占位符（user:password@、${DB_PASS}）已排除；
+        jdbc:oracle:thin:@host 无凭据不报，DB 连接串密码含 / 仅限常见 DB scheme。
     paths:
       include:
         - "*.java"
@@ -249,23 +407,55 @@ rules:
         - "*.json"
         - "*.xml"
         - "*.env"
+        - "**/.env*"
+        - "*.env.*"
         - "*.conf"
         - "*.ini"
         - "*.sh"
         - "*.tf"
+        - "*.toml"
+        - "*.tfvars"
       exclude:
-        - "*/node_modules/*"
-        - "*/vendor/*"
-        - "*/test/*"
-        - "*/tests/*"
-        - "*/__tests__/*"
+        - "**/node_modules/**"
+        - "**/vendor/**"
+        - "**/test/**"
+        - "**/tests/**"
+        - "**/__tests__/**"
+        - "**/testdata/**"
         - "**/fixtures/**"
+        - "**/examples/**"
+        - "**/docs/**"
+        - "**/*.spec.ts"
+        - "**/*.test.ts"
+        - "**/*_test.py"
+        - "**/*Test.java"
         - "**/__mocks__/**"
         - "**/mock/**"
         - "**/mocks/**"
         - "*.min.js"
         - "*.lock"
+        - "**/.env.example"
+        - "**/.env.sample"
+        - "**/.env.template"
+        - "**/.env*.example"
+        - "**/.env*.sample"
+        - "**/.env*.template"
         - "*.example"
     patterns:
-      - pattern-regex: '\b(?:postgres|postgresql|mysql|mongodb|mongodb\+srv|redis|amqp|amqps|mssql|sqlserver)://[^\s:@/]+:[^\s@/]+@'
-      - pattern-not-regex: (?i):(pass|password|pwd|secret|changeme|example|placeholder|dummy|xxx+|\$\{|\{\{|<|%)[^@]*@
+      - pattern-either:
+          # 任意 scheme（含 postgresql+psycopg2 / mysql+pymysql / rediss / mariadb /
+          # clickhouse / https）的 user:pass@；空用户名（redis://:S3cretPwd9@host）也算。
+          # 密码不含 /，避免把 host:port/path?x=a@b 误判为凭据。
+          - pattern-regex: '(?i)\b(?:jdbc:)?[a-z][a-z0-9+.-]*://[^\s:@/]*:[^\s@/]+@'
+          # 常见 DB scheme 允许密码含 /（如 S3cret/Pwd9），但不跨 ?/#，且排除端口前缀。
+          - pattern-regex: '(?i)\b(?:jdbc:)?(?:postgres(?:ql)?(?:\+\w+)?|mysql(?:\+\w+)?|mariadb|redis[s]?|mongodb(?:\+srv)?|clickhouse|amqp[s]?|mssql|sqlserver|oracle)://[^\s:@/]+:(?!\d+/)[^\s@?#]*/[^\s@?#]*@[^\s"'']+'
+          # JDBC / 查询参数形态：jdbc:sqlserver://...;password=... 或 ?password= / &password=
+          - pattern-regex: '(?i)\b(?:jdbc:)?[a-z][a-z0-9+.-]*://[^\s"]*[?;&](?:password|passwd|pwd)=[^\s"&;]+'
+          # Oracle thin：必须显式 user/pass@；jdbc:oracle:thin:@host 无凭据不报。
+          - pattern-regex: '(?i)\bjdbc:oracle:thin:[^\s:@/]+/[^\s@/]+@[^\s"'']+'
+      # 锚定完整占位符：:password@ / :pass@ / :secret@ / :changeme@ / :${VAR}@ 等。
+      # 不要写成 :(pass|...)[^@]*@，否则 :Password123@ / :secret123@ 会被误当占位符吞掉。
+      - pattern-not-regex: '(?i):(?:pass|password|pwd|secret|changeme|example|placeholder|dummy|xxx+|\$\{[^}]*\}|\{\{[^}]*\}\}|<[^>]*>|%[a-z_]*%?)@'
+      # Oracle thin 的 /pass@、/${DB_PASS}@ 等占位符。
+      - pattern-not-regex: '(?i)/(?:pass|password|pwd|secret|changeme|example|placeholder|dummy|xxx+|\$\{[^}]*\}|\{\{[^}]*\}\}|<[^>]*>|%[a-z_]*%?)@'
+      - pattern-not-regex: '(?i)[?;&](?:password|passwd|pwd)=(?:pass|password|pwd|secret|changeme|example|placeholder|dummy|xxx+|\$\{[^}]*\}|\{\{[^}]*\}\}|<[^>]*>|%[a-z_]*%?)(?=[&;"\s]|$)'

@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/db"
 )
@@ -126,6 +127,36 @@ func TestHTTPCodeBlockEscapesBacktickFence(t *testing.T) {
 	}
 	if !strings.HasSuffix(block, "````\n\n") {
 		t.Fatalf("围栏应以加长后的反引号收尾:\n%s", block)
+	}
+}
+
+func TestFindingsExportShowsSourceLeadFields(t *testing.T) {
+	f := packetFinding()
+	f.SourceRuleID = "audit.java.sql-concat-taint"
+	f.SourceLead = "audit.java.sql-concat-taint@src/main/java/com/x/UserController.java:88"
+	md := FindingsMarkdown([]*db.DBFinding{f}, time.Now())
+	for _, want := range []string{"**来源规则**", f.SourceRuleID, "**来源线索**", f.SourceLead} {
+		if !strings.Contains(md, want) {
+			t.Fatalf("summary markdown missing %q:\n%s", want, md)
+		}
+	}
+	single := SingleFindingMarkdown(f, time.Now())
+	for _, want := range []string{"**来源规则**", f.SourceRuleID, "**来源线索**", f.SourceLead} {
+		if !strings.Contains(single, want) {
+			t.Fatalf("single markdown missing %q:\n%s", want, single)
+		}
+	}
+	csv := string(FindingsCSV([]*db.DBFinding{f}))
+	for _, want := range []string{"来源规则", "来源线索", f.SourceRuleID, f.SourceLead} {
+		if !strings.Contains(csv, want) {
+			t.Fatalf("CSV missing %q:\n%s", want, csv)
+		}
+	}
+	html := FindingsHTML([]*db.DBFinding{f}, time.Now())
+	for _, want := range []string{"来源规则", f.SourceRuleID, "来源线索", f.SourceLead} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("HTML missing %q", want)
+		}
 	}
 }
 
@@ -590,5 +621,29 @@ func TestPacketRefsOnlyRendersNothing(t *testing.T) {
 	csv := string(FindingsCSV([]*db.DBFinding{f}))
 	if !strings.Contains(csv, ",1,42") {
 		t.Fatalf("CSV 应仍能输出报文数量与接口 id:\n%s", csv)
+	}
+}
+
+// ---- 导出文件名：截断必须落在 rune 边界并保留 #id ----
+
+func TestFindingFilename(t *testing.T) {
+	normal := &db.DBFinding{ID: 123, Severity: "critical", Name: "SQL注入"}
+	if got, want := FindingFilename(normal), "critical_SQL注入_#123.md"; got != want {
+		t.Fatalf("FindingFilename(normal) = %q, want %q", got, want)
+	}
+
+	long := &db.DBFinding{ID: 456, Severity: "high", Name: strings.Repeat("非常长的中文漏洞标题", 30)}
+	got := FindingFilename(long)
+	if !utf8.ValidString(got) {
+		t.Fatalf("FindingFilename(long) is not valid UTF-8: %q", got)
+	}
+	if !strings.HasSuffix(got, "_#456.md") {
+		t.Fatalf("FindingFilename(long) lost id suffix: %q", got)
+	}
+	if len(got) > 120 {
+		t.Fatalf("FindingFilename(long) length = %d, want <= 120", len(got))
+	}
+	if strings.ContainsRune(got, utf8.RuneError) {
+		t.Fatalf("FindingFilename(long) contains replacement rune: %q", got)
 	}
 }

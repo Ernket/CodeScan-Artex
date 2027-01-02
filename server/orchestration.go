@@ -2,7 +2,9 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"strconv"
@@ -567,6 +569,7 @@ func (s *Server) seedOrchestrationTools() {
 	s.reseedWorkerPrompt()            // worker 提示词:加否定结论证据门槛(一次性)
 	s.reseedWorkerPromptDeps()        // worker 提示词:加第三方依赖 ../deps 与按需反编译约定(一次性)
 	s.reseedPromptsSourceRef()        // planner/worker 提示词:加 sourceref 入口地图(一次性)
+	s.reseedPromptsSemgrepLeads()     // planner/worker 提示词:补 leads/拷打段/不可信数据声明(hash 安全,一次性)
 	s.reseedRetesterPromptSource()    // 漏洞复核提示词:写明 source_root 绝对路径(一次性)
 	s.seedReporterAgent()             // 预置「报告撰写」agent + 工具绑定 + finding 触发器(一次性)
 	s.upgradeReporterTriggerMessage() // 老库补迁移:让 reporter 回传 evidence_version(一次性)
@@ -598,7 +601,7 @@ func (s *Server) seedOrchestrationTools() {
 // 老库缺它不会放宽任何校验；bump 却会把用户在这 7 个工具上改过的描述一并刷回代码默认，
 // 代价比收益大。想立刻拿到新 schema 的库，用工具页的「恢复默认」。
 func (s *Server) refreshBuiltinToolSchemas() {
-	const flag = "tool_schema_refresh_v8_codeaudit_evidence"
+	const flag = "tool_schema_refresh_v9_leads_disposition"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -625,6 +628,8 @@ func (s *Server) refreshBuiltinToolSchemas() {
 	refreshBuiltin := map[string]bool{
 		"goal_met": true, "insert_assets": true, "list_facts": true,
 		"record_fact": true, "report_finding": true, "add_hint": true,
+		// v9: lead_ref / lead_refs 溯源参数、list_findings q/source 过滤、prove_goal 线索闸门。
+		"add_intent": true, "prove_goal": true, "list_findings": true,
 	}
 	for _, sd := range agent.BuiltinToolSeeds() {
 		if !refreshBuiltin[sd.Key] {
@@ -836,6 +841,167 @@ func (s *Server) reseedPromptsSourceRef() {
 			continue
 		}
 		log.Printf("[prompts] %s 提示词已追加新默认版本 v%d(sourceref 入口地图,一次性)", key, ver)
+	}
+}
+
+// settingSemgrepLeadsPromptMigrated marks the upgrade that pushes the
+// sourceref leads guidance, the planner「拷打」paragraph, the untrusted-data
+// declaration, the head-snapshot-only leads scope note and head_limit guidance
+// into existing planner/worker prompts. v2 is required because DBs that already
+// ran v1 would otherwise keep the previous body forever; the upgrade is still
+// hash-safe (user edits preserved) and idempotent.
+const settingSemgrepLeadsPromptMigrated = "prompts_semgrep_leads_v2"
+
+type builtinPromptAction int
+
+const (
+	builtinPromptKeep builtinPromptAction = iota
+	builtinPromptInsert
+	builtinPromptNoop
+	builtinPromptUpgrade
+)
+
+// decideBuiltinPromptUpgrade mirrors finding_review.go's ensureBuiltinPrompt:
+// only a prompt still owned and untouched by the system is upgraded; user edits
+// are preserved. Kept as a pure function so the policy is testable offline.
+func decideBuiltinPromptUpgrade(hasCurrent bool, currentText, updatedBy, knownHash, tmpl string) builtinPromptAction {
+	if !hasCurrent {
+		return builtinPromptInsert
+	}
+	if currentText == tmpl {
+		return builtinPromptNoop
+	}
+	if updatedBy != "system" {
+		return builtinPromptKeep
+	}
+	if knownHash != "" && knownHash != hashPrompt(currentText) {
+		return builtinPromptKeep
+	}
+	return builtinPromptUpgrade
+}
+
+// upgradeBuiltinPromptTx is the hash-safe upgrade used by the planner/worker
+// migration (same rules as ensureBuiltinPrompt in finding_review.go). It
+// returns the hash that should be recorded as the last system-written body and
+// whether a new prompt version was inserted.
+func upgradeBuiltinPromptTx(tx *sql.Tx, agentID int64, tmpl, knownHash string) (string, bool, error) {
+	if agentID <= 0 {
+		return knownHash, false, nil
+	}
+	var current *int64
+	if err := tx.QueryRow(`SELECT current_prompt_id FROM agents WHERE id=$1`, agentID).Scan(&current); err != nil {
+		return knownHash, false, err
+	}
+	hasCurrent := current != nil
+	var text string
+	var by sql.NullString
+	if hasCurrent {
+		err := tx.QueryRow(`SELECT template_text, updated_by FROM agent_prompts WHERE id=$1`, *current).Scan(&text, &by)
+		if errors.Is(err, sql.ErrNoRows) {
+			return knownHash, false, nil
+		}
+		if err != nil {
+			return knownHash, false, err
+		}
+	}
+	switch decideBuiltinPromptUpgrade(hasCurrent, text, by.String, knownHash, tmpl) {
+	case builtinPromptNoop:
+		return hashPrompt(tmpl), false, nil
+	case builtinPromptKeep:
+		return knownHash, false, nil
+	}
+	note := "内置默认"
+	if hasCurrent {
+		note = "升级为最新内置版"
+	}
+	const insert = `INSERT INTO agent_prompts(agent_id,version,template_text,note,updated_by)
+VALUES ($1, COALESCE((SELECT max(version) FROM agent_prompts WHERE agent_id=$1), 0) + 1, $2, $3, 'system') RETURNING id`
+	var pid int64
+	if err := tx.QueryRow(insert, agentID, tmpl, note).Scan(&pid); err != nil {
+		return knownHash, false, err
+	}
+	if _, err := tx.Exec(`UPDATE agents SET current_prompt_id=$1 WHERE id=$2`, pid, agentID); err != nil {
+		return knownHash, false, err
+	}
+	return hashPrompt(tmpl), true, nil
+}
+
+// reseedPromptsSemgrepLeads pushes the latest built-in planner/worker prompts
+// into existing databases. It has to be a migration because SeedPromptIfEmpty is
+// first-insert-only, and prompts_sourceref_v2 was already marked on DBs started
+// between 12-03 and 12-12 — before the leads guidance (12-12) and the planner
+// 「拷打」paragraph (12-16) existed. Those DBs would otherwise never receive them.
+//
+// Unlike the older ResetPromptToDefault migrations, this one is hash-safe: it
+// upgrades only prompts still owned by the system (updated_by='system' and hash
+// unchanged); user-edited prompts are left untouched. The flag is only set after
+// a successful commit so a transient DB failure retries on the next startup
+// (the upgrade itself is idempotent).
+func (s *Server) reseedPromptsSemgrepLeads() {
+	const flag = settingSemgrepLeadsPromptMigrated
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	resetFailed := false
+	defer func() {
+		if !resetFailed {
+			_ = s.m.pg.SetSetting(flag, "true")
+		}
+	}()
+	seeds := agent.BuiltinPromptSeeds()
+	tx, err := s.m.pg.Begin()
+	if err != nil {
+		log.Printf("[prompts] 开启 semgrep leads 提示词迁移事务失败: %v", err)
+		resetFailed = true
+		return
+	}
+	defer tx.Rollback()
+	for _, key := range []string{"planner", "worker"} {
+		tmpl := seeds[key]
+		if tmpl == "" {
+			log.Printf("[prompts] %s 没有代码默认提示词，跳过 semgrep leads 迁移", key)
+			continue
+		}
+		var agentID int64
+		err := tx.QueryRow(`SELECT id FROM agents WHERE key=$1`, key).Scan(&agentID)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue // 尚无 agent 行：seedPrompts 会直接 seed 最新默认
+		}
+		if err != nil {
+			log.Printf("[prompts] %s 读取 agent 行失败，semgrep leads 迁移将重试: %v", key, err)
+			resetFailed = true
+			return
+		}
+		hashKey := key + "_prompt_hash"
+		var knownHash string
+		err = tx.QueryRow(`SELECT value FROM settings WHERE key=$1`, hashKey).Scan(&knownHash)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			log.Printf("[prompts] %s 读取提示词哈希失败，semgrep leads 迁移将重试: %v", key, err)
+			resetFailed = true
+			return
+		}
+		newHash, changed, err := upgradeBuiltinPromptTx(tx, agentID, tmpl, knownHash)
+		if err != nil {
+			log.Printf("[prompts] %s semgrep leads 提示词升级失败，迁移将重试: %v", key, err)
+			resetFailed = true
+			return
+		}
+		if newHash != "" && (changed || newHash != knownHash) {
+			if _, err := tx.Exec(`INSERT INTO settings(key,value) VALUES ($1,$2)
+ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value, updated_at=now()`, hashKey, newHash); err != nil {
+				log.Printf("[prompts] %s 记录提示词哈希失败，迁移将重试: %v", key, err)
+				resetFailed = true
+				return
+			}
+		}
+		if changed {
+			log.Printf("[prompts] %s 提示词已升级为最新内置版(semgrep leads/拷打/不可信数据声明,一次性)", key)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		log.Printf("[prompts] 提交 semgrep leads 提示词迁移失败，下次启动重试: %v", err)
+		resetFailed = true
+		return
 	}
 }
 

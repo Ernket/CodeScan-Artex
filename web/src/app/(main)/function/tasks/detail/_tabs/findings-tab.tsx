@@ -7,6 +7,8 @@ import Link from "next/link";
 import { ArrowDownIcon, ArrowUpIcon, ArrowUpRightIcon, ChevronRightIcon } from "lucide-react";
 import { toast } from "sonner";
 
+import { PacketCoverageBadge } from "@/components/finding-packet-coverage-badge";
+import { PermissionBadge } from "@/components/permission-badge";
 import { StatusBadge } from "@/components/status-badge";
 import { FindingVersionImpact } from "@/components/source-history";
 import { Badge } from "@/components/ui/badge";
@@ -78,9 +80,20 @@ function Row({
               )}
             </div>
             <span className="truncate text-xs text-muted-foreground">{f.summary}</span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {/* 所需权限与全局「发现」同源：取自漏洞锚定的接口资产，未判定时显示「—」，
+                  不默认成「公开」。title 里带上接口，悬停可确认是哪个接口。 */}
+              <span
+                className="inline-flex shrink-0 items-center gap-1"
+                title={f.interface ? `接口：${f.interface}` : "该漏洞未锚定接口资产"}
+              >
+                <span className="text-[11px] text-muted-foreground">所需权限</span>
+                <PermissionBadge permission={f.permission} emptyText="—" />
+              </span>
+              <PacketCoverageBadge coverage={f.packet_coverage} />
+            </div>
           </div>
         </button>
-        <Badge variant="outline">流量证据 {f.traffic_count ?? 0} 条</Badge>
         {f.assets && f.assets.length > 0 && (
           <div className="hidden shrink-0 flex-wrap justify-end gap-1 sm:flex">
             {f.assets.slice(0, 2).map((a) => (
@@ -161,6 +174,14 @@ function Row({
           <pre className="overflow-auto rounded-md border bg-background p-3 font-mono text-xs whitespace-pre-wrap">
             {f.evidence}
           </pre>
+          {(f.source_lead || f.source_rule_id) && (
+            <div className="mt-3 flex flex-wrap items-center gap-1.5 text-xs">
+              <span className="text-muted-foreground font-medium">来源线索</span>
+              <code className="rounded bg-background px-1.5 py-0.5 font-mono break-all">
+                {f.source_lead || f.source_rule_id}
+              </code>
+            </div>
+          )}
         </div>
       )}
     </div>

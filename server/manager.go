@@ -1879,6 +1879,21 @@ func (t *Task) NotifyGoal(texts []string) {
 	t.Notify()
 }
 
+// NotifyLeads records that a static-scan lead set finished for this task (summary is
+// the pre-rendered "共 N 条线索（ERROR … / WARNING … / INFO …）" line) and wakes the
+// planner so the next round knows fresh leads are available. The planner-side
+// rendering of Kind=="leads" is owned by agent/planner.go.
+func (t *Task) NotifyLeads(summary string) {
+	summary = strings.TrimSpace(summary)
+	if summary == "" {
+		return
+	}
+	t.trigMu.Lock()
+	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "leads", Detail: summary})
+	t.trigMu.Unlock()
+	t.Notify()
+}
+
 // NotifyHint records that one OR MORE hints were added in a single add_hint call —
 // by the human via the main agent, or by cross-task orchestration — then wakes the
 // planner, so the next round is told "人新增了 N 条战略提示：…" and looks at them

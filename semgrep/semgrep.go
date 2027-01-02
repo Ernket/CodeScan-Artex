@@ -32,9 +32,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 //go:embed rules/*.yml
@@ -212,12 +216,72 @@ func executableInDir(dir string) (string, bool) {
 	for _, d := range dirs {
 		for _, name := range []string{"semgrep.exe", "semgrep"} {
 			p := filepath.Join(d, name)
-			if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
+			if isExecutableFile(p) {
 				return p, true
 			}
 		}
 	}
 	return "", false
+}
+
+// isExecutableFile reports whether p is a usable engine executable: a regular file,
+// and on Unix it must carry at least one execute bit. Directories, FIFOs, sockets and
+// devices are rejected so a typo cannot turn into a hang or a confusing exec error.
+func isExecutableFile(p string) bool {
+	fi, err := os.Stat(p)
+	if err != nil || fi.IsDir() || !fi.Mode().IsRegular() {
+		return false
+	}
+	if runtime.GOOS != "windows" && fi.Mode()&0o111 == 0 {
+		return false
+	}
+	return true
+}
+
+func isBareCommandName(b string) bool {
+	return filepath.VolumeName(b) == "" && filepath.Base(b) == b && !strings.ContainsAny(b, `/\`)
+}
+
+// resolveBinary resolves a selector and reports whether it actually resolved to a
+// candidate path. Bare command names are resolved ONLY through PATH; a miss never
+// falls back to the process working directory (a checkout with a `semgrep/` dir or
+// file must not silently become the configured engine). Explicit paths (containing a
+// separator or drive letter) are stat'ed directly.
+func resolveBinary(bin string) (resolved string, ok bool) {
+	b := strings.TrimSpace(bin)
+	if b == "" {
+		return "", false
+	}
+	if isBareCommandName(b) {
+		if p, err := exec.LookPath(b); err == nil {
+			if abs, aerr := filepath.Abs(p); aerr == nil {
+				p = abs
+			}
+			return p, true
+		}
+		return b, false
+	}
+	// An explicit path (or directory) must be absolute: cmd.Dir during a scan is the
+	// audited source root, so a relative value would resolve against uploaded source
+	// and could be hijacked by a same-named file in the archive.
+	abs, aerr := filepath.Abs(b)
+	if aerr != nil {
+		return b, false
+	}
+	fi, err := os.Stat(abs)
+	if err != nil {
+		return abs, false
+	}
+	if !fi.IsDir() {
+		return abs, true
+	}
+	if p, found := executableInDir(abs); found {
+		if a, e := filepath.Abs(p); e == nil {
+			p = a
+		}
+		return p, true
+	}
+	return abs, false
 }
 
 // ResolveBinary turns a configured selector into an executable path:
@@ -231,36 +295,8 @@ func executableInDir(dir string) (string, bool) {
 // Empty stays empty (disabled). A value that resolves to nothing is returned unchanged,
 // so callers can report the exact path/name that failed instead of "not found".
 func ResolveBinary(bin string) string {
-	b := strings.TrimSpace(bin)
-	if b == "" {
-		return ""
-	}
-	// A bare command name ("semgrep") is checked against PATH first. This matters when
-	// the working directory happens to contain a directory with the same name (the
-	// source checkout has semgrep/ at its root): Stat would otherwise mistake that
-	// directory for the configured selector and never consult PATH.
-	bare := filepath.VolumeName(b) == "" && filepath.Base(b) == b &&
-		!strings.ContainsAny(b, `/\`)
-	if bare {
-		if p, err := exec.LookPath(b); err == nil {
-			return p
-		}
-	}
-	if fi, err := os.Stat(b); err == nil {
-		if !fi.IsDir() {
-			return b
-		}
-		if p, ok := executableInDir(b); ok {
-			return p
-		}
-		return b
-	}
-	if !bare {
-		if p, err := exec.LookPath(b); err == nil {
-			return p
-		}
-	}
-	return b
+	p, _ := resolveBinary(bin)
+	return p
 }
 
 // ResolveRunner picks the engine to use.
@@ -275,10 +311,12 @@ func ResolveRunner(bin string) (Runner, error) {
 	if b == "" {
 		return Runner{}, fmt.Errorf("%w：未配置（请安装 Semgrep 后在系统设置或 semgrep.bin / ARTEX_SEMGREP_BIN 中指定）", ErrNotAvailable)
 	}
-	resolved := ResolveBinary(b)
-	fi, err := os.Stat(resolved)
-	if err != nil || fi.IsDir() {
+	resolved, ok := resolveBinary(b)
+	if !ok || !isExecutableFile(resolved) {
 		return Runner{}, fmt.Errorf("%w: %s", ErrNotAvailable, b)
+	}
+	if !filepath.IsAbs(resolved) {
+		return Runner{}, fmt.Errorf("%w: 可执行文件必须是绝对路径: %s", ErrNotAvailable, resolved)
 	}
 	return Runner{Bin: resolved}, nil
 }
@@ -291,20 +329,204 @@ func Available(bin string) error {
 	return err
 }
 
+// versionCache remembers --version output keyed by executable path + mtime + size, so
+// a long-lived server does not start an extra Python process for every scan. A changed
+// binary (upgrade) misses the cache automatically. Recent failures are cached too (with
+// a short TTL) so a broken or hanging executable does not cost a timeout on every scan;
+// a changed binary or an expired TTL lets a transient error recover.
+const (
+	versionProbeTimeout    = 10 * time.Second
+	versionProbeMinTimeout = 2 * time.Second
+	versionFailureTTL      = 5 * time.Minute
+)
+
+type versionCacheEntry struct {
+	modTime  int64
+	size     int64
+	version  string
+	failedAt int64 // unix nano; non-zero marks a recent failed probe
+}
+
+var versionCache struct {
+	mu      sync.Mutex
+	entries map[string]versionCacheEntry
+}
+
+func lookupVersionCache(bin string) (versionCacheEntry, bool) {
+	fi, err := os.Stat(bin)
+	if err != nil {
+		return versionCacheEntry{}, false
+	}
+	versionCache.mu.Lock()
+	defer versionCache.mu.Unlock()
+	e, ok := versionCache.entries[bin]
+	if !ok || e.modTime != fi.ModTime().UnixNano() || e.size != fi.Size() {
+		return versionCacheEntry{}, false
+	}
+	return e, true
+}
+
+func cachedVersion(bin string) (string, bool) {
+	e, ok := lookupVersionCache(bin)
+	if !ok || e.version == "" {
+		return "", false
+	}
+	return e.version, true
+}
+
+func versionProbeSuppressed(bin string) bool {
+	e, ok := lookupVersionCache(bin)
+	if !ok || e.failedAt == 0 {
+		return false
+	}
+	return time.Since(time.Unix(0, e.failedAt)) < versionFailureTTL
+}
+
+func storeVersionEntry(bin, version string, failedAt int64) {
+	fi, err := os.Stat(bin)
+	if err != nil {
+		return
+	}
+	versionCache.mu.Lock()
+	if versionCache.entries == nil {
+		versionCache.entries = map[string]versionCacheEntry{}
+	}
+	if len(versionCache.entries) >= 64 {
+		versionCache.entries = map[string]versionCacheEntry{}
+	}
+	versionCache.entries[bin] = versionCacheEntry{
+		modTime:  fi.ModTime().UnixNano(),
+		size:     fi.Size(),
+		version:  version,
+		failedAt: failedAt,
+	}
+	versionCache.mu.Unlock()
+}
+
+func storeVersion(bin, version string) {
+	version = strings.TrimSpace(version)
+	if version == "" {
+		return
+	}
+	storeVersionEntry(bin, version, 0)
+}
+
+func storeVersionFailure(bin string) {
+	storeVersionEntry(bin, "", time.Now().UnixNano())
+}
+
 // Version asks the engine for its version. Best effort: an unparseable version is
 // not a reason to abandon a scan, but it IS a reason to stop trusting
 // reproducibility, so the string is recorded with the run.
-func Version(ctx context.Context, r Runner) string {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, r.Bin, "--version")
-	cmd.Env = childEnv("")
-	out, err := cmd.Output()
-	if err != nil {
+//
+// The probe uses its own short timeout detached from the scan context: Run calls this
+// after the scan, and a scan that consumed almost all of its budget would otherwise
+// leave the child with a near-zero deadline and record an empty version for a good run.
+// settingsFile is passed through to childEnv for the same private-settings guarantee as
+// the scan itself.
+// maxVersionOutputBytes caps how much of `semgrep --version` stdout is read. A broken
+// or hostile executable must not be able to make the server buffer unbounded output.
+const maxVersionOutputBytes = 4 << 10
+
+// limitedOutput keeps at most max bytes of stdout and discards the rest without
+// failing the child's writes.
+type limitedOutput struct {
+	buf strings.Builder
+	max int
+}
+
+func (l *limitedOutput) Write(p []byte) (int, error) {
+	if l.max <= 0 {
+		l.max = maxVersionOutputBytes
+	}
+	if rem := l.max - l.buf.Len(); rem > 0 {
+		if len(p) > rem {
+			l.buf.Write(p[:rem])
+		} else {
+			l.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func (l *limitedOutput) String() string { return l.buf.String() }
+
+func Version(ctx context.Context, r Runner, settingsFile string) string {
+	return versionWithTimeout(ctx, r, settingsFile, versionProbeTimeout)
+}
+
+// versionWithTimeout is Version with an explicit probe budget, so Run can bound the
+// probe by the scan's remaining time.
+func versionWithTimeout(ctx context.Context, r Runner, settingsFile string, timeout time.Duration) string {
+	if v, ok := cachedVersion(r.Bin); ok {
+		return v
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// A canceled (shutdown/delete) scan should not delay teardown waiting on --version;
+	// a DeadlineExceeded scan that still succeeded should detach and record the version.
+	if errors.Is(ctx.Err(), context.Canceled) {
 		return ""
 	}
-	return strings.TrimSpace(string(out))
+	if versionProbeSuppressed(r.Bin) {
+		return ""
+	}
+	if timeout <= 0 || timeout > versionProbeTimeout {
+		timeout = versionProbeTimeout
+	}
+	base := context.WithoutCancel(ctx)
+	vctx, cancel := context.WithTimeout(base, timeout)
+	defer cancel()
+	cmd := exec.CommandContext(vctx, r.Bin, "--version")
+	cmd.Env = childEnv(settingsFile)
+	configureProcessGroup(cmd)
+	cmd.Cancel = func() error { return killProcessTree(cmd) }
+	cmd.WaitDelay = 2 * time.Second
+	var out limitedOutput
+	out.max = maxVersionOutputBytes
+	cmd.Stdout = &out
+	if err := cmd.Run(); err != nil {
+		storeVersionFailure(r.Bin)
+		return ""
+	}
+	v := strings.TrimSpace(out.String())
+	if v == "" {
+		storeVersionFailure(r.Bin)
+		return ""
+	}
+	storeVersion(r.Bin, v)
+	return v
 }
+
+// CachedVersion returns the previously probed version for bin when the executable file
+// is unchanged (same path, mtime and size). Unlike Version it never starts a process, so
+// cheap reuse decisions can compare engine versions without paying for a probe.
+func CachedVersion(bin string) (string, bool) {
+	r, err := ResolveRunner(bin)
+	if err != nil {
+		return "", false
+	}
+	return cachedVersion(r.Bin)
+}
+
+// maxRuleFileBytes caps one user-supplied rule file. A multi-megabyte YAML file is
+// either a mistake or an attempt to make every scan re-read a huge blob; 4 MiB is far
+// above any real Semgrep rule pack.
+const maxRuleFileBytes = 4 << 20
+
+// maxRuleFiles and maxRuleTotalBytes bound the whole user rule directory, so a huge
+// tree of tiny rules or a handful of near-limit files cannot make every scan spend
+// unbounded time parsing YAML.
+const (
+	maxRuleFiles      = 500
+	maxRuleTotalBytes = 32 << 20
+)
+
+// prepareRulesMu serializes cache validation/extraction inside this process. Cross-
+// process races are still handled by the re-check after rename, but in-process
+// serialization avoids one scan deleting a cache directory another just populated.
+var prepareRulesMu sync.Mutex
 
 // PrepareRules writes the embedded rule packs into cacheRoot/<hash>/ and returns that
 // directory plus the content hash.
@@ -319,6 +541,11 @@ func Version(ctx context.Context, r Runner) string {
 // reading a half-written pack reports a rule error rather than failing — the rule would
 // just silently stop matching. A rename that loses the race means the winner's copy is
 // already complete, which is exactly what we want.
+//
+// A cache directory is reused only when its .yml names and contents still match the
+// embedded packs exactly. Checking "at least one .yml exists" let a truncated, corrupted
+// or partially-deleted cache survive forever and silently scan with fewer rules; a
+// mismatch now triggers a clean re-extraction.
 func PrepareRules(cacheRoot string) (dir, hash string, err error) {
 	files, names, err := embeddedRules()
 	if err != nil {
@@ -327,11 +554,26 @@ func PrepareRules(cacheRoot string) (dir, hash string, err error) {
 	hash = hashFiles(files, names)
 
 	dir = filepath.Join(cacheRoot, hash)
-	if ok, _ := hasRuleFiles(dir); ok {
+	prepareRulesMu.Lock()
+	defer prepareRulesMu.Unlock()
+	if validRuleCache(dir, names, hash) {
 		return dir, hash, nil
 	}
 	if err := os.MkdirAll(cacheRoot, 0o755); err != nil {
 		return "", "", err
+	}
+	// A stale/corrupt cache directory is in the way of the rename (and may be what
+	// semgrep would read if we gave up). Move it aside under a unique name before
+	// removing it, so a concurrent process that is already reading the old cache never
+	// observes files disappearing one by one; if a concurrent process populated a valid
+	// one meanwhile, the re-check below still accepts it.
+	if _, statErr := os.Lstat(dir); statErr == nil {
+		if rerr := removeStaleRuleCache(dir); rerr != nil {
+			if validRuleCache(dir, names, hash) {
+				return dir, hash, nil
+			}
+			return "", "", rerr
+		}
 	}
 	tmp, err := os.MkdirTemp(cacheRoot, ".rules-*")
 	if err != nil {
@@ -344,9 +586,9 @@ func PrepareRules(cacheRoot string) (dir, hash string, err error) {
 		}
 	}
 	if rerr := os.Rename(tmp, dir); rerr != nil {
-		// Lost the race (or a stale dir is in the way). Use whatever is there only if
-		// it actually holds a rule pack; otherwise surface the original error.
-		if ok, _ := hasRuleFiles(dir); ok {
+		// Lost the race (or another process put a cache dir in the way). Use it only if
+		// it actually holds the complete expected pack; otherwise surface the error.
+		if validRuleCache(dir, names, hash) {
 			return dir, hash, nil
 		}
 		return "", "", rerr
@@ -354,18 +596,68 @@ func PrepareRules(cacheRoot string) (dir, hash string, err error) {
 	return dir, hash, nil
 }
 
-func hasRuleFiles(dir string) (bool, error) {
+// removeStaleRuleCache moves dir to a unique sibling name and then deletes it. Moving
+// first means a concurrent scanner reading the old cache keeps seeing a complete (if
+// stale) directory instead of a half-deleted one; the leftover temp name is removed in
+// the background of this call. If the rename itself fails (e.g. a reader holds a file
+// open on Windows), fall back to RemoveAll.
+func removeStaleRuleCache(dir string) error {
+	parent := filepath.Dir(dir)
+	placeholder, err := os.MkdirTemp(parent, ".rules-stale-*")
+	if err != nil {
+		return os.RemoveAll(dir)
+	}
+	// os.Rename needs the destination not to exist; the placeholder only reserved a
+	// unique name.
+	if rerr := os.Remove(placeholder); rerr != nil {
+		return os.RemoveAll(dir)
+	}
+	if rerr := os.Rename(dir, placeholder); rerr != nil {
+		return os.RemoveAll(dir)
+	}
+	// The stale tree is out of the way; deleting it is best-effort (a concurrent
+	// scanner may still hold a file open on Windows, and that must not block the new
+	// extraction).
+	_ = os.RemoveAll(placeholder)
+	return nil
+}
+
+// validRuleCache verifies that dir contains exactly the expected .yml rule files and
+// that their combined content hash matches hash. Any missing, extra, non-regular or
+// modified rule file makes the cache unusable so PrepareRules re-extracts it.
+func validRuleCache(dir string, names []string, hash string) bool {
 	ents, err := os.ReadDir(dir)
 	if err != nil {
-		return false, err
+		return false
 	}
-	n := 0
+	cached := make(map[string][]byte, len(names))
+	gotNames := make([]string, 0, len(names))
 	for _, e := range ents {
-		if !e.IsDir() && strings.HasSuffix(e.Name(), ".yml") {
-			n++
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".yml") {
+			continue
+		}
+		p := filepath.Join(dir, e.Name())
+		fi, lerr := os.Lstat(p)
+		if lerr != nil || !fi.Mode().IsRegular() || fi.Size() > maxRuleFileBytes {
+			return false
+		}
+		b, rerr := os.ReadFile(p)
+		if rerr != nil {
+			return false
+		}
+		cached[e.Name()] = b
+		gotNames = append(gotNames, e.Name())
+	}
+	if len(gotNames) != len(names) {
+		return false
+	}
+	sort.Strings(gotNames)
+	for i := range names {
+		if gotNames[i] != names[i] {
+			return false
 		}
 	}
-	return n > 0, nil
+	return hashFiles(cached, gotNames) == hash
 }
 
 // InspectRulesDir validates a user-maintained rule directory and returns its absolute
@@ -407,9 +699,29 @@ func InspectRulesDir(dir string) (absDir, hash string, err error) {
 
 	files := map[string][]byte{}
 	var names []string
+	var totalBytes int64
 	walkErr := filepath.WalkDir(abs, func(p string, d os.DirEntry, werr error) error {
 		if werr != nil {
 			return werr
+		}
+		rel, rerr := filepath.Rel(abs, p)
+		if rerr != nil {
+			return rerr
+		}
+		name := filepath.ToSlash(rel)
+		// Symlinks are rejected consistently for directories and rule files: a symlink
+		// directory would otherwise be silently skipped (WalkDir does not follow it)
+		// while a symlink .yml was rejected, giving two different outcomes for the same
+		// trick. Rejecting both keeps the rule surface exactly what is in this tree.
+		if d.Type()&os.ModeSymlink != 0 {
+			if fi, serr := os.Stat(p); serr == nil && fi.IsDir() {
+				return fmt.Errorf("semgrep: 规则目录包含符号链接目录，已拒绝：%s", name)
+			}
+			ext := strings.ToLower(filepath.Ext(d.Name()))
+			if ext == ".yml" || ext == ".yaml" {
+				return fmt.Errorf("semgrep: 规则文件不是普通文件（符号链接）：%s", name)
+			}
+			return fmt.Errorf("semgrep: 规则目录包含符号链接文件，已拒绝：%s", name)
 		}
 		if d.IsDir() {
 			if p != abs && d.Name() == ".git" {
@@ -421,15 +733,31 @@ func InspectRulesDir(dir string) (absDir, hash string, err error) {
 		if ext != ".yml" && ext != ".yaml" {
 			return nil
 		}
-		rel, rerr := filepath.Rel(abs, p)
-		if rerr != nil {
-			return rerr
+		if len(names) >= maxRuleFiles {
+			return fmt.Errorf("semgrep: 规则文件数量超过上限 %d（遇到 %s）", maxRuleFiles, name)
+		}
+		// Lstat (not Stat) lets us reject FIFOs, sockets, devices and symlinks: reading
+		// a FIFO blocks forever and a symlink could point outside the rules directory.
+		// Only regular files are accepted.
+		fi, lerr := os.Lstat(p)
+		if lerr != nil {
+			return lerr
+		}
+		if !fi.Mode().IsRegular() {
+			return fmt.Errorf("semgrep: 规则文件不是普通文件：%s", name)
+		}
+		if fi.Size() > maxRuleFileBytes {
+			return fmt.Errorf("semgrep: 规则文件过大：%s（%d 字节，上限 %d MiB）", name, fi.Size(), maxRuleFileBytes>>20)
+		}
+		if totalBytes+fi.Size() > maxRuleTotalBytes {
+			return fmt.Errorf("semgrep: 规则文件总大小超过上限 %d MiB（%s，当前累计 %d 字节）",
+				maxRuleTotalBytes>>20, name, totalBytes)
 		}
 		b, rerr := os.ReadFile(p)
 		if rerr != nil {
 			return rerr
 		}
-		name := filepath.ToSlash(rel)
+		totalBytes += int64(len(b))
 		files[name] = b
 		names = append(names, name)
 		return nil
@@ -441,7 +769,117 @@ func InspectRulesDir(dir string) (absDir, hash string, err error) {
 		return "", "", fmt.Errorf("semgrep: 规则目录中没有 .yml / .yaml 规则文件：%s", abs)
 	}
 	sort.Strings(names)
+	// Basic structural validation: every file must be a valid Semgrep rule document with
+	// at least one rule, each carrying an id and the metadata columns leads.txt depends
+	// on. A typo or truncated YAML otherwise becomes a semgrep "rule error" that is easy
+	// to miss while the scan silently matches nothing.
+	for _, n := range names {
+		if verr := validateRuleFile(n, files[n]); verr != nil {
+			return "", "", verr
+		}
+	}
 	return abs, hashFiles(files, names), nil
+}
+
+// ruleMetadataFields are the metadata keys validated as string scalars. subcategory,
+// confidence and audit-hint are required; category and impact are optional but must
+// still be strings when present (a number/boolean there is a rule-authoring mistake
+// that would otherwise silently decode as text in leads.txt).
+var ruleMetadataFields = []string{"category", "subcategory", "confidence", "impact", "audit-hint"}
+
+func yamlDeref(n *yaml.Node) *yaml.Node {
+	for n != nil && n.Kind == yaml.AliasNode {
+		n = n.Alias
+	}
+	return n
+}
+
+func yamlMapValue(m *yaml.Node, key string) *yaml.Node {
+	m = yamlDeref(m)
+	if m == nil || m.Kind != yaml.MappingNode {
+		return nil
+	}
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		k := yamlDeref(m.Content[i])
+		if k != nil && k.Value == key {
+			return yamlDeref(m.Content[i+1])
+		}
+	}
+	return nil
+}
+
+func validateRuleFile(name string, b []byte) error {
+	if strings.TrimSpace(string(b)) == "" {
+		return fmt.Errorf("semgrep: 规则文件为空：%s", name)
+	}
+	var doc yaml.Node
+	if err := yaml.Unmarshal(b, &doc); err != nil {
+		return fmt.Errorf("semgrep: 规则文件 %s 不是合法 YAML: %v", name, err)
+	}
+	root := &doc
+	if root.Kind == yaml.DocumentNode {
+		if len(root.Content) == 0 {
+			return fmt.Errorf("semgrep: 规则文件 %s 未定义任何规则（缺少 rules 列表）", name)
+		}
+		root = yamlDeref(root.Content[0])
+	}
+	rulesNode := yamlMapValue(root, "rules")
+	if rulesNode == nil || rulesNode.Kind != yaml.SequenceNode || len(rulesNode.Content) == 0 {
+		return fmt.Errorf("semgrep: 规则文件 %s 未定义任何规则（缺少 rules 列表）", name)
+	}
+	for i, rn := range rulesNode.Content {
+		rn = yamlDeref(rn)
+		if rn == nil || rn.Kind != yaml.MappingNode {
+			return fmt.Errorf("semgrep: 规则文件 %s 第 %d 条规则格式错误（应为映射）", name, i+1)
+		}
+		idNode := yamlMapValue(rn, "id")
+		id := ""
+		if idNode != nil && !(idNode.Kind == yaml.ScalarNode && idNode.Tag == "!!null") {
+			if idNode.Kind != yaml.ScalarNode || idNode.Tag != "!!str" {
+				return fmt.Errorf("semgrep: 规则文件 %s 第 %d 条规则的 id 必须是字符串标量（当前类型 %s）", name, i+1, idNode.Tag)
+			}
+			id = strings.TrimSpace(idNode.Value)
+		}
+		if id == "" {
+			return fmt.Errorf("semgrep: 规则文件 %s 第 %d 条规则缺少 id", name, i+1)
+		}
+		metaNode := yamlMapValue(rn, "metadata")
+		if metaNode != nil && metaNode.Kind == yaml.ScalarNode && metaNode.Tag == "!!null" {
+			metaNode = nil
+		}
+		if metaNode != nil && metaNode.Kind != yaml.MappingNode {
+			return fmt.Errorf("semgrep: 规则文件 %s 规则 %s 的 metadata 必须是映射", name, id)
+		}
+		values := map[string]string{}
+		for _, field := range ruleMetadataFields {
+			n := yamlMapValue(metaNode, field)
+			if n == nil {
+				continue
+			}
+			if n.Kind == yaml.ScalarNode && n.Tag == "!!null" {
+				continue
+			}
+			if n.Kind != yaml.ScalarNode || n.Tag != "!!str" {
+				got := n.Tag
+				if n.Kind != yaml.ScalarNode {
+					got = "非标量"
+				}
+				return fmt.Errorf("semgrep: 规则文件 %s 规则 %s 的 metadata.%s 必须是字符串标量（当前类型 %s）",
+					name, id, field, got)
+			}
+			values[field] = n.Value
+		}
+		var missing []string
+		for _, field := range []string{"subcategory", "confidence", "audit-hint"} {
+			if strings.TrimSpace(values[field]) == "" {
+				missing = append(missing, field)
+			}
+		}
+		if len(missing) > 0 {
+			return fmt.Errorf("semgrep: 规则 %s 缺少必填 metadata：%s", id, strings.Join(missing, "/"))
+		}
+	}
+	return nil
 }
 
 // hashDir digests the rule files of an arbitrary rules directory. Used when a caller

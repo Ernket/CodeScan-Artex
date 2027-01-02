@@ -641,6 +641,11 @@ func (d *DB) snapshotTaskArchive(taskID int64, llmRecords io.Writer) (*TaskArchi
 		{"task_dreamer_batches", `SELECT * FROM task_dreamer_batches WHERE task_id=$1 ORDER BY id`, []any{taskID}},
 		{"task_scope", `SELECT * FROM task_scope WHERE task_id=$1 ORDER BY id`, []any{taskID}},
 		{"task_versions", `SELECT * FROM task_versions WHERE task_id=$1 ORDER BY created_at,id`, []any{taskID}},
+		// 静态扫描运行状态与线索处置台账：两者都随任务归属，归档后任务目录
+		// 也会整体移入包内，恢复时必须一起还原。旧归档包不含这两张表，恢复端
+		// 按可选表处理（raw 为空即 no-op）。
+		{"task_semgrep_runs", `SELECT * FROM task_semgrep_runs WHERE task_id=$1 ORDER BY task_id`, []any{taskID}},
+		{"task_lead_dispositions", `SELECT * FROM task_lead_dispositions WHERE task_id=$1 ORDER BY lead_key`, []any{taskID}},
 		{"findings", `SELECT * FROM findings WHERE task_id=$1 ORDER BY id`, []any{taskID}},
 		// Review history is task-owned through its finding. Archiving deletes
 		// findings (which cascades finding_retests), so the rows must travel in

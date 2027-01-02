@@ -85,7 +85,19 @@ func TestExtractZipUnlimited(t *testing.T) {
 	if stats.Files != 2 {
 		t.Errorf("应解出 2 个文件，实际 %d", stats.Files)
 	}
-	if _, err := os.Stat(filepath.Join(dest, "src", "main.go")); err != nil {
+	// 无限额路径必须真的写出内容：以前用 LimitReader(rc, -1) 会立刻 EOF，
+	// 每个文件都被解压成 0 字节而 stats.Files 仍然为 2。
+	if wantBytes := int64(len("package main\n") + len("# demo\n")); stats.Bytes != wantBytes {
+		t.Errorf("stats.Bytes = %d，期望 %d", stats.Bytes, wantBytes)
+	}
+	if got, err := os.ReadFile(filepath.Join(dest, "src", "main.go")); err != nil {
 		t.Errorf("包裹目录应被剥掉，src/main.go 不存在: %v", err)
+	} else if string(got) != "package main\n" {
+		t.Errorf("src/main.go 内容 = %q，期望 %q", got, "package main\n")
+	}
+	if got, err := os.ReadFile(filepath.Join(dest, "README.md")); err != nil {
+		t.Errorf("README.md 不存在: %v", err)
+	} else if string(got) != "# demo\n" {
+		t.Errorf("README.md 内容 = %q，期望 %q", got, "# demo\n")
 	}
 }

@@ -17,46 +17,465 @@ rules:
       confidence: MEDIUM
       impact: 远程命令执行
       audit-hint: >-
-        exec/execSync 是把整串交给 shell，只要请求输入进了这段字符串就成立（用反引号
-        或 + 拼接）。spawn/spawnSync 在 shell:false 且命令固定时安全，但参数里再拼
-        sh -c 就又等同 exec。eval / new Function 只要参数可控即成立。
+        exec/execSync、shelljs.exec 与 execa.command 是把整串交给 shell，请求输入进了
+        这段字符串即成立。spawn/spawnSync/execFile/cross-spawn 在 shell:false 且程序固定
+        时安全，但程序名可控、参数里出现 sh -c / bash -lc / cmd /c / powershell -Command，
+        或 options 带 shell:true 或 shell 值可控时又等同 exec。eval / new Function / 无 new
+        的 Function / 动态 import / vm / Worker 参数可控即成立。
+        Next.js 的 cookies()/headers() 源只收命名空间调用（nextHeaders.cookies() 等），裸导入调用需人工确认。
     mode: taint
     pattern-sources:
-      - pattern-either:
-          - pattern: $REQ.query
-          - pattern: $REQ.query.$P
-          - pattern: $REQ.query[$P]
-          - pattern: $REQ.body
-          - pattern: $REQ.body.$P
-          - pattern: $REQ.body[$P]
-          - pattern: $REQ.params
-          - pattern: $REQ.params.$P
-          - pattern: $REQ.params[$P]
-          - pattern: $REQ.headers
-          - pattern: $REQ.headers.$P
-          - pattern: $REQ.headers[$P]
-          - pattern: $REQ.cookies
-          - pattern: $REQ.cookies.$P
-          - pattern: $REQ.cookies[$P]
-          - pattern: $REQ.files
-          - pattern: $REQ.files.$P
+      # $REQ 收敛到 req / request，避免 document.body / response.body 等无关对象被当源。
+      - patterns:
+          - pattern-either:
+              - pattern: $REQ.query
+              - pattern: $REQ.query.$P
+              - pattern: $REQ.query[$P]
+              - pattern: $REQ.body
+              - pattern: $REQ.body.$P
+              - pattern: $REQ.body[$P]
+              - pattern: $REQ.params
+              - pattern: $REQ.params.$P
+              - pattern: $REQ.params[$P]
+              - pattern: $REQ.headers
+              - pattern: $REQ.headers.$P
+              - pattern: $REQ.headers[$P]
+              - pattern: $REQ.headers.get(...)
+              - pattern: $REQ.cookies
+              - pattern: $REQ.cookies.$P
+              - pattern: $REQ.cookies[$P]
+              - pattern: $REQ.cookies.get(...)
+              - pattern: $REQ.signedCookies
+              - pattern: $REQ.signedCookies.$P
+              - pattern: $REQ.signedCookies[$P]
+              - pattern: $REQ.files
+              - pattern: $REQ.files.$P
+              - pattern: $REQ.file
+              - pattern: $REQ.url
+              - pattern: $REQ.path
+              - pattern: $REQ.originalUrl
+              - pattern: $REQ.hostname
+              - pattern: $REQ.baseUrl
+              - pattern: $REQ.rawBody
+              - pattern: $REQ.rawHeaders
+              - pattern: $REQ.rawHeaders[$P]
+              - pattern: $REQ.subdomains
+              - pattern: $REQ.header(...)
+              - pattern: $REQ.param(...)
+              - pattern: $REQ.json()
+              - pattern: $REQ.formData()
+              - pattern: $REQ.text()
+              - pattern: $REQ.nextUrl
+              - pattern: $REQ.nextUrl.pathname
+              - pattern: $REQ.nextUrl.href
+              - pattern: $REQ.nextUrl.host
+              - pattern: $REQ.nextUrl.hostname
+              - pattern: $REQ.nextUrl.origin
+              - pattern: $REQ.nextUrl.query
+              - pattern: $REQ.nextUrl.hash
+              - pattern: $REQ.nextUrl.search
+              - pattern: $REQ.nextUrl.searchParams
+              - pattern: $REQ.nextUrl.searchParams.$P
+              - pattern: $REQ.nextUrl.searchParams[$P]
+              - pattern: $REQ.nextUrl.searchParams.get(...)
+              - pattern: $REQ.searchParams
+              - pattern: $REQ.searchParams.$P
+              - pattern: $REQ.searchParams[$P]
+              - pattern: $REQ.searchParams.get(...)
+          - metavariable-regex:
+              metavariable: $REQ
+              regex: (?i)^(req|request)$
+      # Express req.get：收敛到 req.get(...) 与字面量键的 request.get("Header")，
+      # 不与 HTTP 客户端 sink 的 request.get(URL) 同形，避免自命中。
+      - pattern: req.get(...)
+      - patterns:
+          - pattern: request.get($K)
+          - metavariable-regex:
+              metavariable: $K
+              regex: '^["''][^"'']*["'']$'
+      # Next.js App Router：cookies()/headers() 是全局函数，裸调用无法与本地同名
+      # 函数区分；收窄为 next/headers 的命名空间调用形态，裸导入调用见 hint 人工确认。
+      - patterns:
+          - pattern-either:
+              - pattern: $NEXT.cookies()
+              - pattern: $NEXT.cookies().get(...)
+              - pattern: $NEXT.headers()
+              - pattern: $NEXT.headers().get(...)
+          - metavariable-regex:
+              metavariable: $NEXT
+              regex: (?i)^(nextHeaders|nextCookies|nextH|next|headersModule|next_headers|nh)$
+      # Koa：ctx.query / ctx.params / ctx.request.body / ctx.headers / ctx.cookies。
+      - patterns:
+          - pattern-either:
+              - pattern: $CTX.query
+              - pattern: $CTX.query.$P
+              - pattern: $CTX.query[$P]
+              - pattern: $CTX.params
+              - pattern: $CTX.params.$P
+              - pattern: $CTX.params[$P]
+              - pattern: $CTX.request.body
+              - pattern: $CTX.request.body.$P
+              - pattern: $CTX.request.body[$P]
+              - pattern: $CTX.request.query
+              - pattern: $CTX.request.query.$P
+              - pattern: $CTX.request.query[$P]
+              - pattern: $CTX.request.headers
+              - pattern: $CTX.request.headers.$P
+              - pattern: $CTX.request.headers[$P]
+              - pattern: $CTX.request.header
+              - pattern: $CTX.request.header.$P
+              - pattern: $CTX.request.header[$P]
+              - pattern: $CTX.request.files
+              - pattern: $CTX.request.files.$P
+              - pattern: $CTX.request.files[$P]
+              - pattern: $CTX.request.get(...)
+              - pattern: $CTX.request.url
+              - pattern: $CTX.request.origin
+              - pattern: $CTX.request.rawBody
+              - pattern: $CTX.url
+              - pattern: $CTX.path
+              - pattern: $CTX.originalUrl
+              - pattern: $CTX.querystring
+              - pattern: $CTX.host
+              - pattern: $CTX.hostname
+              - pattern: $CTX.rawBody
+              - pattern: $CTX.headers
+              - pattern: $CTX.headers.$P
+              - pattern: $CTX.headers[$P]
+              - pattern: $CTX.headers.get(...)
+              - pattern: $CTX.cookies
+              - pattern: $CTX.cookies.$P
+              - pattern: $CTX.cookies[$P]
+              - pattern: $CTX.cookies.get(...)
+              - pattern: $CTX.get(...)
+          - metavariable-regex:
+              metavariable: $CTX
+              regex: (?i)^(ctx|context|koaCtx|koaContext)$
     pattern-sinks:
       - pattern-either:
           - pattern: exec(...)
           - pattern: execSync(...)
           - pattern: child_process.exec(...)
           - pattern: child_process.execSync(...)
-          - pattern: "child_process.spawn($CMD, $ARGS, { ..., shell: true, ... })"
-          - pattern: "spawn($CMD, $ARGS, { ..., shell: true, ... })"
+          - pattern: cp.exec(...)
+          - pattern: cp.execSync(...)
           - pattern: eval(...)
-          - pattern: new Function(...)
           - pattern: vm.runInNewContext(...)
           - pattern: vm.runInThisContext(...)
+          - pattern: vm.runInContext(...)
+      # 程序名（第一个参数）本身可控：execFile/spawn 的 shell:false 也挡不住。
+      - patterns:
+          - pattern-either:
+              - pattern: spawn($SINK, ...)
+              - pattern: spawnSync($SINK, ...)
+              - pattern: execFile($SINK, ...)
+              - pattern: execFileSync($SINK, ...)
+              - pattern: child_process.spawn($SINK, ...)
+              - pattern: child_process.spawnSync($SINK, ...)
+              - pattern: child_process.execFile($SINK, ...)
+              - pattern: child_process.execFileSync($SINK, ...)
+              - pattern: cp.spawn($SINK, ...)
+              - pattern: cp.spawnSync($SINK, ...)
+              - pattern: cp.execFile($SINK, ...)
+              - pattern: cp.execFileSync($SINK, ...)
+              - pattern: fork($SINK, ...)
+              - pattern: child_process.fork($SINK, ...)
+              - pattern: cp.fork($SINK, ...)
+              - pattern: require("child_process").exec($SINK, ...)
+              - pattern: require("child_process").execSync($SINK, ...)
+              - pattern: require("child_process").spawn($SINK, ...)
+              - pattern: require("child_process").spawnSync($SINK, ...)
+              - pattern: require("child_process").execFile($SINK, ...)
+              - pattern: require("child_process").execFileSync($SINK, ...)
+              - pattern: execa($SINK, ...)
+              - pattern: execa.sync($SINK, ...)
+              - pattern: execa.command($SINK, ...)
+              - pattern: execa.commandSync($SINK, ...)
+              - pattern: shell.exec($SINK, ...)
+              - pattern: sh.exec($SINK, ...)
+              - pattern: shelljs.exec($SINK, ...)
+              - pattern: crossSpawn($SINK, ...)
+              - pattern: crossSpawn.sync($SINK, ...)
+          - focus-metavariable: $SINK
+      # spawn/execFile 列表形式：程序是 shell，-c / /c / -Command 之后是命令文本。
+      - patterns:
+          - pattern-either:
+              - pattern: $FN("sh", ["-c", $SINK], ...)
+              - pattern: $FN("sh", ["-lc", $SINK], ...)
+              - pattern: $FN("bash", ["-c", $SINK], ...)
+              - pattern: $FN("bash", ["-lc", $SINK], ...)
+              - pattern: $FN("/bin/sh", ["-c", $SINK], ...)
+              - pattern: $FN("/bin/bash", ["-c", $SINK], ...)
+              - pattern: $FN("/bin/bash", ["-lc", $SINK], ...)
+              - pattern: $FN("/usr/bin/bash", ["-c", $SINK], ...)
+              - pattern: $FN("/usr/bin/bash", ["-lc", $SINK], ...)
+              - pattern: $FN("cmd", ["/c", $SINK], ...)
+              - pattern: $FN("cmd.exe", ["/c", $SINK], ...)
+              - pattern: $FN("powershell", ["-Command", $SINK], ...)
+              - pattern: $FN("powershell.exe", ["-Command", $SINK], ...)
+              - pattern: $FN("pwsh", ["-c", $SINK], ...)
+              - pattern: child_process.$FN("sh", ["-c", $SINK], ...)
+              - pattern: child_process.$FN("sh", ["-lc", $SINK], ...)
+              - pattern: child_process.$FN("bash", ["-c", $SINK], ...)
+              - pattern: child_process.$FN("bash", ["-lc", $SINK], ...)
+              - pattern: child_process.$FN("/bin/sh", ["-c", $SINK], ...)
+              - pattern: child_process.$FN("/bin/bash", ["-c", $SINK], ...)
+              - pattern: child_process.$FN("/bin/bash", ["-lc", $SINK], ...)
+              - pattern: child_process.$FN("/usr/bin/bash", ["-c", $SINK], ...)
+              - pattern: child_process.$FN("/usr/bin/bash", ["-lc", $SINK], ...)
+              - pattern: child_process.$FN("cmd", ["/c", $SINK], ...)
+              - pattern: child_process.$FN("cmd.exe", ["/c", $SINK], ...)
+              - pattern: child_process.$FN("powershell", ["-Command", $SINK], ...)
+              - pattern: child_process.$FN("powershell.exe", ["-Command", $SINK], ...)
+              - pattern: child_process.$FN("pwsh", ["-c", $SINK], ...)
+              - pattern: cp.$FN("sh", ["-c", $SINK], ...)
+              - pattern: cp.$FN("sh", ["-lc", $SINK], ...)
+              - pattern: cp.$FN("bash", ["-c", $SINK], ...)
+              - pattern: cp.$FN("bash", ["-lc", $SINK], ...)
+              - pattern: cp.$FN("/bin/sh", ["-c", $SINK], ...)
+              - pattern: cp.$FN("/bin/bash", ["-c", $SINK], ...)
+              - pattern: cp.$FN("/bin/bash", ["-lc", $SINK], ...)
+              - pattern: cp.$FN("/usr/bin/bash", ["-c", $SINK], ...)
+              - pattern: cp.$FN("/usr/bin/bash", ["-lc", $SINK], ...)
+              - pattern: cp.$FN("cmd", ["/c", $SINK], ...)
+              - pattern: cp.$FN("cmd.exe", ["/c", $SINK], ...)
+              - pattern: cp.$FN("powershell", ["-Command", $SINK], ...)
+              - pattern: cp.$FN("powershell.exe", ["-Command", $SINK], ...)
+              - pattern: cp.$FN("pwsh", ["-c", $SINK], ...)
+          - metavariable-regex:
+              metavariable: $FN
+              regex: ^(spawn|spawnSync|execFile|execFileSync)$
+          - focus-metavariable: $SINK
+      # 动态求值 / 模块加载 / Worker 的源码或模块参数可控即执行。
+      - patterns:
+          - pattern-either:
+              - pattern: new Function(..., $SINK, ...)
+              - pattern: Function(..., $SINK, ...)
+              - pattern: import($SINK)
+              - pattern: new vm.Script($SINK, ...)
+              - pattern: require($SINK)
+              - pattern: setTimeout($SINK, ...)
+              - pattern: setInterval($SINK, ...)
+              - pattern: new Worker($SINK, ...)
+          - focus-metavariable: $SINK
+      # 三参 spawn/execFile + shell:true：保留整调用匹配（命令或参数受污染都成立）。
+      - pattern-either:
+          - pattern: "spawn($CMD, $ARGS, { ..., shell: true, ... })"
+          - pattern: "child_process.spawn($CMD, $ARGS, { ..., shell: true, ... })"
+          - pattern: "spawnSync($CMD, $ARGS, { ..., shell: true, ... })"
+          - pattern: "child_process.spawnSync($CMD, $ARGS, { ..., shell: true, ... })"
+          - pattern: "execFile($CMD, $ARGS, { ..., shell: true, ... })"
+          - pattern: "child_process.execFile($CMD, $ARGS, { ..., shell: true, ... })"
+          - pattern: "execFileSync($CMD, $ARGS, { ..., shell: true, ... })"
+          - pattern: "child_process.execFileSync($CMD, $ARGS, { ..., shell: true, ... })"
+      # 两参 spawn/execFile + shell:true（现有规则只认三参，两参完全漏报）。
+      - patterns:
+          - pattern-either:
+              - pattern: "spawn($CMD, { ..., shell: true, ... })"
+              - pattern: "child_process.spawn($CMD, { ..., shell: true, ... })"
+              - pattern: "spawnSync($CMD, { ..., shell: true, ... })"
+              - pattern: "child_process.spawnSync($CMD, { ..., shell: true, ... })"
+              - pattern: "execFile($CMD, { ..., shell: true, ... })"
+              - pattern: "child_process.execFile($CMD, { ..., shell: true, ... })"
+              - pattern: "execFileSync($CMD, { ..., shell: true, ... })"
+              - pattern: "child_process.execFileSync($CMD, { ..., shell: true, ... })"
+          - focus-metavariable: $CMD
+      # options.shell 本身可控（请求输入决定 shell 值）。
+      - patterns:
+          - pattern-either:
+              - pattern: "spawn($CMD, $ARGS, { ..., shell: $SINK, ... })"
+              - pattern: "child_process.spawn($CMD, $ARGS, { ..., shell: $SINK, ... })"
+              - pattern: "cp.spawn($CMD, $ARGS, { ..., shell: $SINK, ... })"
+              - pattern: "spawnSync($CMD, $ARGS, { ..., shell: $SINK, ... })"
+              - pattern: "child_process.spawnSync($CMD, $ARGS, { ..., shell: $SINK, ... })"
+              - pattern: "cp.spawnSync($CMD, $ARGS, { ..., shell: $SINK, ... })"
+              - pattern: "execFile($CMD, $ARGS, { ..., shell: $SINK, ... })"
+              - pattern: "child_process.execFile($CMD, $ARGS, { ..., shell: $SINK, ... })"
+              - pattern: "cp.execFile($CMD, $ARGS, { ..., shell: $SINK, ... })"
+              - pattern: "execFileSync($CMD, $ARGS, { ..., shell: $SINK, ... })"
+              - pattern: "child_process.execFileSync($CMD, $ARGS, { ..., shell: $SINK, ... })"
+              - pattern: "cp.execFileSync($CMD, $ARGS, { ..., shell: $SINK, ... })"
+          - focus-metavariable: $SINK
+      - patterns:
+          - pattern-either:
+              - pattern: "spawn($CMD, { ..., shell: $SINK, ... })"
+              - pattern: "child_process.spawn($CMD, { ..., shell: $SINK, ... })"
+              - pattern: "cp.spawn($CMD, { ..., shell: $SINK, ... })"
+              - pattern: "spawnSync($CMD, { ..., shell: $SINK, ... })"
+              - pattern: "child_process.spawnSync($CMD, { ..., shell: $SINK, ... })"
+              - pattern: "cp.spawnSync($CMD, { ..., shell: $SINK, ... })"
+              - pattern: "execFile($CMD, { ..., shell: $SINK, ... })"
+              - pattern: "child_process.execFile($CMD, { ..., shell: $SINK, ... })"
+              - pattern: "cp.execFile($CMD, { ..., shell: $SINK, ... })"
+              - pattern: "execFileSync($CMD, { ..., shell: $SINK, ... })"
+              - pattern: "child_process.execFileSync($CMD, { ..., shell: $SINK, ... })"
+              - pattern: "cp.execFileSync($CMD, { ..., shell: $SINK, ... })"
+          - focus-metavariable: $SINK
     pattern-sanitizers:
       - pattern-either:
           - pattern: parseInt(...)
           - pattern: Number(...)
           - pattern: parseFloat(...)
+    options:
+      taint_assume_safe_numbers: true
+
+  # 反序列化独立成条：yaml.load / node-serialize / v8.deserialize 输入可控即 RCE。
+  - id: audit.js.deserialization-taint
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: 不可信输入进入反序列化
+    metadata:
+      category: security
+      subcategory: deserialization
+      confidence: MEDIUM
+      impact: 反序列化 gadget 可直接 RCE
+      audit-hint: >-
+        node-serialize 的 unserialize、v8.deserialize 与 js-yaml 的 unsafeLoad 输入可控即成立。
+        js-yaml v4 的 load 默认使用安全 schema（旧版 v2/v3 的 load 等同 unsafeLoad），需结合
+        js-yaml 版本判断：v4 下 yaml.load 判误报，v3 及以下成立；yaml.safeLoad 恒安全。
+        JSON.parse 不是 gadget 入口；输入已做 schema 校验的仍需确认是否可构造对象。
+        Next.js 的 cookies()/headers() 源只收命名空间调用（nextHeaders.cookies() 等），裸导入调用需人工确认。
+    mode: taint
+    pattern-sources:
+      # $REQ 收敛到 req / request，避免 document.body / response.body 等无关对象被当源。
+      - patterns:
+          - pattern-either:
+              - pattern: $REQ.query
+              - pattern: $REQ.query.$P
+              - pattern: $REQ.query[$P]
+              - pattern: $REQ.body
+              - pattern: $REQ.body.$P
+              - pattern: $REQ.body[$P]
+              - pattern: $REQ.params
+              - pattern: $REQ.params.$P
+              - pattern: $REQ.params[$P]
+              - pattern: $REQ.headers
+              - pattern: $REQ.headers.$P
+              - pattern: $REQ.headers[$P]
+              - pattern: $REQ.headers.get(...)
+              - pattern: $REQ.cookies
+              - pattern: $REQ.cookies.$P
+              - pattern: $REQ.cookies[$P]
+              - pattern: $REQ.cookies.get(...)
+              - pattern: $REQ.signedCookies
+              - pattern: $REQ.signedCookies.$P
+              - pattern: $REQ.signedCookies[$P]
+              - pattern: $REQ.files
+              - pattern: $REQ.files.$P
+              - pattern: $REQ.file
+              - pattern: $REQ.url
+              - pattern: $REQ.path
+              - pattern: $REQ.originalUrl
+              - pattern: $REQ.hostname
+              - pattern: $REQ.baseUrl
+              - pattern: $REQ.rawBody
+              - pattern: $REQ.rawHeaders
+              - pattern: $REQ.rawHeaders[$P]
+              - pattern: $REQ.subdomains
+              - pattern: $REQ.header(...)
+              - pattern: $REQ.param(...)
+              - pattern: $REQ.json()
+              - pattern: $REQ.formData()
+              - pattern: $REQ.text()
+              - pattern: $REQ.nextUrl
+              - pattern: $REQ.nextUrl.pathname
+              - pattern: $REQ.nextUrl.href
+              - pattern: $REQ.nextUrl.host
+              - pattern: $REQ.nextUrl.hostname
+              - pattern: $REQ.nextUrl.origin
+              - pattern: $REQ.nextUrl.query
+              - pattern: $REQ.nextUrl.hash
+              - pattern: $REQ.nextUrl.search
+              - pattern: $REQ.nextUrl.searchParams
+              - pattern: $REQ.nextUrl.searchParams.$P
+              - pattern: $REQ.nextUrl.searchParams[$P]
+              - pattern: $REQ.nextUrl.searchParams.get(...)
+              - pattern: $REQ.searchParams
+              - pattern: $REQ.searchParams.$P
+              - pattern: $REQ.searchParams[$P]
+              - pattern: $REQ.searchParams.get(...)
+          - metavariable-regex:
+              metavariable: $REQ
+              regex: (?i)^(req|request)$
+      # Express req.get：收敛到 req.get(...) 与字面量键的 request.get("Header")，
+      # 不与 HTTP 客户端 sink 的 request.get(URL) 同形，避免自命中。
+      - pattern: req.get(...)
+      - patterns:
+          - pattern: request.get($K)
+          - metavariable-regex:
+              metavariable: $K
+              regex: '^["''][^"'']*["'']$'
+      # Next.js App Router：cookies()/headers() 是全局函数，裸调用无法与本地同名
+      # 函数区分；收窄为 next/headers 的命名空间调用形态，裸导入调用见 hint 人工确认。
+      - patterns:
+          - pattern-either:
+              - pattern: $NEXT.cookies()
+              - pattern: $NEXT.cookies().get(...)
+              - pattern: $NEXT.headers()
+              - pattern: $NEXT.headers().get(...)
+          - metavariable-regex:
+              metavariable: $NEXT
+              regex: (?i)^(nextHeaders|nextCookies|nextH|next|headersModule|next_headers|nh)$
+      # Koa：ctx.query / ctx.params / ctx.request.body / ctx.headers / ctx.cookies。
+      - patterns:
+          - pattern-either:
+              - pattern: $CTX.query
+              - pattern: $CTX.query.$P
+              - pattern: $CTX.query[$P]
+              - pattern: $CTX.params
+              - pattern: $CTX.params.$P
+              - pattern: $CTX.params[$P]
+              - pattern: $CTX.request.body
+              - pattern: $CTX.request.body.$P
+              - pattern: $CTX.request.body[$P]
+              - pattern: $CTX.request.query
+              - pattern: $CTX.request.query.$P
+              - pattern: $CTX.request.query[$P]
+              - pattern: $CTX.request.headers
+              - pattern: $CTX.request.headers.$P
+              - pattern: $CTX.request.headers[$P]
+              - pattern: $CTX.request.header
+              - pattern: $CTX.request.header.$P
+              - pattern: $CTX.request.header[$P]
+              - pattern: $CTX.request.files
+              - pattern: $CTX.request.files.$P
+              - pattern: $CTX.request.files[$P]
+              - pattern: $CTX.request.get(...)
+              - pattern: $CTX.request.url
+              - pattern: $CTX.request.origin
+              - pattern: $CTX.request.rawBody
+              - pattern: $CTX.url
+              - pattern: $CTX.path
+              - pattern: $CTX.originalUrl
+              - pattern: $CTX.querystring
+              - pattern: $CTX.host
+              - pattern: $CTX.hostname
+              - pattern: $CTX.rawBody
+              - pattern: $CTX.headers
+              - pattern: $CTX.headers.$P
+              - pattern: $CTX.headers[$P]
+              - pattern: $CTX.headers.get(...)
+              - pattern: $CTX.cookies
+              - pattern: $CTX.cookies.$P
+              - pattern: $CTX.cookies[$P]
+              - pattern: $CTX.cookies.get(...)
+              - pattern: $CTX.get(...)
+          - metavariable-regex:
+              metavariable: $CTX
+              regex: (?i)^(ctx|context|koaCtx|koaContext)$
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: yaml.load($SINK, ...)
+              - pattern: jsyaml.load($SINK, ...)
+              - pattern: yaml.unsafeLoad($SINK, ...)
+              - pattern: jsyaml.unsafeLoad($SINK, ...)
+              - pattern: require("js-yaml").unsafeLoad($SINK, ...)
+              - pattern: nodeSerialize.unserialize($SINK)
+              - pattern: serialize.unserialize($SINK)
+              - pattern: require("node-serialize").unserialize($SINK)
+              - pattern: v8.deserialize($SINK, ...)
+          - focus-metavariable: $SINK
     options:
       taint_assume_safe_numbers: true
 
@@ -71,28 +490,138 @@ rules:
       impact: 数据库数据泄露或篡改
       audit-hint: >-
         只看语句文本（第一个参数）。占位符写法（? / $1 且值放第二个数组参数）是安全的；
-        ${} 模板拼接、字符串 + 拼接才是注入。ORM 的 whereRaw / orderBy / select 拼接
-        同样按"字符串部分是否含输入"判断。
+        ${} 模板拼接、字符串 + 拼接才是注入。ORM 的 whereRaw / orderBy / select / from
+        拼接、Sequelize.literal、sqlite3 的 all/get/run/each/prepare 同样按"字符串部分
+        是否含输入"判断；表名/列名/排序方向由输入决定也算注入。
+        Next.js 的 cookies()/headers() 源只收命名空间调用（nextHeaders.cookies() 等），裸导入调用需人工确认。
     mode: taint
     pattern-sources:
-      - pattern-either:
-          - pattern: $REQ.query
-          - pattern: $REQ.query.$P
-          - pattern: $REQ.query[$P]
-          - pattern: $REQ.body
-          - pattern: $REQ.body.$P
-          - pattern: $REQ.body[$P]
-          - pattern: $REQ.params
-          - pattern: $REQ.params.$P
-          - pattern: $REQ.params[$P]
-          - pattern: $REQ.headers
-          - pattern: $REQ.headers.$P
-          - pattern: $REQ.headers[$P]
-          - pattern: $REQ.cookies
-          - pattern: $REQ.cookies.$P
-          - pattern: $REQ.cookies[$P]
-          - pattern: $REQ.files
-          - pattern: $REQ.files.$P
+      # $REQ 收敛到 req / request，避免 document.body / response.body 等无关对象被当源。
+      - patterns:
+          - pattern-either:
+              - pattern: $REQ.query
+              - pattern: $REQ.query.$P
+              - pattern: $REQ.query[$P]
+              - pattern: $REQ.body
+              - pattern: $REQ.body.$P
+              - pattern: $REQ.body[$P]
+              - pattern: $REQ.params
+              - pattern: $REQ.params.$P
+              - pattern: $REQ.params[$P]
+              - pattern: $REQ.headers
+              - pattern: $REQ.headers.$P
+              - pattern: $REQ.headers[$P]
+              - pattern: $REQ.headers.get(...)
+              - pattern: $REQ.cookies
+              - pattern: $REQ.cookies.$P
+              - pattern: $REQ.cookies[$P]
+              - pattern: $REQ.cookies.get(...)
+              - pattern: $REQ.signedCookies
+              - pattern: $REQ.signedCookies.$P
+              - pattern: $REQ.signedCookies[$P]
+              - pattern: $REQ.files
+              - pattern: $REQ.files.$P
+              - pattern: $REQ.file
+              - pattern: $REQ.url
+              - pattern: $REQ.path
+              - pattern: $REQ.originalUrl
+              - pattern: $REQ.hostname
+              - pattern: $REQ.baseUrl
+              - pattern: $REQ.rawBody
+              - pattern: $REQ.rawHeaders
+              - pattern: $REQ.rawHeaders[$P]
+              - pattern: $REQ.subdomains
+              - pattern: $REQ.header(...)
+              - pattern: $REQ.param(...)
+              - pattern: $REQ.json()
+              - pattern: $REQ.formData()
+              - pattern: $REQ.text()
+              - pattern: $REQ.nextUrl
+              - pattern: $REQ.nextUrl.pathname
+              - pattern: $REQ.nextUrl.href
+              - pattern: $REQ.nextUrl.host
+              - pattern: $REQ.nextUrl.hostname
+              - pattern: $REQ.nextUrl.origin
+              - pattern: $REQ.nextUrl.query
+              - pattern: $REQ.nextUrl.hash
+              - pattern: $REQ.nextUrl.search
+              - pattern: $REQ.nextUrl.searchParams
+              - pattern: $REQ.nextUrl.searchParams.$P
+              - pattern: $REQ.nextUrl.searchParams[$P]
+              - pattern: $REQ.nextUrl.searchParams.get(...)
+              - pattern: $REQ.searchParams
+              - pattern: $REQ.searchParams.$P
+              - pattern: $REQ.searchParams[$P]
+              - pattern: $REQ.searchParams.get(...)
+          - metavariable-regex:
+              metavariable: $REQ
+              regex: (?i)^(req|request)$
+      # Express req.get：收敛到 req.get(...) 与字面量键的 request.get("Header")，
+      # 不与 HTTP 客户端 sink 的 request.get(URL) 同形，避免自命中。
+      - pattern: req.get(...)
+      - patterns:
+          - pattern: request.get($K)
+          - metavariable-regex:
+              metavariable: $K
+              regex: '^["''][^"'']*["'']$'
+      # Next.js App Router：cookies()/headers() 是全局函数，裸调用无法与本地同名
+      # 函数区分；收窄为 next/headers 的命名空间调用形态，裸导入调用见 hint 人工确认。
+      - patterns:
+          - pattern-either:
+              - pattern: $NEXT.cookies()
+              - pattern: $NEXT.cookies().get(...)
+              - pattern: $NEXT.headers()
+              - pattern: $NEXT.headers().get(...)
+          - metavariable-regex:
+              metavariable: $NEXT
+              regex: (?i)^(nextHeaders|nextCookies|nextH|next|headersModule|next_headers|nh)$
+      # Koa：ctx.query / ctx.params / ctx.request.body / ctx.headers / ctx.cookies。
+      - patterns:
+          - pattern-either:
+              - pattern: $CTX.query
+              - pattern: $CTX.query.$P
+              - pattern: $CTX.query[$P]
+              - pattern: $CTX.params
+              - pattern: $CTX.params.$P
+              - pattern: $CTX.params[$P]
+              - pattern: $CTX.request.body
+              - pattern: $CTX.request.body.$P
+              - pattern: $CTX.request.body[$P]
+              - pattern: $CTX.request.query
+              - pattern: $CTX.request.query.$P
+              - pattern: $CTX.request.query[$P]
+              - pattern: $CTX.request.headers
+              - pattern: $CTX.request.headers.$P
+              - pattern: $CTX.request.headers[$P]
+              - pattern: $CTX.request.header
+              - pattern: $CTX.request.header.$P
+              - pattern: $CTX.request.header[$P]
+              - pattern: $CTX.request.files
+              - pattern: $CTX.request.files.$P
+              - pattern: $CTX.request.files[$P]
+              - pattern: $CTX.request.get(...)
+              - pattern: $CTX.request.url
+              - pattern: $CTX.request.origin
+              - pattern: $CTX.request.rawBody
+              - pattern: $CTX.url
+              - pattern: $CTX.path
+              - pattern: $CTX.originalUrl
+              - pattern: $CTX.querystring
+              - pattern: $CTX.host
+              - pattern: $CTX.hostname
+              - pattern: $CTX.rawBody
+              - pattern: $CTX.headers
+              - pattern: $CTX.headers.$P
+              - pattern: $CTX.headers[$P]
+              - pattern: $CTX.headers.get(...)
+              - pattern: $CTX.cookies
+              - pattern: $CTX.cookies.$P
+              - pattern: $CTX.cookies[$P]
+              - pattern: $CTX.cookies.get(...)
+              - pattern: $CTX.get(...)
+          - metavariable-regex:
+              metavariable: $CTX
+              regex: (?i)^(ctx|context|koaCtx|koaContext)$
     pattern-sinks:
       - patterns:
           - pattern-either:
@@ -105,6 +634,47 @@ rules:
               - pattern: $SEQ.query($SINK, ...)
               - pattern: $DB.whereRaw($SINK)
               - pattern: $DB.orderByRaw($SINK)
+          - focus-metavariable: $SINK
+      # sqlite3：db.all/get/run/each/prepare 的第一个参数是 SQL 文本。
+      - patterns:
+          - pattern-either:
+              - pattern: $DB.all($SINK, ...)
+              - pattern: $DB.get($SINK, ...)
+              - pattern: $DB.run($SINK, ...)
+              - pattern: $DB.each($SINK, ...)
+              - pattern: $DB.prepare($SINK, ...)
+          - metavariable-regex:
+              metavariable: $DB
+              regex: (?i)^(db|database|sqlite|sqlite3|sqliteDb|sqliteDB|stmt|statement|conn|connection)$
+          - focus-metavariable: $SINK
+      # knex 查询构造器：orderBy / select / from 的字符串部分受输入控制。
+      - patterns:
+          - pattern-either:
+              - pattern: $KNEX.orderBy($SINK, ...)
+              - pattern: $KNEX.select($SINK)
+              - pattern: $KNEX.select($SINK, ...)
+              - pattern: $KNEX.from($SINK)
+              - pattern: $KNEX.from($SINK, ...)
+          - metavariable-regex:
+              metavariable: $KNEX
+              regex: (?i)^(knex|qb|query|queryBuilder|trx|transaction|db|builder)$
+          - focus-metavariable: $SINK
+      # Sequelize.literal / sequelize.literal 直接拼接 SQL 片段。
+      - patterns:
+          - pattern: $SEQ.literal($SINK, ...)
+          - metavariable-regex:
+              metavariable: $SEQ
+              regex: (?i)^(sequelize|seq)$
+          - focus-metavariable: $SINK
+      # Prisma 的 $queryRawUnsafe / $executeRawUnsafe：方法名带 $，用 $M 绑定后
+      # 再用 metavariable-regex 精确匹配，避免把任意方法当成 sink。
+      - patterns:
+          - pattern-either:
+              - pattern: $PRISMA.$M($SINK)
+              - pattern: $PRISMA.$M($SINK, ...)
+          - metavariable-regex:
+              metavariable: $M
+              regex: ^\$(queryRawUnsafe|executeRawUnsafe)$
           - focus-metavariable: $SINK
     pattern-sanitizers:
       - pattern-either:
@@ -126,35 +696,145 @@ rules:
       impact: 任意文件读写、覆盖配置或落 webshell
       audit-hint: >-
         path.join(固定根, 输入) 不阻止 ..，必须 path.resolve 后校验前缀，或
-        path.basename 只取文件名。express 的 res.sendFile 默认不校验前缀，配合 ../
-        即可任意读取；res.download 同理。写入/删除类（writeFile / unlink / rm）
-        影响大于读取类。
+        path.basename 只取文件名。express 的 res.sendFile / res.sendfile 默认不校验前缀，
+        配合 ../ 即可任意读取；res.download 同理。写入/删除类（writeFile / unlink / rm /
+        rmdir / cp / symlink / chmod / truncate）影响大于读取类。
+        Next.js 的 cookies()/headers() 源只收命名空间调用（nextHeaders.cookies() 等），裸导入调用需人工确认。
     mode: taint
     pattern-sources:
-      - pattern-either:
-          - pattern: $REQ.query
-          - pattern: $REQ.query.$P
-          - pattern: $REQ.query[$P]
-          - pattern: $REQ.body
-          - pattern: $REQ.body.$P
-          - pattern: $REQ.body[$P]
-          - pattern: $REQ.params
-          - pattern: $REQ.params.$P
-          - pattern: $REQ.params[$P]
-          - pattern: $REQ.headers
-          - pattern: $REQ.headers.$P
-          - pattern: $REQ.headers[$P]
-          - pattern: $REQ.cookies
-          - pattern: $REQ.cookies.$P
-          - pattern: $REQ.cookies[$P]
-          - pattern: $REQ.files
-          - pattern: $REQ.files.$P
+      # $REQ 收敛到 req / request，避免 document.body / response.body 等无关对象被当源。
+      - patterns:
+          - pattern-either:
+              - pattern: $REQ.query
+              - pattern: $REQ.query.$P
+              - pattern: $REQ.query[$P]
+              - pattern: $REQ.body
+              - pattern: $REQ.body.$P
+              - pattern: $REQ.body[$P]
+              - pattern: $REQ.params
+              - pattern: $REQ.params.$P
+              - pattern: $REQ.params[$P]
+              - pattern: $REQ.headers
+              - pattern: $REQ.headers.$P
+              - pattern: $REQ.headers[$P]
+              - pattern: $REQ.headers.get(...)
+              - pattern: $REQ.cookies
+              - pattern: $REQ.cookies.$P
+              - pattern: $REQ.cookies[$P]
+              - pattern: $REQ.cookies.get(...)
+              - pattern: $REQ.signedCookies
+              - pattern: $REQ.signedCookies.$P
+              - pattern: $REQ.signedCookies[$P]
+              - pattern: $REQ.files
+              - pattern: $REQ.files.$P
+              - pattern: $REQ.file
+              - pattern: $REQ.url
+              - pattern: $REQ.path
+              - pattern: $REQ.originalUrl
+              - pattern: $REQ.hostname
+              - pattern: $REQ.baseUrl
+              - pattern: $REQ.rawBody
+              - pattern: $REQ.rawHeaders
+              - pattern: $REQ.rawHeaders[$P]
+              - pattern: $REQ.subdomains
+              - pattern: $REQ.header(...)
+              - pattern: $REQ.param(...)
+              - pattern: $REQ.json()
+              - pattern: $REQ.formData()
+              - pattern: $REQ.text()
+              - pattern: $REQ.nextUrl
+              - pattern: $REQ.nextUrl.pathname
+              - pattern: $REQ.nextUrl.href
+              - pattern: $REQ.nextUrl.host
+              - pattern: $REQ.nextUrl.hostname
+              - pattern: $REQ.nextUrl.origin
+              - pattern: $REQ.nextUrl.query
+              - pattern: $REQ.nextUrl.hash
+              - pattern: $REQ.nextUrl.search
+              - pattern: $REQ.nextUrl.searchParams
+              - pattern: $REQ.nextUrl.searchParams.$P
+              - pattern: $REQ.nextUrl.searchParams[$P]
+              - pattern: $REQ.nextUrl.searchParams.get(...)
+              - pattern: $REQ.searchParams
+              - pattern: $REQ.searchParams.$P
+              - pattern: $REQ.searchParams[$P]
+              - pattern: $REQ.searchParams.get(...)
+          - metavariable-regex:
+              metavariable: $REQ
+              regex: (?i)^(req|request)$
+      # Express req.get：收敛到 req.get(...) 与字面量键的 request.get("Header")，
+      # 不与 HTTP 客户端 sink 的 request.get(URL) 同形，避免自命中。
+      - pattern: req.get(...)
+      - patterns:
+          - pattern: request.get($K)
+          - metavariable-regex:
+              metavariable: $K
+              regex: '^["''][^"'']*["'']$'
+      # Next.js App Router：cookies()/headers() 是全局函数，裸调用无法与本地同名
+      # 函数区分；收窄为 next/headers 的命名空间调用形态，裸导入调用见 hint 人工确认。
+      - patterns:
+          - pattern-either:
+              - pattern: $NEXT.cookies()
+              - pattern: $NEXT.cookies().get(...)
+              - pattern: $NEXT.headers()
+              - pattern: $NEXT.headers().get(...)
+          - metavariable-regex:
+              metavariable: $NEXT
+              regex: (?i)^(nextHeaders|nextCookies|nextH|next|headersModule|next_headers|nh)$
+      # Koa：ctx.query / ctx.params / ctx.request.body / ctx.headers / ctx.cookies。
+      - patterns:
+          - pattern-either:
+              - pattern: $CTX.query
+              - pattern: $CTX.query.$P
+              - pattern: $CTX.query[$P]
+              - pattern: $CTX.params
+              - pattern: $CTX.params.$P
+              - pattern: $CTX.params[$P]
+              - pattern: $CTX.request.body
+              - pattern: $CTX.request.body.$P
+              - pattern: $CTX.request.body[$P]
+              - pattern: $CTX.request.query
+              - pattern: $CTX.request.query.$P
+              - pattern: $CTX.request.query[$P]
+              - pattern: $CTX.request.headers
+              - pattern: $CTX.request.headers.$P
+              - pattern: $CTX.request.headers[$P]
+              - pattern: $CTX.request.header
+              - pattern: $CTX.request.header.$P
+              - pattern: $CTX.request.header[$P]
+              - pattern: $CTX.request.files
+              - pattern: $CTX.request.files.$P
+              - pattern: $CTX.request.files[$P]
+              - pattern: $CTX.request.get(...)
+              - pattern: $CTX.request.url
+              - pattern: $CTX.request.origin
+              - pattern: $CTX.request.rawBody
+              - pattern: $CTX.url
+              - pattern: $CTX.path
+              - pattern: $CTX.originalUrl
+              - pattern: $CTX.querystring
+              - pattern: $CTX.host
+              - pattern: $CTX.hostname
+              - pattern: $CTX.rawBody
+              - pattern: $CTX.headers
+              - pattern: $CTX.headers.$P
+              - pattern: $CTX.headers[$P]
+              - pattern: $CTX.headers.get(...)
+              - pattern: $CTX.cookies
+              - pattern: $CTX.cookies.$P
+              - pattern: $CTX.cookies[$P]
+              - pattern: $CTX.cookies.get(...)
+              - pattern: $CTX.get(...)
+          - metavariable-regex:
+              metavariable: $CTX
+              regex: (?i)^(ctx|context|koaCtx|koaContext)$
     pattern-sinks:
       - patterns:
           - pattern-either:
               - pattern: $FS.readFile($SINK, ...)
               - pattern: $FS.readFileSync($SINK, ...)
               - pattern: $FS.createReadStream($SINK, ...)
+              - pattern: $FS.createWriteStream($SINK, ...)
               - pattern: $FS.writeFile($SINK, ...)
               - pattern: $FS.writeFileSync($SINK, ...)
               - pattern: $FS.appendFile($SINK, ...)
@@ -163,11 +843,88 @@ rules:
               - pattern: $FS.rm($SINK, ...)
               - pattern: $FS.rmSync($SINK, ...)
               - pattern: $FS.readdir($SINK, ...)
+              - pattern: $FS.readdirSync($SINK, ...)
               - pattern: $FS.statSync($SINK)
+              - pattern: $FS.lstat($SINK, ...)
+              - pattern: $FS.lstatSync($SINK, ...)
               - pattern: $FS.existsSync($SINK)
+              - pattern: $FS.open($SINK, ...)
+              - pattern: $FS.openSync($SINK, ...)
+              - pattern: $FS.mkdir($SINK, ...)
+              - pattern: $FS.mkdirSync($SINK, ...)
+              - pattern: $FS.realpath($SINK, ...)
+              - pattern: $FS.realpathSync($SINK, ...)
+              - pattern: $FS.copyFile($SINK, ...)
+              - pattern: $FS.copyFile($SRC, $SINK, ...)
+              - pattern: $FS.copyFileSync($SINK, ...)
+              - pattern: $FS.copyFileSync($SRC, $SINK, ...)
+              - pattern: $FS.rename($SINK, ...)
+              - pattern: $FS.rename($SRC, $SINK, ...)
+              - pattern: $FS.renameSync($SINK, ...)
+              - pattern: $FS.renameSync($SRC, $SINK, ...)
+              - pattern: $FS.appendFileSync($SINK, ...)
+              - pattern: $FS.cp($SINK, ...)
+              - pattern: $FS.cp($SRC, $SINK, ...)
+              - pattern: $FS.cpSync($SINK, ...)
+              - pattern: $FS.cpSync($SRC, $SINK, ...)
+              - pattern: $FS.rmdir($SINK, ...)
+              - pattern: $FS.rmdirSync($SINK)
+              - pattern: $FS.symlink($SINK, ...)
+              - pattern: $FS.symlink($SRC, $SINK, ...)
+              - pattern: $FS.symlinkSync($SINK, ...)
+              - pattern: $FS.symlinkSync($SRC, $SINK, ...)
+              - pattern: $FS.link($SINK, ...)
+              - pattern: $FS.link($SRC, $SINK, ...)
+              - pattern: $FS.linkSync($SINK, ...)
+              - pattern: $FS.linkSync($SRC, $SINK, ...)
+              - pattern: $FS.access($SINK, ...)
+              - pattern: $FS.accessSync($SINK, ...)
+              - pattern: $FS.chmod($SINK, ...)
+              - pattern: $FS.chmodSync($SINK, ...)
+              - pattern: $FS.truncate($SINK, ...)
+              - pattern: $FS.truncateSync($SINK, ...)
+              - pattern: $FS.watch($SINK, ...)
+              - pattern: $FS.watchFile($SINK, ...)
+              - pattern: $FS.stat($SINK, ...)
+              - pattern: $FS.readlink($SINK, ...)
+              - pattern: $FS.readlinkSync($SINK)
+              # fs.promises.*：显式列出，避免 $FS 绑定到 fs.promises 时的匹配差异。
+              - pattern: fs.promises.readFile($SINK, ...)
+              - pattern: fs.promises.writeFile($SINK, ...)
+              - pattern: fs.promises.appendFile($SINK, ...)
+              - pattern: fs.promises.unlink($SINK, ...)
+              - pattern: fs.promises.rm($SINK, ...)
+              - pattern: fs.promises.open($SINK, ...)
+              - pattern: fs.promises.mkdir($SINK, ...)
+              - pattern: fs.promises.readdir($SINK, ...)
+              - pattern: fs.promises.lstat($SINK, ...)
+              - pattern: fs.promises.realpath($SINK, ...)
+              - pattern: fs.promises.copyFile($SINK, ...)
+              - pattern: fs.promises.rename($SINK, ...)
+              - pattern: fs.promises.cp($SINK, ...)
+              - pattern: fs.promises.cp($SRC, $SINK, ...)
+              - pattern: fs.promises.rmdir($SINK, ...)
+              - pattern: fs.promises.symlink($SINK, ...)
+              - pattern: fs.promises.symlink($SRC, $SINK, ...)
+              - pattern: fs.promises.link($SINK, ...)
+              - pattern: fs.promises.link($SRC, $SINK, ...)
+              - pattern: fs.promises.access($SINK, ...)
+              - pattern: fs.promises.chmod($SINK, ...)
+              - pattern: fs.promises.truncate($SINK, ...)
+              - pattern: fs.promises.stat($SINK, ...)
+              - pattern: fs.promises.readlink($SINK, ...)
+          - focus-metavariable: $SINK
+      # express 响应对象：res.sendFile / res.sendfile / res.download 接收者收敛到响应对象。
+      - patterns:
+          - pattern-either:
               - pattern: $RES.sendFile($SINK)
               - pattern: $RES.sendFile($SINK, ...)
+              - pattern: $RES.sendfile($SINK)
+              - pattern: $RES.sendfile($SINK, ...)
               - pattern: $RES.download($SINK, ...)
+          - metavariable-regex:
+              metavariable: $RES
+              regex: (?i)^(res|response|reply|resp|serverResponse|httpResponse|.*Response)$
           - focus-metavariable: $SINK
     pattern-sanitizers:
       - pattern-either:
@@ -189,46 +946,205 @@ rules:
         看 URL 的 host 能否被输入整体改写（axios.get(req.query.url) 是典型 SSRF）；
         只有 path/query 可控时危害降级。内网黑名单可绕（302、DNS rebinding），
         看到黑名单仍判成立；白名单域名固定且输入只拼 path 的判误报。
+        request.get("Host") 字面量参数是请求头读取不是出站请求，已排除；源只收
+        req.get(...) / request.get("Header") 字面量键，避免与客户端 sink 同形。
+        Next.js 的 cookies()/headers() 源只收命名空间调用（nextHeaders.cookies() 等），裸导入调用需人工确认。
     mode: taint
     pattern-sources:
-      - pattern-either:
-          - pattern: $REQ.query
-          - pattern: $REQ.query.$P
-          - pattern: $REQ.query[$P]
-          - pattern: $REQ.body
-          - pattern: $REQ.body.$P
-          - pattern: $REQ.body[$P]
-          - pattern: $REQ.params
-          - pattern: $REQ.params.$P
-          - pattern: $REQ.params[$P]
-          - pattern: $REQ.headers
-          - pattern: $REQ.headers.$P
-          - pattern: $REQ.headers[$P]
-          - pattern: $REQ.cookies
-          - pattern: $REQ.cookies.$P
-          - pattern: $REQ.cookies[$P]
-          - pattern: $REQ.files
-          - pattern: $REQ.files.$P
+      # $REQ 收敛到 req / request，避免 document.body / response.body 等无关对象被当源。
+      - patterns:
+          - pattern-either:
+              - pattern: $REQ.query
+              - pattern: $REQ.query.$P
+              - pattern: $REQ.query[$P]
+              - pattern: $REQ.body
+              - pattern: $REQ.body.$P
+              - pattern: $REQ.body[$P]
+              - pattern: $REQ.params
+              - pattern: $REQ.params.$P
+              - pattern: $REQ.params[$P]
+              - pattern: $REQ.headers
+              - pattern: $REQ.headers.$P
+              - pattern: $REQ.headers[$P]
+              - pattern: $REQ.headers.get(...)
+              - pattern: $REQ.cookies
+              - pattern: $REQ.cookies.$P
+              - pattern: $REQ.cookies[$P]
+              - pattern: $REQ.cookies.get(...)
+              - pattern: $REQ.signedCookies
+              - pattern: $REQ.signedCookies.$P
+              - pattern: $REQ.signedCookies[$P]
+              - pattern: $REQ.files
+              - pattern: $REQ.files.$P
+              - pattern: $REQ.file
+              - pattern: $REQ.url
+              - pattern: $REQ.path
+              - pattern: $REQ.originalUrl
+              - pattern: $REQ.hostname
+              - pattern: $REQ.baseUrl
+              - pattern: $REQ.rawBody
+              - pattern: $REQ.rawHeaders
+              - pattern: $REQ.rawHeaders[$P]
+              - pattern: $REQ.subdomains
+              - pattern: $REQ.header(...)
+              - pattern: $REQ.param(...)
+              - pattern: $REQ.json()
+              - pattern: $REQ.formData()
+              - pattern: $REQ.text()
+              - pattern: $REQ.nextUrl
+              - pattern: $REQ.nextUrl.pathname
+              - pattern: $REQ.nextUrl.href
+              - pattern: $REQ.nextUrl.host
+              - pattern: $REQ.nextUrl.hostname
+              - pattern: $REQ.nextUrl.origin
+              - pattern: $REQ.nextUrl.query
+              - pattern: $REQ.nextUrl.hash
+              - pattern: $REQ.nextUrl.search
+              - pattern: $REQ.nextUrl.searchParams
+              - pattern: $REQ.nextUrl.searchParams.$P
+              - pattern: $REQ.nextUrl.searchParams[$P]
+              - pattern: $REQ.nextUrl.searchParams.get(...)
+              - pattern: $REQ.searchParams
+              - pattern: $REQ.searchParams.$P
+              - pattern: $REQ.searchParams[$P]
+              - pattern: $REQ.searchParams.get(...)
+          - metavariable-regex:
+              metavariable: $REQ
+              regex: (?i)^(req|request)$
+      # Express req.get：收敛到 req.get(...) 与字面量键的 request.get("Header")，
+      # 不与 HTTP 客户端 sink 的 request.get(URL) 同形，避免自命中。
+      - pattern: req.get(...)
+      - patterns:
+          - pattern: request.get($K)
+          - metavariable-regex:
+              metavariable: $K
+              regex: '^["''][^"'']*["'']$'
+      # Next.js App Router：cookies()/headers() 是全局函数，裸调用无法与本地同名
+      # 函数区分；收窄为 next/headers 的命名空间调用形态，裸导入调用见 hint 人工确认。
+      - patterns:
+          - pattern-either:
+              - pattern: $NEXT.cookies()
+              - pattern: $NEXT.cookies().get(...)
+              - pattern: $NEXT.headers()
+              - pattern: $NEXT.headers().get(...)
+          - metavariable-regex:
+              metavariable: $NEXT
+              regex: (?i)^(nextHeaders|nextCookies|nextH|next|headersModule|next_headers|nh)$
+      # Koa：ctx.query / ctx.params / ctx.request.body / ctx.headers / ctx.cookies。
+      - patterns:
+          - pattern-either:
+              - pattern: $CTX.query
+              - pattern: $CTX.query.$P
+              - pattern: $CTX.query[$P]
+              - pattern: $CTX.params
+              - pattern: $CTX.params.$P
+              - pattern: $CTX.params[$P]
+              - pattern: $CTX.request.body
+              - pattern: $CTX.request.body.$P
+              - pattern: $CTX.request.body[$P]
+              - pattern: $CTX.request.query
+              - pattern: $CTX.request.query.$P
+              - pattern: $CTX.request.query[$P]
+              - pattern: $CTX.request.headers
+              - pattern: $CTX.request.headers.$P
+              - pattern: $CTX.request.headers[$P]
+              - pattern: $CTX.request.header
+              - pattern: $CTX.request.header.$P
+              - pattern: $CTX.request.header[$P]
+              - pattern: $CTX.request.files
+              - pattern: $CTX.request.files.$P
+              - pattern: $CTX.request.files[$P]
+              - pattern: $CTX.request.get(...)
+              - pattern: $CTX.request.url
+              - pattern: $CTX.request.origin
+              - pattern: $CTX.request.rawBody
+              - pattern: $CTX.url
+              - pattern: $CTX.path
+              - pattern: $CTX.originalUrl
+              - pattern: $CTX.querystring
+              - pattern: $CTX.host
+              - pattern: $CTX.hostname
+              - pattern: $CTX.rawBody
+              - pattern: $CTX.headers
+              - pattern: $CTX.headers.$P
+              - pattern: $CTX.headers[$P]
+              - pattern: $CTX.headers.get(...)
+              - pattern: $CTX.cookies
+              - pattern: $CTX.cookies.$P
+              - pattern: $CTX.cookies[$P]
+              - pattern: $CTX.cookies.get(...)
+              - pattern: $CTX.get(...)
+          - metavariable-regex:
+              metavariable: $CTX
+              regex: (?i)^(ctx|context|koaCtx|koaContext)$
     pattern-sinks:
       - patterns:
           - pattern-either:
               - pattern: axios.get($SINK, ...)
               - pattern: axios.post($SINK, ...)
               - pattern: axios.put($SINK, ...)
+              - pattern: axios.patch($SINK, ...)
               - pattern: axios.delete($SINK, ...)
+              - pattern: axios.head($SINK, ...)
+              - pattern: axios.options($SINK, ...)
+              - pattern: "axios.request({ ..., url: $SINK, ... })"
+              - pattern: "axios({ ..., url: $SINK, ... })"
+              - pattern: fetch($SINK, ...)
+              - pattern: http.get($SINK, ...)
+              - pattern: http.request($SINK, ...)
+              - pattern: https.get($SINK, ...)
+              - pattern: https.request($SINK, ...)
+              - pattern: request($SINK, ...)
+              - pattern: request.post($SINK, ...)
+              - pattern: request.put($SINK, ...)
+              - pattern: request.delete($SINK, ...)
+              - pattern: superagent.get($SINK, ...)
+              - pattern: got($SINK, ...)
+              - pattern: got.get($SINK, ...)
+              - pattern: got.post($SINK, ...)
+              - pattern: ky.get($SINK, ...)
+              - pattern: ky.post($SINK, ...)
+              - pattern: ky.put($SINK, ...)
+              - pattern: ky.patch($SINK, ...)
+              - pattern: ky.delete($SINK, ...)
+              - pattern: ky.head($SINK, ...)
+              - pattern: needle.get($SINK, ...)
+              - pattern: needle.post($SINK, ...)
+              - pattern: needle.put($SINK, ...)
+              - pattern: needle.patch($SINK, ...)
+              - pattern: needle.delete($SINK, ...)
+              - pattern: undici.request($SINK, ...)
+              - pattern: undici.fetch($SINK, ...)
+          - focus-metavariable: $SINK
+      # request.get 显式保留，但纯字符串字面量参数（如 request.get("Host")）是请求头
+      # 读取，不是出站请求，用 pattern-not 排除。
+      - patterns:
+          - pattern: request.get($SINK, ...)
+          - pattern-not:
+              patterns:
+                - pattern: request.get($A, ...)
+                - metavariable-regex:
+                    metavariable: $A
+                    regex: '^("[^"+]*"|''[^''+]*'')$'
+          - focus-metavariable: $SINK
+      # 任意客户端变量：$AXIOS 收敛到真实 HTTP 客户端命名，避免命中 map.get /
+      # cache.get / config.get，也去掉裸 api/service/session/instance/s 与
+      # .*api.* 这类过宽项（api.get / service.get / session.get 不再命中）；
+      # request 已由上方显式分支处理，避免与请求对象 request.get("Host") 自命中。
+      - patterns:
+          - pattern-either:
               - pattern: $AXIOS.get($SINK, ...)
               - pattern: $AXIOS.post($SINK, ...)
               - pattern: $AXIOS.put($SINK, ...)
+              - pattern: $AXIOS.patch($SINK, ...)
               - pattern: $AXIOS.delete($SINK, ...)
-              - pattern: "axios.request({ ..., url: $SINK, ... })"
-              - pattern: "axios({ ..., url: $SINK, ... })"
+              - pattern: $AXIOS.head($SINK, ...)
+              - pattern: $AXIOS.options($SINK, ...)
+              - pattern: $AXIOS.request($M, $SINK, ...)
               - pattern: "$AXIOS({ ..., url: $SINK, ... })"
-              - pattern: fetch($SINK, ...)
-              - pattern: http.get($SINK, ...)
-              - pattern: https.get($SINK, ...)
-              - pattern: request($SINK, ...)
-              - pattern: superagent.get($SINK, ...)
-              - pattern: got($SINK, ...)
+          - metavariable-regex:
+              metavariable: $AXIOS
+              regex: (?i)^(axios|http|https|got|superagent|needle|ky|undici|rest|client|httpClient|apiClient|http_client|api_client|restClient|webClient|.*Client|.*Http.*)$
           - focus-metavariable: $SINK
     pattern-sanitizers:
       - pattern-either:
@@ -246,42 +1162,262 @@ rules:
       confidence: MEDIUM
       impact: 反射型 XSS
       audit-hint: >-
-        写进响应体（send / write / end / innerHTML / document.write / $().html）时看
-        有没有 HTML 转义：直接拼接请求参数即反射型 XSS。send / json 传对象时多数框架
-        会 JSON 序列化并带 Content-Type，判误报；innerHTML / document.write 一律成立
-        （除非先过 DOMPurify 或 textContent）。
+        写进响应体（send/write/end/json/jsonp 及 status/type/set 链式、innerHTML/outerHTML/
+        document.write/insertAdjacentHTML/jQuery html/append/prepend/after/before）时看 HTML
+        转义：直接拼接请求参数即反射型 XSS。res.send/res.json 传对象会 JSON 序列化，判误报；
+        只有字符串拼接或 HTML 响应成立。location 赋值/el.src/el.href 一律成立（除非过 DOMPurify
+        或 textContent）。socket/stream 的 write/send 已按接收者排除。Next.js cookies()/headers()
+        仅命名空间调用。
     mode: taint
     pattern-sources:
+      # $REQ 收敛到 req / request，避免 document.body / response.body 等无关对象被当源。
+      - patterns:
+          - pattern-either:
+              - pattern: $REQ.query
+              - pattern: $REQ.query.$P
+              - pattern: $REQ.query[$P]
+              - pattern: $REQ.body
+              - pattern: $REQ.body.$P
+              - pattern: $REQ.body[$P]
+              - pattern: $REQ.params
+              - pattern: $REQ.params.$P
+              - pattern: $REQ.params[$P]
+              - pattern: $REQ.headers
+              - pattern: $REQ.headers.$P
+              - pattern: $REQ.headers[$P]
+              - pattern: $REQ.headers.get(...)
+              - pattern: $REQ.cookies
+              - pattern: $REQ.cookies.$P
+              - pattern: $REQ.cookies[$P]
+              - pattern: $REQ.cookies.get(...)
+              - pattern: $REQ.signedCookies
+              - pattern: $REQ.signedCookies.$P
+              - pattern: $REQ.signedCookies[$P]
+              - pattern: $REQ.files
+              - pattern: $REQ.files.$P
+              - pattern: $REQ.file
+              - pattern: $REQ.url
+              - pattern: $REQ.path
+              - pattern: $REQ.originalUrl
+              - pattern: $REQ.hostname
+              - pattern: $REQ.baseUrl
+              - pattern: $REQ.rawBody
+              - pattern: $REQ.rawHeaders
+              - pattern: $REQ.rawHeaders[$P]
+              - pattern: $REQ.subdomains
+              - pattern: $REQ.header(...)
+              - pattern: $REQ.param(...)
+              - pattern: $REQ.json()
+              - pattern: $REQ.formData()
+              - pattern: $REQ.text()
+              - pattern: $REQ.nextUrl
+              - pattern: $REQ.nextUrl.pathname
+              - pattern: $REQ.nextUrl.href
+              - pattern: $REQ.nextUrl.host
+              - pattern: $REQ.nextUrl.hostname
+              - pattern: $REQ.nextUrl.origin
+              - pattern: $REQ.nextUrl.query
+              - pattern: $REQ.nextUrl.hash
+              - pattern: $REQ.nextUrl.search
+              - pattern: $REQ.nextUrl.searchParams
+              - pattern: $REQ.nextUrl.searchParams.$P
+              - pattern: $REQ.nextUrl.searchParams[$P]
+              - pattern: $REQ.nextUrl.searchParams.get(...)
+              - pattern: $REQ.searchParams
+              - pattern: $REQ.searchParams.$P
+              - pattern: $REQ.searchParams[$P]
+              - pattern: $REQ.searchParams.get(...)
+          - metavariable-regex:
+              metavariable: $REQ
+              regex: (?i)^(req|request)$
+      # Express req.get：收敛到 req.get(...) 与字面量键的 request.get("Header")，
+      # 不与 HTTP 客户端 sink 的 request.get(URL) 同形，避免自命中。
+      - pattern: req.get(...)
+      - patterns:
+          - pattern: request.get($K)
+          - metavariable-regex:
+              metavariable: $K
+              regex: '^["''][^"'']*["'']$'
+      # Next.js App Router：cookies()/headers() 是全局函数，裸调用无法与本地同名
+      # 函数区分；收窄为 next/headers 的命名空间调用形态，裸导入调用见 hint 人工确认。
+      - patterns:
+          - pattern-either:
+              - pattern: $NEXT.cookies()
+              - pattern: $NEXT.cookies().get(...)
+              - pattern: $NEXT.headers()
+              - pattern: $NEXT.headers().get(...)
+          - metavariable-regex:
+              metavariable: $NEXT
+              regex: (?i)^(nextHeaders|nextCookies|nextH|next|headersModule|next_headers|nh)$
+      # Koa：ctx.query / ctx.params / ctx.request.body / ctx.headers / ctx.cookies。
+      - patterns:
+          - pattern-either:
+              - pattern: $CTX.query
+              - pattern: $CTX.query.$P
+              - pattern: $CTX.query[$P]
+              - pattern: $CTX.params
+              - pattern: $CTX.params.$P
+              - pattern: $CTX.params[$P]
+              - pattern: $CTX.request.body
+              - pattern: $CTX.request.body.$P
+              - pattern: $CTX.request.body[$P]
+              - pattern: $CTX.request.query
+              - pattern: $CTX.request.query.$P
+              - pattern: $CTX.request.query[$P]
+              - pattern: $CTX.request.headers
+              - pattern: $CTX.request.headers.$P
+              - pattern: $CTX.request.headers[$P]
+              - pattern: $CTX.request.header
+              - pattern: $CTX.request.header.$P
+              - pattern: $CTX.request.header[$P]
+              - pattern: $CTX.request.files
+              - pattern: $CTX.request.files.$P
+              - pattern: $CTX.request.files[$P]
+              - pattern: $CTX.request.get(...)
+              - pattern: $CTX.request.url
+              - pattern: $CTX.request.origin
+              - pattern: $CTX.request.rawBody
+              - pattern: $CTX.url
+              - pattern: $CTX.path
+              - pattern: $CTX.originalUrl
+              - pattern: $CTX.querystring
+              - pattern: $CTX.host
+              - pattern: $CTX.hostname
+              - pattern: $CTX.rawBody
+              - pattern: $CTX.headers
+              - pattern: $CTX.headers.$P
+              - pattern: $CTX.headers[$P]
+              - pattern: $CTX.headers.get(...)
+              - pattern: $CTX.cookies
+              - pattern: $CTX.cookies.$P
+              - pattern: $CTX.cookies[$P]
+              - pattern: $CTX.cookies.get(...)
+              - pattern: $CTX.get(...)
+          - metavariable-regex:
+              metavariable: $CTX
+              regex: (?i)^(ctx|context|koaCtx|koaContext)$
+      # DOM XSS：location.hash / search / document.referrer 等浏览器端输入。
       - pattern-either:
-          - pattern: $REQ.query
-          - pattern: $REQ.query.$P
-          - pattern: $REQ.query[$P]
-          - pattern: $REQ.body
-          - pattern: $REQ.body.$P
-          - pattern: $REQ.body[$P]
-          - pattern: $REQ.params
-          - pattern: $REQ.params.$P
-          - pattern: $REQ.params[$P]
-          - pattern: $REQ.headers
-          - pattern: $REQ.headers.$P
-          - pattern: $REQ.headers[$P]
-          - pattern: $REQ.cookies
-          - pattern: $REQ.cookies.$P
-          - pattern: $REQ.cookies[$P]
-          - pattern: $REQ.files
-          - pattern: $REQ.files.$P
+          - pattern: location.hash
+          - pattern: location.search
+          - pattern: document.URL
+          - pattern: document.referrer
+          - pattern: window.name
     pattern-sinks:
+      # 响应对象收敛到 res/response/reply 等，排除 socket/stream/channel/ws 的 write/send。
+      # focus 第一参；res.send(对象字面量) 由框架 JSON 序列化，不作为 XSS。
+      - patterns:
+          - pattern-either:
+              - pattern: $RES.send($SINK, ...)
+              - pattern: $RES.write($SINK, ...)
+              - pattern: $RES.end($SINK, ...)
+              - pattern: $RES.json($SINK, ...)
+              - pattern: $RES.status(...).send($SINK, ...)
+              - pattern: $RES.status(...).json($SINK, ...)
+              - pattern: $RES.status(...).jsonp($SINK, ...)
+              - pattern: $RES.status(...).write($SINK, ...)
+              - pattern: $RES.status(...).end($SINK, ...)
+              - pattern: $RES.type(...).send($SINK, ...)
+              - pattern: $RES.type(...).json($SINK, ...)
+              - pattern: $RES.type(...).jsonp($SINK, ...)
+              - pattern: $RES.type(...).write($SINK, ...)
+              - pattern: $RES.type(...).end($SINK, ...)
+              - pattern: $RES.set(...).send($SINK, ...)
+              - pattern: $RES.set(...).json($SINK, ...)
+              - pattern: $RES.set(...).jsonp($SINK, ...)
+              - pattern: $RES.set(...).write($SINK, ...)
+              - pattern: $RES.set(...).end($SINK, ...)
+              - pattern: $RES.header(...).send($SINK, ...)
+              - pattern: $RES.header(...).json($SINK, ...)
+              - pattern: $RES.header(...).jsonp($SINK, ...)
+              - pattern: $RES.header(...).write($SINK, ...)
+              - pattern: $RES.header(...).end($SINK, ...)
+          - metavariable-regex:
+              metavariable: $RES
+              regex: (?i)^(res|response|reply|resp|ctx|context|serverResponse|httpResponse|.*Response)$
+          - pattern-not: $RES.send({ ... })
+          - pattern-not: $RES.json({ ... })
+          - pattern-not: $RES.$M(...).send({ ... })
+          - pattern-not: $RES.$M(...).json({ ... })
+          - focus-metavariable: $SINK
+      # res.jsonp 的 JSONP 输出同样可能被当作脚本执行。
+      - patterns:
+          - pattern: $RES.jsonp($SINK, ...)
+          - metavariable-regex:
+              metavariable: $RES
+              regex: (?i)^(res|response|reply|resp|ctx|context|serverResponse|httpResponse|.*Response)$
+          - focus-metavariable: $SINK
+      # Koa：ctx.body = 输入 / ctx.response.body = 输入 直接写响应体。
+      - patterns:
+          - pattern-either:
+              - pattern: $CTX.body = $SINK
+              - pattern: $CTX.response.body = $SINK
+          - metavariable-regex:
+              metavariable: $CTX
+              regex: (?i)^(ctx|context|koaCtx|koaContext)$
+          - focus-metavariable: $SINK
       - pattern-either:
-          - pattern: $RES.send(...)
-          - pattern: $RES.write(...)
-          - pattern: $RES.end(...)
           - pattern: document.write(...)
-          - pattern: $JQ.html(...)
+          - pattern: document.writeln(...)
       - patterns:
           - pattern: $EL.innerHTML = $SINK
           - focus-metavariable: $SINK
       - patterns:
+          - pattern: $EL.innerHTML += $SINK
+          - focus-metavariable: $SINK
+      - patterns:
           - pattern: $EL.outerHTML = $SINK
+          - focus-metavariable: $SINK
+      - patterns:
+          - pattern: $EL.insertAdjacentHTML($POS, $SINK)
+          - focus-metavariable: $SINK
+      # DOM XSS：location.href / setAttribute / jQuery html/append/prepend/after/before。
+      - patterns:
+          - pattern-either:
+              - pattern: $LOC.href = $SINK
+              - pattern: $LOC.assign($SINK)
+              - pattern: $LOC.replace($SINK)
+          - metavariable-regex:
+              metavariable: $LOC
+              regex: (?i)^(location|window\.location|document\.location)$
+          - focus-metavariable: $SINK
+      - patterns:
+          - pattern-either:
+              - pattern: location = $SINK
+              - pattern: window.location = $SINK
+              - pattern: document.location = $SINK
+              - pattern: location.href = $SINK
+              - pattern: window.location.href = $SINK
+              - pattern: document.location.href = $SINK
+          - focus-metavariable: $SINK
+      - patterns:
+          - pattern-either:
+              - pattern: $EL.src = $SINK
+              - pattern: $EL.href = $SINK
+          - metavariable-regex:
+              metavariable: $EL
+              regex: (?i)^(?!.*location).*$
+          - focus-metavariable: $SINK
+      - patterns:
+          - pattern: $EL.setAttribute($ATTR, $SINK)
+          - metavariable-regex:
+              metavariable: $ATTR
+              regex: (?i)^["']?(href|src|action|formaction|srcdoc|xlink:href|style|on[a-z]+)["']?$
+          - focus-metavariable: $SINK
+      - patterns:
+          - pattern-either:
+              - pattern: $JQ.html($SINK, ...)
+              - pattern: $JQ.append($SINK, ...)
+              - pattern: $JQ.prepend($SINK, ...)
+              - pattern: $JQ.after($SINK, ...)
+              - pattern: $JQ.before($SINK, ...)
+          - metavariable-regex:
+              metavariable: $JQ
+              regex: (?i)^(jQuery|jq|\$el|\$div|\$container|\$target|\$this|\$node|el|element|node|\$\(.*\))$
+          - focus-metavariable: $SINK
+      # React dangerouslySetInnerHTML={{ __html: 输入 }} 的对象字面量形状。
+      - patterns:
+          - pattern: "({ __html: $SINK })"
           - focus-metavariable: $SINK
     pattern-sanitizers:
       - pattern-either:
@@ -304,34 +1440,189 @@ rules:
       audit-hint: >-
         看目标是否被限制为同站相对路径：以 / 开头且拒绝 //evil.com、或过域名白名单
         时判误报。只用输入拼 query（?next=固定）不算；res.location 与 res.redirect
-        等价。
+        等价。Location 头名大小写不敏感，res.setHeader/header/set/append、set({Location})
+        与 writeHead、window.location 赋值均覆盖，接收者须是响应对象或 location。
+        Next.js 的 cookies()/headers() 源只收命名空间调用（nextHeaders.cookies() 等），裸导入调用需人工确认。
     mode: taint
     pattern-sources:
-      - pattern-either:
-          - pattern: $REQ.query
-          - pattern: $REQ.query.$P
-          - pattern: $REQ.query[$P]
-          - pattern: $REQ.body
-          - pattern: $REQ.body.$P
-          - pattern: $REQ.body[$P]
-          - pattern: $REQ.params
-          - pattern: $REQ.params.$P
-          - pattern: $REQ.params[$P]
-          - pattern: $REQ.headers
-          - pattern: $REQ.headers.$P
-          - pattern: $REQ.headers[$P]
-          - pattern: $REQ.cookies
-          - pattern: $REQ.cookies.$P
-          - pattern: $REQ.cookies[$P]
-          - pattern: $REQ.files
-          - pattern: $REQ.files.$P
+      # $REQ 收敛到 req / request，避免 document.body / response.body 等无关对象被当源。
+      - patterns:
+          - pattern-either:
+              - pattern: $REQ.query
+              - pattern: $REQ.query.$P
+              - pattern: $REQ.query[$P]
+              - pattern: $REQ.body
+              - pattern: $REQ.body.$P
+              - pattern: $REQ.body[$P]
+              - pattern: $REQ.params
+              - pattern: $REQ.params.$P
+              - pattern: $REQ.params[$P]
+              - pattern: $REQ.headers
+              - pattern: $REQ.headers.$P
+              - pattern: $REQ.headers[$P]
+              - pattern: $REQ.headers.get(...)
+              - pattern: $REQ.cookies
+              - pattern: $REQ.cookies.$P
+              - pattern: $REQ.cookies[$P]
+              - pattern: $REQ.cookies.get(...)
+              - pattern: $REQ.signedCookies
+              - pattern: $REQ.signedCookies.$P
+              - pattern: $REQ.signedCookies[$P]
+              - pattern: $REQ.files
+              - pattern: $REQ.files.$P
+              - pattern: $REQ.file
+              - pattern: $REQ.url
+              - pattern: $REQ.path
+              - pattern: $REQ.originalUrl
+              - pattern: $REQ.hostname
+              - pattern: $REQ.baseUrl
+              - pattern: $REQ.rawBody
+              - pattern: $REQ.rawHeaders
+              - pattern: $REQ.rawHeaders[$P]
+              - pattern: $REQ.subdomains
+              - pattern: $REQ.header(...)
+              - pattern: $REQ.param(...)
+              - pattern: $REQ.json()
+              - pattern: $REQ.formData()
+              - pattern: $REQ.text()
+              - pattern: $REQ.nextUrl
+              - pattern: $REQ.nextUrl.pathname
+              - pattern: $REQ.nextUrl.href
+              - pattern: $REQ.nextUrl.host
+              - pattern: $REQ.nextUrl.hostname
+              - pattern: $REQ.nextUrl.origin
+              - pattern: $REQ.nextUrl.query
+              - pattern: $REQ.nextUrl.hash
+              - pattern: $REQ.nextUrl.search
+              - pattern: $REQ.nextUrl.searchParams
+              - pattern: $REQ.nextUrl.searchParams.$P
+              - pattern: $REQ.nextUrl.searchParams[$P]
+              - pattern: $REQ.nextUrl.searchParams.get(...)
+              - pattern: $REQ.searchParams
+              - pattern: $REQ.searchParams.$P
+              - pattern: $REQ.searchParams[$P]
+              - pattern: $REQ.searchParams.get(...)
+          - metavariable-regex:
+              metavariable: $REQ
+              regex: (?i)^(req|request)$
+      # Express req.get：收敛到 req.get(...) 与字面量键的 request.get("Header")，
+      # 不与 HTTP 客户端 sink 的 request.get(URL) 同形，避免自命中。
+      - pattern: req.get(...)
+      - patterns:
+          - pattern: request.get($K)
+          - metavariable-regex:
+              metavariable: $K
+              regex: '^["''][^"'']*["'']$'
+      # Next.js App Router：cookies()/headers() 是全局函数，裸调用无法与本地同名
+      # 函数区分；收窄为 next/headers 的命名空间调用形态，裸导入调用见 hint 人工确认。
+      - patterns:
+          - pattern-either:
+              - pattern: $NEXT.cookies()
+              - pattern: $NEXT.cookies().get(...)
+              - pattern: $NEXT.headers()
+              - pattern: $NEXT.headers().get(...)
+          - metavariable-regex:
+              metavariable: $NEXT
+              regex: (?i)^(nextHeaders|nextCookies|nextH|next|headersModule|next_headers|nh)$
+      # Koa：ctx.query / ctx.params / ctx.request.body / ctx.headers / ctx.cookies。
+      - patterns:
+          - pattern-either:
+              - pattern: $CTX.query
+              - pattern: $CTX.query.$P
+              - pattern: $CTX.query[$P]
+              - pattern: $CTX.params
+              - pattern: $CTX.params.$P
+              - pattern: $CTX.params[$P]
+              - pattern: $CTX.request.body
+              - pattern: $CTX.request.body.$P
+              - pattern: $CTX.request.body[$P]
+              - pattern: $CTX.request.query
+              - pattern: $CTX.request.query.$P
+              - pattern: $CTX.request.query[$P]
+              - pattern: $CTX.request.headers
+              - pattern: $CTX.request.headers.$P
+              - pattern: $CTX.request.headers[$P]
+              - pattern: $CTX.request.header
+              - pattern: $CTX.request.header.$P
+              - pattern: $CTX.request.header[$P]
+              - pattern: $CTX.request.files
+              - pattern: $CTX.request.files.$P
+              - pattern: $CTX.request.files[$P]
+              - pattern: $CTX.request.get(...)
+              - pattern: $CTX.request.url
+              - pattern: $CTX.request.origin
+              - pattern: $CTX.request.rawBody
+              - pattern: $CTX.url
+              - pattern: $CTX.path
+              - pattern: $CTX.originalUrl
+              - pattern: $CTX.querystring
+              - pattern: $CTX.host
+              - pattern: $CTX.hostname
+              - pattern: $CTX.rawBody
+              - pattern: $CTX.headers
+              - pattern: $CTX.headers.$P
+              - pattern: $CTX.headers[$P]
+              - pattern: $CTX.headers.get(...)
+              - pattern: $CTX.cookies
+              - pattern: $CTX.cookies.$P
+              - pattern: $CTX.cookies[$P]
+              - pattern: $CTX.cookies.get(...)
+              - pattern: $CTX.get(...)
+          - metavariable-regex:
+              metavariable: $CTX
+              regex: (?i)^(ctx|context|koaCtx|koaContext)$
     pattern-sinks:
       - patterns:
           - pattern-either:
               - pattern: $RES.redirect($SINK)
               - pattern: $RES.redirect($CODE, $SINK)
               - pattern: $RES.location($SINK)
-              - pattern: $RESP.redirect($SINK)
+              - pattern: $RES.status(...).redirect($SINK)
+              - pattern: $RES.status(...).location($SINK)
+          - metavariable-regex:
+              metavariable: $RES
+              regex: (?i)^(res|response|reply|resp|ctx|context|koaCtx|serverResponse|httpResponse|.*Response)$
+          - focus-metavariable: $SINK
+      # Location 响应头：头名大小写不敏感；setHeader / set / header / append。
+      - patterns:
+          - pattern-either:
+              - pattern: $RES.setHeader($HDR, $SINK)
+              - pattern: $RES.set($HDR, $SINK)
+              - pattern: $RES.header($HDR, $SINK)
+              - pattern: $RES.append($HDR, $SINK)
+          - metavariable-regex:
+              metavariable: $RES
+              regex: (?i)^(res|response|reply|resp|ctx|context|koaCtx|serverResponse|httpResponse|.*Response)$
+          - metavariable-regex:
+              metavariable: $HDR
+              regex: (?i)^["']?location["']?$
+          - focus-metavariable: $SINK
+      # res.set({ Location: ... }) 对象形式（Location/location/LOCATION）。
+      - patterns:
+          - pattern-either:
+              - pattern: "$RES.set({ ..., Location: $SINK, ... })"
+              - pattern: "$RES.set({ ..., location: $SINK, ... })"
+              - pattern: "$RES.set({ ..., LOCATION: $SINK, ... })"
+          - metavariable-regex:
+              metavariable: $RES
+              regex: (?i)^(res|response|reply|resp|ctx|context|koaCtx|serverResponse|httpResponse|.*Response)$
+          - focus-metavariable: $SINK
+      # writeHead(status, { Location/location/LOCATION: ... })。
+      - patterns:
+          - pattern-either:
+              - pattern: "$RES.writeHead($CODE, { ..., Location: $SINK, ... })"
+              - pattern: "$RES.writeHead($CODE, { ..., location: $SINK, ... })"
+              - pattern: "$RES.writeHead($CODE, { ..., LOCATION: $SINK, ... })"
+          - metavariable-regex:
+              metavariable: $RES
+              regex: (?i)^(res|response|reply|resp|ctx|context|koaCtx|serverResponse|httpResponse|.*Response)$
+          - focus-metavariable: $SINK
+      # 浏览器端跳转：location = / window.location = / document.location =。
+      - patterns:
+          - pattern-either:
+              - pattern: location = $SINK
+              - pattern: window.location = $SINK
+              - pattern: document.location = $SINK
           - focus-metavariable: $SINK
     options:
       taint_assume_safe_numbers: true
@@ -348,38 +1639,185 @@ rules:
       confidence: MEDIUM
       impact: 绕过登录校验、拖库、$where 可执行 JS
       audit-hint: >-
-        先确认 $COL 是 Mongo 的 Collection / Model，而不是数组（Array.find 的入参是
-        回调，判误报）。成立条件是"查询条件整体来自输入"：find(req.query) 或
-        find({ user: req.body.user }) 中值被传成对象时可注入 $ne/$gt；用
-        typeof 校验、或逐字段取值（req.body.name 字符串）的判误报。
+        先确认 $COL 是 Mongo Collection/Model 而非数组（Array.find 入参是回调，判误报；
+        users/client 等易混淆名已移出接收者白名单）。成立条件是查询条件整体来自输入：
+        find(req.query) 或 find({user: req.body.user}) 中值被传成对象时可注入 $ne/$gt；
+        findOneAndUpdate/Delete/Replace、replaceOne、aggregate/distinct/exists/bulkWrite/
+        mapReduce 与链式 find().count() 同理；逐字段取值且已转字符串判误报。
+        Next.js cookies()/headers() 仅命名空间调用。
     mode: taint
     pattern-sources:
-      - pattern-either:
-          - pattern: $REQ.query
-          - pattern: $REQ.query.$P
-          - pattern: $REQ.query[$P]
-          - pattern: $REQ.body
-          - pattern: $REQ.body.$P
-          - pattern: $REQ.body[$P]
-          - pattern: $REQ.params
-          - pattern: $REQ.params.$P
-          - pattern: $REQ.params[$P]
-          - pattern: $REQ.headers
-          - pattern: $REQ.headers.$P
-          - pattern: $REQ.headers[$P]
-          - pattern: $REQ.cookies
-          - pattern: $REQ.cookies.$P
-          - pattern: $REQ.cookies[$P]
-          - pattern: $REQ.files
-          - pattern: $REQ.files.$P
+      # $REQ 收敛到 req / request，避免 document.body / response.body 等无关对象被当源。
+      - patterns:
+          - pattern-either:
+              - pattern: $REQ.query
+              - pattern: $REQ.query.$P
+              - pattern: $REQ.query[$P]
+              - pattern: $REQ.body
+              - pattern: $REQ.body.$P
+              - pattern: $REQ.body[$P]
+              - pattern: $REQ.params
+              - pattern: $REQ.params.$P
+              - pattern: $REQ.params[$P]
+              - pattern: $REQ.headers
+              - pattern: $REQ.headers.$P
+              - pattern: $REQ.headers[$P]
+              - pattern: $REQ.headers.get(...)
+              - pattern: $REQ.cookies
+              - pattern: $REQ.cookies.$P
+              - pattern: $REQ.cookies[$P]
+              - pattern: $REQ.cookies.get(...)
+              - pattern: $REQ.signedCookies
+              - pattern: $REQ.signedCookies.$P
+              - pattern: $REQ.signedCookies[$P]
+              - pattern: $REQ.files
+              - pattern: $REQ.files.$P
+              - pattern: $REQ.file
+              - pattern: $REQ.url
+              - pattern: $REQ.path
+              - pattern: $REQ.originalUrl
+              - pattern: $REQ.hostname
+              - pattern: $REQ.baseUrl
+              - pattern: $REQ.rawBody
+              - pattern: $REQ.rawHeaders
+              - pattern: $REQ.rawHeaders[$P]
+              - pattern: $REQ.subdomains
+              - pattern: $REQ.header(...)
+              - pattern: $REQ.param(...)
+              - pattern: $REQ.json()
+              - pattern: $REQ.formData()
+              - pattern: $REQ.text()
+              - pattern: $REQ.nextUrl
+              - pattern: $REQ.nextUrl.pathname
+              - pattern: $REQ.nextUrl.href
+              - pattern: $REQ.nextUrl.host
+              - pattern: $REQ.nextUrl.hostname
+              - pattern: $REQ.nextUrl.origin
+              - pattern: $REQ.nextUrl.query
+              - pattern: $REQ.nextUrl.hash
+              - pattern: $REQ.nextUrl.search
+              - pattern: $REQ.nextUrl.searchParams
+              - pattern: $REQ.nextUrl.searchParams.$P
+              - pattern: $REQ.nextUrl.searchParams[$P]
+              - pattern: $REQ.nextUrl.searchParams.get(...)
+              - pattern: $REQ.searchParams
+              - pattern: $REQ.searchParams.$P
+              - pattern: $REQ.searchParams[$P]
+              - pattern: $REQ.searchParams.get(...)
+          - metavariable-regex:
+              metavariable: $REQ
+              regex: (?i)^(req|request)$
+      # Express req.get：收敛到 req.get(...) 与字面量键的 request.get("Header")，
+      # 不与 HTTP 客户端 sink 的 request.get(URL) 同形，避免自命中。
+      - pattern: req.get(...)
+      - patterns:
+          - pattern: request.get($K)
+          - metavariable-regex:
+              metavariable: $K
+              regex: '^["''][^"'']*["'']$'
+      # Next.js App Router：cookies()/headers() 是全局函数，裸调用无法与本地同名
+      # 函数区分；收窄为 next/headers 的命名空间调用形态，裸导入调用见 hint 人工确认。
+      - patterns:
+          - pattern-either:
+              - pattern: $NEXT.cookies()
+              - pattern: $NEXT.cookies().get(...)
+              - pattern: $NEXT.headers()
+              - pattern: $NEXT.headers().get(...)
+          - metavariable-regex:
+              metavariable: $NEXT
+              regex: (?i)^(nextHeaders|nextCookies|nextH|next|headersModule|next_headers|nh)$
+      # Koa：ctx.query / ctx.params / ctx.request.body / ctx.headers / ctx.cookies。
+      - patterns:
+          - pattern-either:
+              - pattern: $CTX.query
+              - pattern: $CTX.query.$P
+              - pattern: $CTX.query[$P]
+              - pattern: $CTX.params
+              - pattern: $CTX.params.$P
+              - pattern: $CTX.params[$P]
+              - pattern: $CTX.request.body
+              - pattern: $CTX.request.body.$P
+              - pattern: $CTX.request.body[$P]
+              - pattern: $CTX.request.query
+              - pattern: $CTX.request.query.$P
+              - pattern: $CTX.request.query[$P]
+              - pattern: $CTX.request.headers
+              - pattern: $CTX.request.headers.$P
+              - pattern: $CTX.request.headers[$P]
+              - pattern: $CTX.request.header
+              - pattern: $CTX.request.header.$P
+              - pattern: $CTX.request.header[$P]
+              - pattern: $CTX.request.files
+              - pattern: $CTX.request.files.$P
+              - pattern: $CTX.request.files[$P]
+              - pattern: $CTX.request.get(...)
+              - pattern: $CTX.request.url
+              - pattern: $CTX.request.origin
+              - pattern: $CTX.request.rawBody
+              - pattern: $CTX.url
+              - pattern: $CTX.path
+              - pattern: $CTX.originalUrl
+              - pattern: $CTX.querystring
+              - pattern: $CTX.host
+              - pattern: $CTX.hostname
+              - pattern: $CTX.rawBody
+              - pattern: $CTX.headers
+              - pattern: $CTX.headers.$P
+              - pattern: $CTX.headers[$P]
+              - pattern: $CTX.headers.get(...)
+              - pattern: $CTX.cookies
+              - pattern: $CTX.cookies.$P
+              - pattern: $CTX.cookies[$P]
+              - pattern: $CTX.cookies.get(...)
+              - pattern: $CTX.get(...)
+          - metavariable-regex:
+              metavariable: $CTX
+              regex: (?i)^(ctx|context|koaCtx|koaContext)$
     pattern-sinks:
+      # db.collection("users").find(...) 链式调用：接收者不是简单变量名，单独匹配。
+      - patterns:
+          - pattern-either:
+              - pattern: $DB.collection($NAME).find($SINK)
+              - pattern: $DB.collection($NAME).find($SINK, ...)
+              - pattern: $DB.collection($NAME).findOne($SINK)
+              - pattern: $DB.collection($NAME).findOne($SINK, ...)
+              - pattern: $DB.collection($NAME).findAndModify($SINK, ...)
+              - pattern: $DB.collection($NAME).findOneAndUpdate($SINK, ...)
+              - pattern: $DB.collection($NAME).findOneAndDelete($SINK, ...)
+              - pattern: $DB.collection($NAME).findOneAndReplace($SINK, ...)
+              - pattern: $DB.collection($NAME).replaceOne($SINK, ...)
+              - pattern: $DB.collection($NAME).aggregate($SINK, ...)
+              - pattern: $DB.collection($NAME).distinct($SINK, ...)
+              - pattern: $DB.collection($NAME).exists($SINK, ...)
+              - pattern: $DB.collection($NAME).bulkWrite($SINK, ...)
+              - pattern: $DB.collection($NAME).mapReduce($SINK, ...)
+              - pattern: $DB.collection($NAME).updateOne($SINK, ...)
+              - pattern: $DB.collection($NAME).updateMany($SINK, ...)
+              - pattern: $DB.collection($NAME).deleteOne($SINK, ...)
+              - pattern: $DB.collection($NAME).deleteMany($SINK, ...)
+              - pattern: $DB.collection($NAME).count($SINK, ...)
+              - pattern: $DB.collection($NAME).countDocuments($SINK, ...)
+          - focus-metavariable: $SINK
+      # 变量接收者收敛到 Mongo Collection / Model 类命名，排除 Array.find / knex；
+      # 去掉 users/user/client/session 等易与数组、HTTP 客户端混淆的泛化名。
       - patterns:
           - pattern-either:
               - pattern: $COL.find($SINK)
               - pattern: $COL.find($SINK, ...)
+              - pattern: $COL.find($SINK).count()
+              - pattern: $COL.find($SINK).count(...)
               - pattern: $COL.findOne($SINK)
               - pattern: $COL.findOne($SINK, ...)
               - pattern: $COL.findAndModify($SINK, ...)
+              - pattern: $COL.findOneAndUpdate($SINK, ...)
+              - pattern: $COL.findOneAndDelete($SINK, ...)
+              - pattern: $COL.findOneAndReplace($SINK, ...)
+              - pattern: $COL.replaceOne($SINK, ...)
+              - pattern: $COL.aggregate($SINK, ...)
+              - pattern: $COL.distinct($SINK, ...)
+              - pattern: $COL.exists($SINK, ...)
+              - pattern: $COL.bulkWrite($SINK, ...)
+              - pattern: $COL.mapReduce($SINK, ...)
               - pattern: $COL.updateOne($SINK, ...)
               - pattern: $COL.updateMany($SINK, ...)
               - pattern: $COL.deleteOne($SINK, ...)
@@ -387,6 +1825,9 @@ rules:
               - pattern: $COL.count($SINK, ...)
               - pattern: $COL.countDocuments($SINK, ...)
               - pattern: $COL.where($SINK)
+          - metavariable-regex:
+              metavariable: $COL
+              regex: (?i)^(col|coll|collection|db|database|mongo|mongodb|mongoClient|mongoDb|model|models|repo|repository|collectionRef|.*Collection|.*Model|.*Repository|.*Mongo.*)$
           - focus-metavariable: $SINK
     options:
       taint_assume_safe_numbers: true
@@ -403,39 +1844,175 @@ rules:
       confidence: MEDIUM
       impact: 污染 Object.prototype，绕过权限判断或触发 RCE（gadget）
       audit-hint: >-
-        只看第二个参数（被合并的源对象）。lodash < 4.17.12 的 merge / defaultsDeep、
-        jQuery.extend(true, ...)、Object.assign 都可被 __proto__ / constructor.prototype
-        穿透。输入先过 JSON Schema / 白名单键、或 lodash 升到修复版本的判误报。
+        只看被合并的源对象（第二参及之后）。_.merge / _.mergeWith / _.defaultsDeep /
+        lodash.merge / $.extend(true, ...) / deepmerge 才是递归深合并，能把 __proto__ /
+        constructor.prototype 写进原型链（lodash < 4.17.12）；Object.assign 与
+        $.extend(target, src) 是浅拷贝，单层 "__proto__" 键可能改写目标对象原型，但不会
+        递归污染嵌套键。输入先过 JSON Schema / 白名单键、或 lodash 升到修复版本的判误报。
+        Next.js 的 cookies()/headers() 源只收命名空间调用（nextHeaders.cookies() 等），裸导入调用需人工确认。
     mode: taint
     pattern-sources:
-      - pattern-either:
-          - pattern: $REQ.query
-          - pattern: $REQ.query.$P
-          - pattern: $REQ.query[$P]
-          - pattern: $REQ.body
-          - pattern: $REQ.body.$P
-          - pattern: $REQ.body[$P]
-          - pattern: $REQ.params
-          - pattern: $REQ.params.$P
-          - pattern: $REQ.params[$P]
-          - pattern: $REQ.headers
-          - pattern: $REQ.headers.$P
-          - pattern: $REQ.headers[$P]
-          - pattern: $REQ.cookies
-          - pattern: $REQ.cookies.$P
-          - pattern: $REQ.cookies[$P]
-          - pattern: $REQ.files
-          - pattern: $REQ.files.$P
+      # $REQ 收敛到 req / request，避免 document.body / response.body 等无关对象被当源。
+      - patterns:
+          - pattern-either:
+              - pattern: $REQ.query
+              - pattern: $REQ.query.$P
+              - pattern: $REQ.query[$P]
+              - pattern: $REQ.body
+              - pattern: $REQ.body.$P
+              - pattern: $REQ.body[$P]
+              - pattern: $REQ.params
+              - pattern: $REQ.params.$P
+              - pattern: $REQ.params[$P]
+              - pattern: $REQ.headers
+              - pattern: $REQ.headers.$P
+              - pattern: $REQ.headers[$P]
+              - pattern: $REQ.headers.get(...)
+              - pattern: $REQ.cookies
+              - pattern: $REQ.cookies.$P
+              - pattern: $REQ.cookies[$P]
+              - pattern: $REQ.cookies.get(...)
+              - pattern: $REQ.signedCookies
+              - pattern: $REQ.signedCookies.$P
+              - pattern: $REQ.signedCookies[$P]
+              - pattern: $REQ.files
+              - pattern: $REQ.files.$P
+              - pattern: $REQ.file
+              - pattern: $REQ.url
+              - pattern: $REQ.path
+              - pattern: $REQ.originalUrl
+              - pattern: $REQ.hostname
+              - pattern: $REQ.baseUrl
+              - pattern: $REQ.rawBody
+              - pattern: $REQ.rawHeaders
+              - pattern: $REQ.rawHeaders[$P]
+              - pattern: $REQ.subdomains
+              - pattern: $REQ.header(...)
+              - pattern: $REQ.param(...)
+              - pattern: $REQ.json()
+              - pattern: $REQ.formData()
+              - pattern: $REQ.text()
+              - pattern: $REQ.nextUrl
+              - pattern: $REQ.nextUrl.pathname
+              - pattern: $REQ.nextUrl.href
+              - pattern: $REQ.nextUrl.host
+              - pattern: $REQ.nextUrl.hostname
+              - pattern: $REQ.nextUrl.origin
+              - pattern: $REQ.nextUrl.query
+              - pattern: $REQ.nextUrl.hash
+              - pattern: $REQ.nextUrl.search
+              - pattern: $REQ.nextUrl.searchParams
+              - pattern: $REQ.nextUrl.searchParams.$P
+              - pattern: $REQ.nextUrl.searchParams[$P]
+              - pattern: $REQ.nextUrl.searchParams.get(...)
+              - pattern: $REQ.searchParams
+              - pattern: $REQ.searchParams.$P
+              - pattern: $REQ.searchParams[$P]
+              - pattern: $REQ.searchParams.get(...)
+          - metavariable-regex:
+              metavariable: $REQ
+              regex: (?i)^(req|request)$
+      # Express req.get：收敛到 req.get(...) 与字面量键的 request.get("Header")，
+      # 不与 HTTP 客户端 sink 的 request.get(URL) 同形，避免自命中。
+      - pattern: req.get(...)
+      - patterns:
+          - pattern: request.get($K)
+          - metavariable-regex:
+              metavariable: $K
+              regex: '^["''][^"'']*["'']$'
+      # Next.js App Router：cookies()/headers() 是全局函数，裸调用无法与本地同名
+      # 函数区分；收窄为 next/headers 的命名空间调用形态，裸导入调用见 hint 人工确认。
+      - patterns:
+          - pattern-either:
+              - pattern: $NEXT.cookies()
+              - pattern: $NEXT.cookies().get(...)
+              - pattern: $NEXT.headers()
+              - pattern: $NEXT.headers().get(...)
+          - metavariable-regex:
+              metavariable: $NEXT
+              regex: (?i)^(nextHeaders|nextCookies|nextH|next|headersModule|next_headers|nh)$
+      # Koa：ctx.query / ctx.params / ctx.request.body / ctx.headers / ctx.cookies。
+      - patterns:
+          - pattern-either:
+              - pattern: $CTX.query
+              - pattern: $CTX.query.$P
+              - pattern: $CTX.query[$P]
+              - pattern: $CTX.params
+              - pattern: $CTX.params.$P
+              - pattern: $CTX.params[$P]
+              - pattern: $CTX.request.body
+              - pattern: $CTX.request.body.$P
+              - pattern: $CTX.request.body[$P]
+              - pattern: $CTX.request.query
+              - pattern: $CTX.request.query.$P
+              - pattern: $CTX.request.query[$P]
+              - pattern: $CTX.request.headers
+              - pattern: $CTX.request.headers.$P
+              - pattern: $CTX.request.headers[$P]
+              - pattern: $CTX.request.header
+              - pattern: $CTX.request.header.$P
+              - pattern: $CTX.request.header[$P]
+              - pattern: $CTX.request.files
+              - pattern: $CTX.request.files.$P
+              - pattern: $CTX.request.files[$P]
+              - pattern: $CTX.request.get(...)
+              - pattern: $CTX.request.url
+              - pattern: $CTX.request.origin
+              - pattern: $CTX.request.rawBody
+              - pattern: $CTX.url
+              - pattern: $CTX.path
+              - pattern: $CTX.originalUrl
+              - pattern: $CTX.querystring
+              - pattern: $CTX.host
+              - pattern: $CTX.hostname
+              - pattern: $CTX.rawBody
+              - pattern: $CTX.headers
+              - pattern: $CTX.headers.$P
+              - pattern: $CTX.headers[$P]
+              - pattern: $CTX.headers.get(...)
+              - pattern: $CTX.cookies
+              - pattern: $CTX.cookies.$P
+              - pattern: $CTX.cookies[$P]
+              - pattern: $CTX.cookies.get(...)
+              - pattern: $CTX.get(...)
+          - metavariable-regex:
+              metavariable: $CTX
+              regex: (?i)^(ctx|context|koaCtx|koaContext)$
     pattern-sinks:
       - patterns:
           - pattern-either:
-              - pattern: _.merge($T, $SINK, ...)
-              - pattern: _.mergeWith($T, $SINK, ...)
-              - pattern: _.defaultsDeep($T, $SINK, ...)
-              - pattern: $L.merge($T, $SINK, ...)
-              - pattern: $L.defaultsDeep($T, $SINK, ...)
               - pattern: Object.assign($T, $SINK, ...)
+              - pattern: Object.assign($T, ..., $SINK, ...)
               - pattern: $.extend(true, $T, $SINK, ...)
+              - pattern: $.extend($T, $SINK, ...)
+              - pattern: $.extend($T, ..., $SINK, ...)
+              - pattern: jQuery.extend(true, $T, $SINK, ...)
+              - pattern: jQuery.extend($T, $SINK, ...)
+              - pattern: deepmerge($T, $SINK, ...)
+              # path 可控的 set：_.set(obj, 输入, v) / object-path / dot-prop。
+              - pattern: _.set($T, $SINK, ...)
+              - pattern: _.setWith($T, $SINK, ...)
+              - pattern: objectPath.set($T, $SINK, ...)
+              - pattern: object_path.set($T, $SINK, ...)
+              - pattern: dotProp.set($T, $SINK, ...)
+              - pattern: dot_prop.set($T, $SINK, ...)
+          - focus-metavariable: $SINK
+      # lodash/underscore 命名空间：$L 收敛到 lodash/underscore 及其常见别名。
+      - patterns:
+          - pattern-either:
+              - pattern: $L.merge($T, $SINK, ...)
+              - pattern: $L.mergeWith($T, $SINK, ...)
+              - pattern: $L.defaultsDeep($T, $SINK, ...)
+          - metavariable-regex:
+              metavariable: $L
+              regex: (?i)^(_|__|lodash|underscore|under|lo|utils|objUtils|objectUtils)$
+          - focus-metavariable: $SINK
+      # 其它 path 库别名：$OP.set(obj, 输入, v)。
+      - patterns:
+          - pattern: $OP.set($T, $SINK, ...)
+          - metavariable-regex:
+              metavariable: $OP
+              regex: (?i)^(objectPath|object_path|objectpath|dotProp|dot_prop|dotprop|op|dp)$
           - focus-metavariable: $SINK
     options:
       taint_assume_safe_numbers: true
@@ -451,37 +2028,173 @@ rules:
       impact: 模板注入可直接 RCE（EJS/Handlebars 的 JS 执行能力）
       audit-hint: >-
         只有"输入变成模板源码"才成立：ejs.render(输入) / handlebars.compile(输入) /
-        pug.render(输入)。res.render('固定视图', {v: 输入}) 是正常用法，判误报。
-        EJS 验证用 <%= 7*7 %>，Handlebars 用 {{#with "s" as |x|}}。
+        pug.render(输入) / lodash.template / underscore.template / liquid.parse /
+        doT.compile。res.render('固定视图', {v: 输入}) 是正常用法，判误报；自定义对象的
+        template.render / markdown.render 也已按接收者排除。EJS 验证用 <%= 7*7 %>，
+        Handlebars 用 {{#with "s" as |x|}}。
+        Next.js 的 cookies()/headers() 源只收命名空间调用（nextHeaders.cookies() 等），裸导入调用需人工确认。
     mode: taint
     pattern-sources:
-      - pattern-either:
-          - pattern: $REQ.query
-          - pattern: $REQ.query.$P
-          - pattern: $REQ.query[$P]
-          - pattern: $REQ.body
-          - pattern: $REQ.body.$P
-          - pattern: $REQ.body[$P]
-          - pattern: $REQ.params
-          - pattern: $REQ.params.$P
-          - pattern: $REQ.params[$P]
-          - pattern: $REQ.headers
-          - pattern: $REQ.headers.$P
-          - pattern: $REQ.headers[$P]
-          - pattern: $REQ.cookies
-          - pattern: $REQ.cookies.$P
-          - pattern: $REQ.cookies[$P]
-          - pattern: $REQ.files
-          - pattern: $REQ.files.$P
+      # $REQ 收敛到 req / request，避免 document.body / response.body 等无关对象被当源。
+      - patterns:
+          - pattern-either:
+              - pattern: $REQ.query
+              - pattern: $REQ.query.$P
+              - pattern: $REQ.query[$P]
+              - pattern: $REQ.body
+              - pattern: $REQ.body.$P
+              - pattern: $REQ.body[$P]
+              - pattern: $REQ.params
+              - pattern: $REQ.params.$P
+              - pattern: $REQ.params[$P]
+              - pattern: $REQ.headers
+              - pattern: $REQ.headers.$P
+              - pattern: $REQ.headers[$P]
+              - pattern: $REQ.headers.get(...)
+              - pattern: $REQ.cookies
+              - pattern: $REQ.cookies.$P
+              - pattern: $REQ.cookies[$P]
+              - pattern: $REQ.cookies.get(...)
+              - pattern: $REQ.signedCookies
+              - pattern: $REQ.signedCookies.$P
+              - pattern: $REQ.signedCookies[$P]
+              - pattern: $REQ.files
+              - pattern: $REQ.files.$P
+              - pattern: $REQ.file
+              - pattern: $REQ.url
+              - pattern: $REQ.path
+              - pattern: $REQ.originalUrl
+              - pattern: $REQ.hostname
+              - pattern: $REQ.baseUrl
+              - pattern: $REQ.rawBody
+              - pattern: $REQ.rawHeaders
+              - pattern: $REQ.rawHeaders[$P]
+              - pattern: $REQ.subdomains
+              - pattern: $REQ.header(...)
+              - pattern: $REQ.param(...)
+              - pattern: $REQ.json()
+              - pattern: $REQ.formData()
+              - pattern: $REQ.text()
+              - pattern: $REQ.nextUrl
+              - pattern: $REQ.nextUrl.pathname
+              - pattern: $REQ.nextUrl.href
+              - pattern: $REQ.nextUrl.host
+              - pattern: $REQ.nextUrl.hostname
+              - pattern: $REQ.nextUrl.origin
+              - pattern: $REQ.nextUrl.query
+              - pattern: $REQ.nextUrl.hash
+              - pattern: $REQ.nextUrl.search
+              - pattern: $REQ.nextUrl.searchParams
+              - pattern: $REQ.nextUrl.searchParams.$P
+              - pattern: $REQ.nextUrl.searchParams[$P]
+              - pattern: $REQ.nextUrl.searchParams.get(...)
+              - pattern: $REQ.searchParams
+              - pattern: $REQ.searchParams.$P
+              - pattern: $REQ.searchParams[$P]
+              - pattern: $REQ.searchParams.get(...)
+          - metavariable-regex:
+              metavariable: $REQ
+              regex: (?i)^(req|request)$
+      # Express req.get：收敛到 req.get(...) 与字面量键的 request.get("Header")，
+      # 不与 HTTP 客户端 sink 的 request.get(URL) 同形，避免自命中。
+      - pattern: req.get(...)
+      - patterns:
+          - pattern: request.get($K)
+          - metavariable-regex:
+              metavariable: $K
+              regex: '^["''][^"'']*["'']$'
+      # Next.js App Router：cookies()/headers() 是全局函数，裸调用无法与本地同名
+      # 函数区分；收窄为 next/headers 的命名空间调用形态，裸导入调用见 hint 人工确认。
+      - patterns:
+          - pattern-either:
+              - pattern: $NEXT.cookies()
+              - pattern: $NEXT.cookies().get(...)
+              - pattern: $NEXT.headers()
+              - pattern: $NEXT.headers().get(...)
+          - metavariable-regex:
+              metavariable: $NEXT
+              regex: (?i)^(nextHeaders|nextCookies|nextH|next|headersModule|next_headers|nh)$
+      # Koa：ctx.query / ctx.params / ctx.request.body / ctx.headers / ctx.cookies。
+      - patterns:
+          - pattern-either:
+              - pattern: $CTX.query
+              - pattern: $CTX.query.$P
+              - pattern: $CTX.query[$P]
+              - pattern: $CTX.params
+              - pattern: $CTX.params.$P
+              - pattern: $CTX.params[$P]
+              - pattern: $CTX.request.body
+              - pattern: $CTX.request.body.$P
+              - pattern: $CTX.request.body[$P]
+              - pattern: $CTX.request.query
+              - pattern: $CTX.request.query.$P
+              - pattern: $CTX.request.query[$P]
+              - pattern: $CTX.request.headers
+              - pattern: $CTX.request.headers.$P
+              - pattern: $CTX.request.headers[$P]
+              - pattern: $CTX.request.header
+              - pattern: $CTX.request.header.$P
+              - pattern: $CTX.request.header[$P]
+              - pattern: $CTX.request.files
+              - pattern: $CTX.request.files.$P
+              - pattern: $CTX.request.files[$P]
+              - pattern: $CTX.request.get(...)
+              - pattern: $CTX.request.url
+              - pattern: $CTX.request.origin
+              - pattern: $CTX.request.rawBody
+              - pattern: $CTX.url
+              - pattern: $CTX.path
+              - pattern: $CTX.originalUrl
+              - pattern: $CTX.querystring
+              - pattern: $CTX.host
+              - pattern: $CTX.hostname
+              - pattern: $CTX.rawBody
+              - pattern: $CTX.headers
+              - pattern: $CTX.headers.$P
+              - pattern: $CTX.headers[$P]
+              - pattern: $CTX.headers.get(...)
+              - pattern: $CTX.cookies
+              - pattern: $CTX.cookies.$P
+              - pattern: $CTX.cookies[$P]
+              - pattern: $CTX.cookies.get(...)
+              - pattern: $CTX.get(...)
+          - metavariable-regex:
+              metavariable: $CTX
+              regex: (?i)^(ctx|context|koaCtx|koaContext)$
     pattern-sinks:
       - patterns:
           - pattern-either:
               - pattern: ejs.render($SINK, ...)
-              - pattern: $EJS.render($SINK, ...)
-              - pattern: handlebars.compile($SINK)
-              - pattern: $HB.compile($SINK)
+              - pattern: ejs.compile($SINK, ...)
+              - pattern: handlebars.compile($SINK, ...)
+              - pattern: handlebars.template($SINK, ...)
               - pattern: pug.render($SINK, ...)
+              - pattern: pug.compile($SINK, ...)
               - pattern: nunjucks.renderString($SINK, ...)
+              - pattern: mustache.render($SINK, ...)
+              - pattern: _.template($SINK, ...)
+              - pattern: lodash.template($SINK, ...)
+              - pattern: underscore.template($SINK, ...)
+              - pattern: doT.template($SINK, ...)
+              - pattern: doT.compile($SINK, ...)
+              - pattern: liquid.parse($SINK, ...)
+              - pattern: liquid.parseAndRender($SINK, ...)
+              - pattern: liquidjs.parse($SINK, ...)
+              - pattern: liquidjs.parseAndRender($SINK, ...)
+          - focus-metavariable: $SINK
+      # 模板引擎变量：接收者限定为模板引擎库名，避免自定义 template.render /
+      # markdown.render / regex.compile 误报。
+      - patterns:
+          - pattern-either:
+              - pattern: $ENG.render($SINK, ...)
+              - pattern: $ENG.compile($SINK, ...)
+              - pattern: $ENG.template($SINK, ...)
+              - pattern: $ENG.renderString($SINK, ...)
+              - pattern: $ENG.parse($SINK, ...)
+              - pattern: $ENG.parseAndRender($SINK, ...)
+          - metavariable-regex:
+              metavariable: $ENG
+              regex: (?i)^(ejs|handlebars|hbs|mustache|pug|jade|nunjucks|eta|squirrelly|liquid|liquidjs|dot|doT|underscore|lodash)$
           - focus-metavariable: $SINK
     options:
       taint_assume_safe_numbers: true

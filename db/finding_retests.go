@@ -499,6 +499,9 @@ func (d *DB) finishFindingRetest(id int64, status, reason, unappliedReason strin
 		}
 		// 复核结论联动处置状态：confirmed → 已确认；refuted → 误报。
 		// inconclusive 不动状态（无法判定就不该改处置）。
+		// 关联线索处置台账的 confirmed → refuted 同步由 findings.status 触发器完成
+		// （db/schema.sql 的 trg_findings_sync_lead_disposition），覆盖这里的自动
+		// 复核 refuted 与人工改状态两条路径。
 		var triage string
 		switch verdict {
 		case VerdictConfirmed:

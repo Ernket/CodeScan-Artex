@@ -300,3 +300,52 @@ func TestNoirSettingsDefaultTimeout(t *testing.T) {
 		t.Fatalf("默认超时 = %d, want 120", got)
 	}
 }
+
+// TestSemgrepSettingsStrictEnvParsing: ARTEX_SEMGREP accepts only known on/off
+// spellings. A typo such as "disabled!" must not re-enable the feature (the old code
+// treated every non-off value as on) and must keep the config-file default.
+func TestSemgrepSettingsStrictEnvParsing(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "config.json")
+	body := `{"semgrep":{"disabled":true,"bin":"/opt/semgrep","rules_dir":"/opt/rules"}}`
+	if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ARTEX_CONFIG", p)
+	for _, k := range []string{"ARTEX_SEMGREP_BIN", "ARTEX_SEMGREP_RULES_DIR", "ARTEX_SEMGREP_TIMEOUT",
+		"ARTEX_SEMGREP_MAX_LEADS", "ARTEX_SEMGREP_JOBS", "ARTEX_SEMGREP_CONCURRENCY"} {
+		t.Setenv(k, "")
+	}
+
+	for _, v := range []string{"off", "OFF", "false", "False", "no", "0", "disabled", "Disabled"} {
+		t.Setenv("ARTEX_SEMGREP", v)
+		got := SemgrepSettings()
+		if !got.Disabled || got.Bin != "" || got.RulesDir != "" {
+			t.Errorf("ARTEX_SEMGREP=%q should disable and clear paths, got %+v", v, got)
+		}
+	}
+	for _, v := range []string{"on", "ON", "true", "True", "yes", "1"} {
+		t.Setenv("ARTEX_SEMGREP", v)
+		got := SemgrepSettings()
+		if got.Disabled || got.Bin != "/opt/semgrep" || got.RulesDir != "/opt/rules" {
+			t.Errorf("ARTEX_SEMGREP=%q should re-enable config file paths, got %+v", v, got)
+		}
+	}
+	// Unknown spellings keep the config-file default (disabled:true) instead of flipping it.
+	for _, v := range []string{"disabled!", "enabled", "maybe", "2"} {
+		t.Setenv("ARTEX_SEMGREP", v)
+		got := SemgrepSettings()
+		if !got.Disabled || got.Bin != "" || got.RulesDir != "" {
+			t.Errorf("ARTEX_SEMGREP=%q should be ignored and keep disabled:true, got %+v", v, got)
+		}
+	}
+
+	// With an enabled config file, an unknown value must not disable it either.
+	if err := os.WriteFile(p, []byte(`{"semgrep":{"bin":"/opt/semgrep"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ARTEX_SEMGREP", "enable")
+	if got := SemgrepSettings(); got.Disabled || got.Bin != "/opt/semgrep" {
+		t.Errorf("unknown value should keep config-file default (enabled), got %+v", got)
+	}
+}

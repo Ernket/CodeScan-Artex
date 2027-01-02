@@ -304,7 +304,7 @@ func (s *Server) uploadTaskDeps(w http.ResponseWriter, r *http.Request) {
 	}
 
 	jarsDir := javadeps.TaskJarsDir(s.m.dir, t.ID)
-	stats, err := extractDepsZip(tmpZipPath, jarsDir)
+	stats, err := extractDepsZip(r.Context(), tmpZipPath, jarsDir)
 	if err != nil {
 		writeErr(w, 400, "解压依赖包失败: "+err.Error())
 		return
@@ -357,8 +357,14 @@ type depsExtractStats struct {
 // preserving the archive's internal structure (so a .m2-shaped zip keeps the
 // repository layout and coordinates can be derived from paths). Entry names go
 // through the same zip-slip guard as source uploads.
-func extractDepsZip(zipPath, destDir string) (depsExtractStats, error) {
+func extractDepsZip(ctx context.Context, zipPath, destDir string) (depsExtractStats, error) {
 	var st depsExtractStats
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return st, err
+	}
 	zr, err := zip.OpenReader(zipPath)
 	if err != nil {
 		return st, err
@@ -368,7 +374,13 @@ func extractDepsZip(zipPath, destDir string) (depsExtractStats, error) {
 	if err := os.MkdirAll(destDir, 0o755); err != nil {
 		return st, err
 	}
+	tooLarge := func() error {
+		return fmt.Errorf("%w（依赖包 %d MiB）", errTooLargeExtract, maxExtractBytes>>20)
+	}
 	for _, f := range zr.File {
+		if err := ctx.Err(); err != nil {
+			return st, err
+		}
 		if f.FileInfo().IsDir() {
 			continue
 		}
@@ -389,8 +401,14 @@ func extractDepsZip(zipPath, destDir string) (depsExtractStats, error) {
 		if err := checkZipEntrySupported(f, f.Name); err != nil {
 			return st, err
 		}
-		if st.files >= maxExtractFiles || st.bytes+int64(f.UncompressedSize64) > maxExtractBytes {
-			return st, errors.New("依赖包解压超过上限")
+		if st.files >= maxExtractFiles {
+			return st, fmt.Errorf("%w（%d 个）", errTooManyFiles, maxExtractFiles)
+		}
+		// Same uint64/overflow-safe budget check as source extraction: the
+		// declared size is attacker-controlled and may be >= 2^63.
+		remaining := int64(maxExtractBytes) - st.bytes
+		if remaining < 0 || f.UncompressedSize64 > uint64(remaining) {
+			return st, tooLarge()
 		}
 		target := filepath.Join(destDir, filepath.FromSlash(rel))
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
@@ -405,14 +423,23 @@ func extractDepsZip(zipPath, destDir string) (depsExtractStats, error) {
 			_ = rc.Close()
 			return st, err
 		}
-		n, err := io.Copy(out, io.LimitReader(rc, maxExtractBytes))
+		n, err := copyZipEntry(ctx, out, rc, remaining, true)
 		_ = rc.Close()
 		closeErr := out.Close()
 		if err != nil {
+			_ = os.Remove(target)
+			if errors.Is(err, errTooLargeExtract) {
+				return st, tooLarge()
+			}
 			return st, err
 		}
 		if closeErr != nil {
+			_ = os.Remove(target)
 			return st, closeErr
+		}
+		if n > remaining || st.bytes > int64(maxExtractBytes)-n {
+			_ = os.Remove(target)
+			return st, tooLarge()
 		}
 		st.jars++
 		st.files++

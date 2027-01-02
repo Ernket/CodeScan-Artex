@@ -17,10 +17,13 @@ rules:
       confidence: MEDIUM
       impact: 远程命令执行
       audit-hint: >-
-        system / exec / shell_exec / backtick 系看是否拼进了 shell 元字符（; | $()
-        反引号）；proc_open / popen 看命令数组的第一个元素是否可控。eval / assert /
-        create_function / call_user_func 只要入参可控即成立，不要因为"参数是内部
-        拼出来的"放过。已过 intval / 白名单的判误报。
+        先判误报：已过 intval / escapeshellarg / escapeshellcmd 的判误报；in_array 等
+        白名单需确认比较的是输入实际值。system/exec/shell_exec/反引号看是否拼入 shell
+        元字符；popen/proc_open 看第一参（数组看首元素）；eval/create_function 第二参
+        可控即成立。变量函数与 call_user_func/array_map/usort/forward_static_call 只有
+        回调本身可控时必成立；回调固定时仅当危险函数且后续参数可控。assert 仅 PHP 7
+        及以前把字符串当代码；preg_replace 仅 / 分隔符的 /e 修饰符；mail 第五参按命令
+        执行看。
     mode: taint
     pattern-sources:
       - pattern-either:
@@ -36,26 +39,125 @@ rules:
           - pattern: $_FILES[...]
           - pattern: $_SERVER
           - pattern: $_SERVER[...]
+          - pattern: filter_input(INPUT_GET, ...)
+          - pattern: filter_input(INPUT_POST, ...)
+          - pattern: filter_input(INPUT_COOKIE, ...)
+          - pattern: filter_input(INPUT_SERVER, ...)
+          - pattern: filter_input_array(INPUT_GET, ...)
+          - pattern: filter_input_array(INPUT_POST, ...)
+          - pattern: filter_input_array(INPUT_COOKIE, ...)
+          - pattern: filter_input_array(INPUT_SERVER, ...)
+          # 原始请求体：仅放在无 file_get_contents sink 的规则里；path 规则自身有该 sink，
+          # 加入会自命中（见 semgrep/README.md 的源/sink 同形约束）。
+          - pattern: file_get_contents("php://input")
+          - pattern: file_get_contents('php://input')
+      # Semgrep 的 PHP AST 把反引号解析为无参 __builtin__exec（内容不可见）。
+      # 用该节点 + 正则把“反引号里直接出现超全局变量”标记为源，由下面的正则 sink 报出。
+      - patterns:
+          - pattern: __builtin__exec()
+          - pattern-regex: '`[^`]*\$_(?:GET|POST|REQUEST|COOKIE|SERVER|FILES)[^`]*`'
+      # Laravel / Symfony 的 Request 对象：$request->input(...) / query->get(...)。
+      # 用变量名白名单避免把任意对象的 input()/get() 当成请求输入。
+      - patterns:
+          - pattern-either:
+              - pattern: $REQUEST->input(...)
+              - pattern: $REQUEST->all()
+              - pattern: $REQUEST->query(...)
+              - pattern: $REQUEST->post(...)
+              - pattern: $REQUEST->file(...)
+              - pattern: $REQUEST->route(...)
+              - pattern: $REQUEST->query->get(...)
+              - pattern: $REQUEST->request->get(...)
+              - pattern: $REQUEST->header(...)
+              - pattern: $REQUEST->cookie(...)
+              - pattern: $REQUEST->get(...)
+              - pattern: $REQUEST->headers->get(...)
+              - pattern: $REQUEST->cookies->get(...)
+              - pattern: $REQUEST->files->get(...)
+              - pattern: $REQUEST->attributes->get(...)
+              - pattern: $REQUEST->query->all()
+              - pattern: $REQUEST->request->all()
+              - pattern: $REQUEST->json(...)
+              - pattern: $REQUEST->getContent()
+              - pattern: $REQUEST->getQueryString()
+              - pattern: $REQUEST->getPathInfo()
+              - pattern: $REQUEST->getRequestUri()
+          - metavariable-regex:
+              metavariable: $REQUEST
+              regex: (?i)^\$?(request|req|httpRequest|formRequest|laravelRequest|symfonyRequest|.*Request)$
     pattern-sinks:
-      - pattern-either:
-          - pattern: system(...)
-          - pattern: exec(...)
-          - pattern: shell_exec(...)
-          - pattern: passthru(...)
-          - pattern: popen(...)
-          - pattern: proc_open(...)
-          - pattern: pcntl_exec(...)
-          - pattern: eval(...)
-          - pattern: assert(...)
-          - pattern: create_function(...)
-          - pattern: call_user_func(...)
-          - pattern: call_user_func_array(...)
+      - patterns:
+          - pattern-either:
+              - pattern: system($SINK, ...)
+              - pattern: exec($SINK, ...)
+              - pattern: shell_exec($SINK)
+              - pattern: passthru($SINK, ...)
+              - pattern: pcntl_exec($SINK, ...)
+              - pattern: eval($SINK)
+              - pattern: assert($SINK, ...)
+          - focus-metavariable: $SINK
+      - patterns:
+          - pattern-either:
+              - pattern: popen($SINK, ...)
+              - pattern: proc_open($SINK, ...)
+              - pattern: proc_open([$SINK, ...], ...)
+              - pattern: proc_open(array($SINK, ...), ...)
+          - focus-metavariable: $SINK
+      - patterns:
+          - pattern: create_function($ARGS, $SINK)
+          - focus-metavariable: $SINK
+      # 反引号 shell 执行：`$_GET['cmd']`（内容不可见于 AST，按源正则 + 正则 sink 报）。
+      - pattern-regex: '`[^`]*`'
+      # 变量函数：$_GET['f']($_GET['a']) / $fn(...)，回调本身可控即成立。
+      # 限定 callee 以 $ 开头，避免命中普通命名函数（filter_input/file_get_contents 等）。
+      - patterns:
+          - pattern: $FUNC(...)
+          - metavariable-regex:
+              metavariable: $FUNC
+              regex: '^\$(?:[A-Za-z_][A-Za-z0-9_]*)(?:\[.*\])?$'
+          - focus-metavariable: $FUNC
+      # 回调可控（第一个/回调参数）必成立；回调固定时只有危险回调 + 参数可控才成立。
+      - patterns:
+          - pattern-either:
+              - pattern: call_user_func($SINK, ...)
+              - pattern: call_user_func_array($SINK, ...)
+              - pattern: array_map($SINK, ...)
+              - pattern: forward_static_call($SINK, ...)
+              - pattern: forward_static_call_array($SINK, ...)
+          - focus-metavariable: $SINK
+      - patterns:
+          - pattern: usort($ARR, $SINK)
+          - focus-metavariable: $SINK
+      - patterns:
+          - pattern-either:
+              - pattern: call_user_func($CB, $SINK, ...)
+              - pattern: call_user_func_array($CB, $SINK)
+              - pattern: array_map($CB, $SINK, ...)
+              - pattern: usort($SINK, $CB)
+              - pattern: forward_static_call($CB, $SINK, ...)
+              - pattern: forward_static_call_array($CB, $SINK)
+          - metavariable-regex:
+              metavariable: $CB
+              regex: '(?i)^["\x27]?(system|exec|shell_exec|passthru|popen|proc_open|pcntl_exec|eval|assert|create_function|include|include_once|require|require_once)["\x27]?$'
+          - focus-metavariable: $SINK
+      # preg_replace 的 /e 修饰符会把替换串当 PHP 代码执行（PHP 7 前）。
+      - patterns:
+          - pattern: preg_replace($PAT, $SINK, ...)
+          - metavariable-regex:
+              metavariable: $PAT
+              regex: '(?i)^["\x27]?/(?:[^/\\]|\\.)*/[imsxuADU]*e[imsxuADU]*["\x27]?$'
+          - focus-metavariable: $SINK
+      # mail() 第五个参数传给 sendmail，可控时是命令注入。
+      - patterns:
+          - pattern: mail($TO, $SUBJ, $MSG, $HDR, $SINK)
+          - focus-metavariable: $SINK
     pattern-sanitizers:
       - pattern-either:
           - pattern: intval(...)
           - pattern: (int) $X
           - pattern: floatval(...)
-          - pattern: in_array($X, $WHITELIST)
+          - pattern: escapeshellarg(...)
+          - pattern: escapeshellcmd(...)
 
   - id: audit.php.sql-taint
     languages: [php]
@@ -69,6 +171,7 @@ rules:
       audit-hint: >-
         只看语句文本。用 PDO::prepare + bindValue / bindParam 且占位符在语句里的
         是安全的；直接拼接、或把输入塞进表名/列名/ORDER BY（不能占位）时成立。
+        PDO::quote 仅在字符串字面量上下文安全，数字/标识符位置仍可注入。
         mysqli_real_escape_string 在非 UTF-8 连接下可绕，看到它仍要确认字符集。
         addslashes 一律不算修复。
     mode: taint
@@ -86,30 +189,111 @@ rules:
           - pattern: $_FILES[...]
           - pattern: $_SERVER
           - pattern: $_SERVER[...]
+          - pattern: filter_input(INPUT_GET, ...)
+          - pattern: filter_input(INPUT_POST, ...)
+          - pattern: filter_input(INPUT_COOKIE, ...)
+          - pattern: filter_input(INPUT_SERVER, ...)
+          - pattern: filter_input_array(INPUT_GET, ...)
+          - pattern: filter_input_array(INPUT_POST, ...)
+          - pattern: filter_input_array(INPUT_COOKIE, ...)
+          - pattern: filter_input_array(INPUT_SERVER, ...)
+          # 原始请求体：仅放在无 file_get_contents sink 的规则里；path 规则自身有该 sink，
+          # 加入会自命中（见 semgrep/README.md 的源/sink 同形约束）。
+          - pattern: file_get_contents("php://input")
+          - pattern: file_get_contents('php://input')
+      # Laravel / Symfony 的 Request 对象：$request->input(...) / query->get(...)。
+      # 用变量名白名单避免把任意对象的 input()/get() 当成请求输入。
+      - patterns:
+          - pattern-either:
+              - pattern: $REQUEST->input(...)
+              - pattern: $REQUEST->all()
+              - pattern: $REQUEST->query(...)
+              - pattern: $REQUEST->post(...)
+              - pattern: $REQUEST->file(...)
+              - pattern: $REQUEST->route(...)
+              - pattern: $REQUEST->query->get(...)
+              - pattern: $REQUEST->request->get(...)
+              - pattern: $REQUEST->header(...)
+              - pattern: $REQUEST->cookie(...)
+              - pattern: $REQUEST->get(...)
+              - pattern: $REQUEST->headers->get(...)
+              - pattern: $REQUEST->cookies->get(...)
+              - pattern: $REQUEST->files->get(...)
+              - pattern: $REQUEST->attributes->get(...)
+              - pattern: $REQUEST->query->all()
+              - pattern: $REQUEST->request->all()
+              - pattern: $REQUEST->json(...)
+              - pattern: $REQUEST->getContent()
+              - pattern: $REQUEST->getQueryString()
+              - pattern: $REQUEST->getPathInfo()
+              - pattern: $REQUEST->getRequestUri()
+          - metavariable-regex:
+              metavariable: $REQUEST
+              regex: (?i)^\$?(request|req|httpRequest|formRequest|laravelRequest|symfonyRequest|.*Request)$
     pattern-sinks:
+      # PDO / mysqli / wpdb 等数据库对象名收敛，避免 $request->query() / 任意 ->exec() 误报。
+      - patterns:
+          - pattern-either:
+              - pattern: $X->query($SINK, ...)
+              - pattern: $X->multi_query($SINK)
+              - pattern: $X->exec($SINK)
+              - pattern: $X->prepare($SINK, ...)
+          - metavariable-regex:
+              metavariable: $X
+              regex: (?i)^\$?(?:em|link|mysql|db|dbh|pdo\d*|con\d*|conn\d*|db_\w+|mysqli\d*|wpdb\d*|wp_db|.*(?:pdo|mysqli|wpdb|database|entitymanager|entity_manager|connection|dbconn|dbh|conn|db)\d*)$
+          - focus-metavariable: $SINK
+      # WordPress 插件/主题是 PHP 审计的大头，wpdb 的四个取数方法
+      # 直接收整条 SQL 字符串，不走 $wpdb->query 的命名。
+      - patterns:
+          - pattern-either:
+              - pattern: $WP->get_results($SINK, ...)
+              - pattern: $WP->get_row($SINK, ...)
+              - pattern: $WP->get_var($SINK, ...)
+              - pattern: $WP->get_col($SINK, ...)
+          - metavariable-regex:
+              metavariable: $WP
+              regex: (?i)^\$?(?:wpdb|wp_db|.*wpdb.*)$
+          - focus-metavariable: $SINK
       - patterns:
           - pattern-either:
               - pattern: mysqli_query($C, $SINK, ...)
               - pattern: mysqli_multi_query($C, $SINK)
               - pattern: mysqli_real_query($C, $SINK)
               - pattern: mysql_query($SINK, ...)
-              - pattern: $X->query($SINK, ...)
-              - pattern: $X->multi_query($SINK)
-              - pattern: $X->exec($SINK)
-              - pattern: $X->prepare($SINK, ...)
               - pattern: mysqli_prepare($C, $SINK)
-              # WordPress 插件/主题是 PHP 审计的大头，wpdb 的四个取数方法
-              # 直接收整条 SQL 字符串，不走 $wpdb->query 的命名。
-              - pattern: $WP->get_results($SINK, ...)
-              - pattern: $WP->get_row($SINK, ...)
-              - pattern: $WP->get_var($SINK, ...)
-              - pattern: $WP->get_col($SINK, ...)
+              # Laravel Query Builder / DB 门面
+              - pattern: DB::raw($SINK)
+              - pattern: DB::raw($SINK, ...)
+              - pattern: DB::whereRaw($SINK)
+              - pattern: DB::whereRaw($SINK, ...)
+              - pattern: DB::selectRaw($SINK)
+              - pattern: DB::selectRaw($SINK, ...)
+              - pattern: DB::orderByRaw($SINK)
+              - pattern: DB::orderByRaw($SINK, ...)
+              # PostgreSQL
+              - pattern: pg_query($SINK)
+              - pattern: pg_query($SINK, ...)
+              - pattern: pg_query($CONN, $SINK)
+          - focus-metavariable: $SINK
+      # Doctrine
+      - patterns:
+          - pattern-either:
+              - pattern: $EM->createQuery($SINK)
+              - pattern: $EM->createQuery($SINK, ...)
+          - metavariable-regex:
+              metavariable: $EM
+              regex: (?i)^\$?(?:em|entitymanager|entity_manager|.*entitymanager.*)$
           - focus-metavariable: $SINK
     pattern-sanitizers:
       - pattern-either:
           - pattern: intval(...)
           - pattern: (int) $X
           - pattern: floatval(...)
+          - patterns:
+              - pattern: $PDO->quote(...)
+              - metavariable-regex:
+                  metavariable: $PDO
+                  regex: (?i)^\$?(?:pdo\d*|.*pdo.*)$
 
   - id: audit.php.lfi-taint
     languages: [php]
@@ -139,16 +323,58 @@ rules:
           - pattern: $_FILES[...]
           - pattern: $_SERVER
           - pattern: $_SERVER[...]
+          - pattern: filter_input(INPUT_GET, ...)
+          - pattern: filter_input(INPUT_POST, ...)
+          - pattern: filter_input(INPUT_COOKIE, ...)
+          - pattern: filter_input(INPUT_SERVER, ...)
+          - pattern: filter_input_array(INPUT_GET, ...)
+          - pattern: filter_input_array(INPUT_POST, ...)
+          - pattern: filter_input_array(INPUT_COOKIE, ...)
+          - pattern: filter_input_array(INPUT_SERVER, ...)
+          # 原始请求体：仅放在无 file_get_contents sink 的规则里；path 规则自身有该 sink，
+          # 加入会自命中（见 semgrep/README.md 的源/sink 同形约束）。
+          - pattern: file_get_contents("php://input")
+          - pattern: file_get_contents('php://input')
+      # Laravel / Symfony 的 Request 对象：$request->input(...) / query->get(...)。
+      # 用变量名白名单避免把任意对象的 input()/get() 当成请求输入。
+      - patterns:
+          - pattern-either:
+              - pattern: $REQUEST->input(...)
+              - pattern: $REQUEST->all()
+              - pattern: $REQUEST->query(...)
+              - pattern: $REQUEST->post(...)
+              - pattern: $REQUEST->file(...)
+              - pattern: $REQUEST->route(...)
+              - pattern: $REQUEST->query->get(...)
+              - pattern: $REQUEST->request->get(...)
+              - pattern: $REQUEST->header(...)
+              - pattern: $REQUEST->cookie(...)
+              - pattern: $REQUEST->get(...)
+              - pattern: $REQUEST->headers->get(...)
+              - pattern: $REQUEST->cookies->get(...)
+              - pattern: $REQUEST->files->get(...)
+              - pattern: $REQUEST->attributes->get(...)
+              - pattern: $REQUEST->query->all()
+              - pattern: $REQUEST->request->all()
+              - pattern: $REQUEST->json(...)
+              - pattern: $REQUEST->getContent()
+              - pattern: $REQUEST->getQueryString()
+              - pattern: $REQUEST->getPathInfo()
+              - pattern: $REQUEST->getRequestUri()
+          - metavariable-regex:
+              metavariable: $REQUEST
+              regex: (?i)^\$?(request|req|httpRequest|formRequest|laravelRequest|symfonyRequest|.*Request)$
     pattern-sinks:
-      - pattern-either:
-          - pattern: include($X)
-          - pattern: include_once($X)
-          - pattern: require($X)
-          - pattern: require_once($X)
+      - patterns:
+          - pattern-either:
+              - pattern: include($SINK)
+              - pattern: include_once($SINK)
+              - pattern: require($SINK)
+              - pattern: require_once($SINK)
+          - focus-metavariable: $SINK
     pattern-sanitizers:
       - pattern-either:
           - pattern: basename(...)
-          - pattern: in_array($X, $WHITELIST)
 
   - id: audit.php.path-traversal-taint
     languages: [php]
@@ -160,11 +386,12 @@ rules:
       confidence: MEDIUM
       impact: 任意文件读写、删除或覆盖配置
       audit-hint: >-
-        看输入是否参与目录部分：拼在固定根后仍可 ../ 穿越，必须 basename 截断或
-        realpath 后校验前缀。file_get_contents / fopen 的参数若以 http(s):// 开头，
-        改按 SSRF 判（本规则也会报，分类请以 URL 为准）。写入/删除类（unlink、
-        file_put_contents、rename）影响大于读取类。参数是常量、或读的是
-        php://input（原始请求体）时判误报。
+        看输入是否参与目录部分：拼在固定根后仍可 ../ 穿越，必须 basename 截断或 realpath
+        后校验前缀。file_get_contents/fopen 参数以 http(s):// 开头改按 SSRF 判（本规则
+        也会报，分类以 URL 为准）。$twig->render 模板名可控、$smarty->fetch/display 非
+        'string:' 资源可控按路径穿越确认；Blade::render 第一参是模板源码，按 SSTI 看。
+        file_exists/is_file/filesize/stat 对 phar:// 可控时同时按反序列化确认。
+        写入/删除类影响大于读取类；参数常量或 php://input 判误报。
     mode: taint
     pattern-sources:
       - pattern-either:
@@ -180,6 +407,43 @@ rules:
           - pattern: $_FILES[...]
           - pattern: $_SERVER
           - pattern: $_SERVER[...]
+          - pattern: filter_input(INPUT_GET, ...)
+          - pattern: filter_input(INPUT_POST, ...)
+          - pattern: filter_input(INPUT_COOKIE, ...)
+          - pattern: filter_input(INPUT_SERVER, ...)
+          - pattern: filter_input_array(INPUT_GET, ...)
+          - pattern: filter_input_array(INPUT_POST, ...)
+          - pattern: filter_input_array(INPUT_COOKIE, ...)
+          - pattern: filter_input_array(INPUT_SERVER, ...)
+      # Laravel / Symfony 的 Request 对象：$request->input(...) / query->get(...)。
+      # 用变量名白名单避免把任意对象的 input()/get() 当成请求输入。
+      - patterns:
+          - pattern-either:
+              - pattern: $REQUEST->input(...)
+              - pattern: $REQUEST->all()
+              - pattern: $REQUEST->query(...)
+              - pattern: $REQUEST->post(...)
+              - pattern: $REQUEST->file(...)
+              - pattern: $REQUEST->route(...)
+              - pattern: $REQUEST->query->get(...)
+              - pattern: $REQUEST->request->get(...)
+              - pattern: $REQUEST->header(...)
+              - pattern: $REQUEST->cookie(...)
+              - pattern: $REQUEST->get(...)
+              - pattern: $REQUEST->headers->get(...)
+              - pattern: $REQUEST->cookies->get(...)
+              - pattern: $REQUEST->files->get(...)
+              - pattern: $REQUEST->attributes->get(...)
+              - pattern: $REQUEST->query->all()
+              - pattern: $REQUEST->request->all()
+              - pattern: $REQUEST->json(...)
+              - pattern: $REQUEST->getContent()
+              - pattern: $REQUEST->getQueryString()
+              - pattern: $REQUEST->getPathInfo()
+              - pattern: $REQUEST->getRequestUri()
+          - metavariable-regex:
+              metavariable: $REQUEST
+              regex: (?i)^\$?(request|req|httpRequest|formRequest|laravelRequest|symfonyRequest|.*Request)$
     pattern-sinks:
       - patterns:
           - pattern-either:
@@ -188,14 +452,48 @@ rules:
               - pattern: file_put_contents($SINK, ...)
               - pattern: readfile($SINK, ...)
               - pattern: file($SINK, ...)
+              - pattern: file_exists($SINK)
+              - pattern: is_file($SINK)
+              - pattern: filesize($SINK)
+              - pattern: stat($SINK)
               - pattern: unlink($SINK)
               - pattern: copy($SINK, ...)
+              - pattern: copy($SRC, $SINK, ...)
               - pattern: rename($SINK, ...)
+              - pattern: rename($SRC, $SINK, ...)
               - pattern: mkdir($SINK, ...)
               - pattern: rmdir($SINK)
               - pattern: scandir($SINK, ...)
               - pattern: glob($SINK, ...)
               - pattern: new SplFileObject($SINK, ...)
+          - focus-metavariable: $SINK
+      # ZipArchive：extractTo 目标与 open 的压缩包路径可控都是路径穿越/zip-slip。
+      - patterns:
+          - pattern-either:
+              - pattern: $ZIP->extractTo($SINK, ...)
+              - pattern: $ZIP->open($SINK, ...)
+          - metavariable-regex:
+              metavariable: $ZIP
+              regex: (?i)^\$?(?:zip|zipArchive|zip_archive|zipObj|archive|archiver)$
+          - focus-metavariable: $SINK
+      - patterns:
+          - pattern: $TWIG->render($SINK, ...)
+          - metavariable-regex:
+              metavariable: $TWIG
+              regex: (?i)^\$?(?:twig|twigenv|twigenvironment|twigEnv|twigTemplate|template|templateEngine|view|.*twig.*)$
+          - focus-metavariable: $SINK
+      # Smarty fetch/display 默认第一参是模板名；'string:' 资源是模板源码（SSTI），
+      # 由 template-injection 规则负责，这里排除。
+      - patterns:
+          - pattern-either:
+              - pattern: $SMARTY->fetch($SINK, ...)
+              - pattern: $SMARTY->display($SINK, ...)
+          - metavariable-regex:
+              metavariable: $SMARTY
+              regex: (?i)^\$?(?:smarty|smartyEngine|smartyTemplate|.*smarty.*)$
+          - metavariable-regex:
+              metavariable: $SINK
+              regex: '(?is)^(?!["\x27]string:)'
           - focus-metavariable: $SINK
     pattern-sanitizers:
       - pattern-either:
@@ -215,7 +513,10 @@ rules:
       audit-hint: >-
         看 URL 的 host 能否被输入整体改写。内网黑名单（127.0.0.1 / 10. / 192.168.）
         可绕：302 跳转、DNS rebinding、十进制 IP、IPv6 映射都能过，看到黑名单仍判成立。
-        curl_setopt 的 CURLOPT_URL 与 curl_init 参数是等价入口。
+        curl_setopt/curl_setopt_array 的 CURLOPT_URL 与 curl_init 参数是等价入口；wp_remote_*、Laravel
+        Http、Guzzle、SoapClient 的 location 选项同型。file_get_contents / fopen 的参数
+        若以 http(s):// 等 URL 开头，归 SSRF 而不是路径穿越（当前由 path 规则报出，
+        分类请按 URL 为准）。
     mode: taint
     pattern-sources:
       - pattern-either:
@@ -231,16 +532,101 @@ rules:
           - pattern: $_FILES[...]
           - pattern: $_SERVER
           - pattern: $_SERVER[...]
+          - pattern: filter_input(INPUT_GET, ...)
+          - pattern: filter_input(INPUT_POST, ...)
+          - pattern: filter_input(INPUT_COOKIE, ...)
+          - pattern: filter_input(INPUT_SERVER, ...)
+          - pattern: filter_input_array(INPUT_GET, ...)
+          - pattern: filter_input_array(INPUT_POST, ...)
+          - pattern: filter_input_array(INPUT_COOKIE, ...)
+          - pattern: filter_input_array(INPUT_SERVER, ...)
+          # 原始请求体：仅放在无 file_get_contents sink 的规则里；path 规则自身有该 sink，
+          # 加入会自命中（见 semgrep/README.md 的源/sink 同形约束）。
+          - pattern: file_get_contents("php://input")
+          - pattern: file_get_contents('php://input')
+      # Laravel / Symfony 的 Request 对象：$request->input(...) / query->get(...)。
+      # 用变量名白名单避免把任意对象的 input()/get() 当成请求输入。
+      - patterns:
+          - pattern-either:
+              - pattern: $REQUEST->input(...)
+              - pattern: $REQUEST->all()
+              - pattern: $REQUEST->query(...)
+              - pattern: $REQUEST->post(...)
+              - pattern: $REQUEST->file(...)
+              - pattern: $REQUEST->route(...)
+              - pattern: $REQUEST->query->get(...)
+              - pattern: $REQUEST->request->get(...)
+              - pattern: $REQUEST->header(...)
+              - pattern: $REQUEST->cookie(...)
+              - pattern: $REQUEST->get(...)
+              - pattern: $REQUEST->headers->get(...)
+              - pattern: $REQUEST->cookies->get(...)
+              - pattern: $REQUEST->files->get(...)
+              - pattern: $REQUEST->attributes->get(...)
+              - pattern: $REQUEST->query->all()
+              - pattern: $REQUEST->request->all()
+              - pattern: $REQUEST->json(...)
+              - pattern: $REQUEST->getContent()
+              - pattern: $REQUEST->getQueryString()
+              - pattern: $REQUEST->getPathInfo()
+              - pattern: $REQUEST->getRequestUri()
+          - metavariable-regex:
+              metavariable: $REQUEST
+              regex: (?i)^\$?(request|req|httpRequest|formRequest|laravelRequest|symfonyRequest|.*Request)$
     pattern-sinks:
       - patterns:
           - pattern-either:
               - pattern: curl_init($SINK)
               - pattern: curl_setopt($CH, CURLOPT_URL, $SINK)
+              - pattern: curl_setopt_array($CH, [CURLOPT_URL => $SINK, ...])
+              - pattern: curl_setopt_array($CH, array(CURLOPT_URL => $SINK, ...))
               - pattern: curl_exec($SINK)
               - pattern: get_headers($SINK, ...)
               - pattern: fsockopen($SINK, ...)
               - pattern: stream_socket_client($SINK, ...)
               - pattern: new SoapClient($SINK, ...)
+              # SoapClient 的 location 选项（WSDL 常量/变量、location 可控）。
+              - pattern: new SoapClient($WSDL, ["location" => $SINK, ...])
+              - pattern: new SoapClient($WSDL, ['location' => $SINK, ...])
+              - pattern: new SoapClient($WSDL, array("location" => $SINK, ...))
+              - pattern: new SoapClient($WSDL, array('location' => $SINK, ...))
+              # WordPress
+              - pattern: wp_remote_get($SINK, ...)
+              - pattern: wp_remote_post($SINK, ...)
+              - pattern: wp_remote_request($SINK, ...)
+              # Laravel HTTP Client
+              - pattern: Http::get($SINK)
+              - pattern: Http::get($SINK, ...)
+              - pattern: Http::post($SINK, ...)
+              - pattern: Http::request($M, $SINK, ...)
+              - pattern: Http::withHeaders(...)->get($SINK, ...)
+              - pattern: Http::withHeaders(...)->post($SINK, ...)
+              - pattern: Http::withToken(...)->get($SINK, ...)
+              - pattern: Http::accept(...)->get($SINK, ...)
+              - pattern: Http::asJson()->post($SINK, ...)
+          - focus-metavariable: $SINK
+      # Guzzle：$client->get($url) / $client->request('GET', $url) / (new Client())->get($url)。
+      - patterns:
+          - pattern-either:
+              - pattern: $CLIENT->get($SINK)
+              - pattern: $CLIENT->get($SINK, ...)
+              - pattern: $CLIENT->post($SINK, ...)
+              - pattern: $CLIENT->request($M, $SINK, ...)
+          - metavariable-regex:
+              metavariable: $CLIENT
+              regex: (?i)^\$?(?:client|http|httpClient|http_client|guzzle|guzzleClient|guzzle_client|apiClient|restClient)$
+          - focus-metavariable: $SINK
+      - patterns:
+          - pattern-either:
+              - pattern: (new GuzzleHttp\Client(...))->get($SINK, ...)
+              - pattern: (new GuzzleHttp\Client(...))->post($SINK, ...)
+              - pattern: (new GuzzleHttp\Client(...))->request($M, $SINK, ...)
+              - pattern: (new GuzzleHttp\Client())->get($SINK, ...)
+              - pattern: (new GuzzleHttp\Client())->request($M, $SINK, ...)
+              - pattern: (new Client(...))->get($SINK, ...)
+              - pattern: (new Client(...))->post($SINK, ...)
+              - pattern: (new Client(...))->request($M, $SINK, ...)
+              - pattern: (new Client())->get($SINK, ...)
           - focus-metavariable: $SINK
     pattern-sanitizers:
       - pattern-either:
@@ -258,8 +644,12 @@ rules:
       impact: gadget chain 可导致任意代码执行或任意文件删除
       audit-hint: >-
         unserialize 的输入可控即成立，接下来找同仓库/依赖里的 __destruct / __wakeup /
-        __toString gadget（Monolog、Guzzle、Laravel 都有已知链）。__PHP_Incomplete_Class
-        白名单（allowed_classes）为 false 或限定类数组时判误报；json_decode 不是本规则。
+        __toString gadget（Monolog、Guzzle、Laravel 都有已知链）。allowed_classes 为
+        false 时判误报（已由 pattern-not 排除）；限定类数组的白名单也会命中，需人工判。
+        yaml_parse / yaml_parse_file 同样按反序列化看；phar:// 触发反序列化
+        （file_exists/is_file/file_get_contents 等路径可控）也按本类登记，
+        其中 file_get_contents 等同时可能被路径规则报出。
+        json_decode 不是本规则。
     mode: taint
     pattern-sources:
       - pattern-either:
@@ -275,31 +665,119 @@ rules:
           - pattern: $_FILES[...]
           - pattern: $_SERVER
           - pattern: $_SERVER[...]
+          - pattern: filter_input(INPUT_GET, ...)
+          - pattern: filter_input(INPUT_POST, ...)
+          - pattern: filter_input(INPUT_COOKIE, ...)
+          - pattern: filter_input(INPUT_SERVER, ...)
+          - pattern: filter_input_array(INPUT_GET, ...)
+          - pattern: filter_input_array(INPUT_POST, ...)
+          - pattern: filter_input_array(INPUT_COOKIE, ...)
+          - pattern: filter_input_array(INPUT_SERVER, ...)
+          # 原始请求体：仅放在无 file_get_contents sink 的规则里；path 规则自身有该 sink，
+          # 加入会自命中（见 semgrep/README.md 的源/sink 同形约束）。
+          - pattern: file_get_contents("php://input")
+          - pattern: file_get_contents('php://input')
+      # Laravel / Symfony 的 Request 对象：$request->input(...) / query->get(...)。
+      # 用变量名白名单避免把任意对象的 input()/get() 当成请求输入。
+      - patterns:
+          - pattern-either:
+              - pattern: $REQUEST->input(...)
+              - pattern: $REQUEST->all()
+              - pattern: $REQUEST->query(...)
+              - pattern: $REQUEST->post(...)
+              - pattern: $REQUEST->file(...)
+              - pattern: $REQUEST->route(...)
+              - pattern: $REQUEST->query->get(...)
+              - pattern: $REQUEST->request->get(...)
+              - pattern: $REQUEST->header(...)
+              - pattern: $REQUEST->cookie(...)
+              - pattern: $REQUEST->get(...)
+              - pattern: $REQUEST->headers->get(...)
+              - pattern: $REQUEST->cookies->get(...)
+              - pattern: $REQUEST->files->get(...)
+              - pattern: $REQUEST->attributes->get(...)
+              - pattern: $REQUEST->query->all()
+              - pattern: $REQUEST->request->all()
+              - pattern: $REQUEST->json(...)
+              - pattern: $REQUEST->getContent()
+              - pattern: $REQUEST->getQueryString()
+              - pattern: $REQUEST->getPathInfo()
+              - pattern: $REQUEST->getRequestUri()
+          - metavariable-regex:
+              metavariable: $REQUEST
+              regex: (?i)^\$?(request|req|httpRequest|formRequest|laravelRequest|symfonyRequest|.*Request)$
     pattern-sinks:
-      - pattern-either:
-          - pattern: unserialize(...)
-    pattern-sanitizers:
-      - pattern-either:
-          - pattern: base64_decode(...)
+      - patterns:
+          - pattern: unserialize($SINK)
+          - focus-metavariable: $SINK
+      - patterns:
+          - pattern: unserialize($SINK, $OPTS)
+          # allowed_classes => false 时不实例化任何类，是安全的；用 metavariable-regex
+          # 覆盖带其他选项、单引号与 array() 形态。
+          - pattern-not:
+              patterns:
+                - pattern: unserialize($SINK, $OPTS)
+                - metavariable-regex:
+                    metavariable: $OPTS
+                    regex: '(?is).*allowed_classes["\x27]?\s*=>\s*false.*'
+          - focus-metavariable: $SINK
+      - patterns:
+          - pattern-either:
+              - pattern: yaml_parse($SINK)
+              - pattern: yaml_parse($SINK, ...)
+              - pattern: yaml_parse_file($SINK, ...)
+          - focus-metavariable: $SINK
 
   - id: audit.php.upload-unrestricted
     languages: [php]
     severity: WARNING
-    message: 文件上传未校验扩展名或 MIME
+    message: 文件上传入口：确认扩展名/MIME/内容校验与落盘路径
     metadata:
       category: security
       subcategory: upload
-      confidence: MEDIUM
+      confidence: LOW
       impact: 上传 webshell
       audit-hint: >-
-        重点看 move_uploaded_file 的目标目录是否在 Web 可访问路径下，以及校验的是
-        扩展名、MIME 还是内容。只校验 $_FILES['type'] 等于没校验。文件名是否被用户
-        完全控制（可导致 ../ 穿越）也要看。
+        这是上传入口提示，不表示一定缺少校验：重点看 move_uploaded_file /
+        UploadedFile::move 的目标目录是否在 Web 可访问路径下，扩展名、MIME 还是内容
+        是否做了白名单校验，以及文件名是否被用户完全控制（可导致 ../ 穿越）。
+        只校验 $_FILES['type'] 等于没校验；已做扩展名/MIME 白名单的也要确认校验时机
+        与大小写/双扩展名绕过。
     patterns:
       - pattern-either:
           - pattern: move_uploaded_file($_FILES[...][...], $DEST)
-      - pattern-not-inside: |
-          if (<... in_array(...) ...>) { ... }
+          # 变量形态：$tmp = $_FILES['f']['tmp_name']; move_uploaded_file($tmp, $dst)。
+          - patterns:
+              - pattern-inside: |
+                  $TMP = $_FILES[...][...];
+                  ...
+              - pattern: move_uploaded_file($TMP, ...)
+          - patterns:
+              - pattern: move_uploaded_file($TMP, ...)
+              - metavariable-regex:
+                  metavariable: $TMP
+                  regex: (?i)^\$?(?:tmp|temp|tmp_name|tmpname|uploadedFile|uploaded_file|uploadFile)$
+          # 非 move_uploaded_file 的落盘方式：copy($_FILES['f']['tmp_name'], $dst)。
+          - pattern: copy($_FILES[...][...], $DEST)
+          - patterns:
+              - pattern-inside: |
+                  $TMP = $_FILES[...][...];
+                  ...
+              - pattern: copy($TMP, ...)
+          # Laravel / Symfony 框架上传：UploadedFile::move 目标、store 路径可控。
+          - patterns:
+              - pattern: $FILE->move($DIR, $SINK)
+              - metavariable-regex:
+                  metavariable: $FILE
+                  regex: (?i)^\$?(?:uploadedFile|uploaded_file|uploadFile|upload|uploaded|avatar|image)$
+          - patterns:
+              - pattern-either:
+                  - pattern: $REQUEST->file(...)->store($SINK)
+                  - pattern: $REQUEST->file(...)->store($SINK, ...)
+                  - pattern: $REQUEST->file(...)->storeAs($DIR, $SINK, ...)
+              - metavariable-regex:
+                  metavariable: $REQUEST
+                  regex: (?i)^\$?(request|req|httpRequest|formRequest|laravelRequest|symfonyRequest|.*Request)$
 
   - id: audit.php.xxe-taint
     languages: [php]
@@ -308,12 +786,13 @@ rules:
     metadata:
       category: security
       subcategory: xxe
-      confidence: MEDIUM
+      confidence: LOW
       impact: 任意文件读取、SSRF、拒绝服务
       audit-hint: >-
         PHP 8 起 DOMDocument 默认不加载外部实体，PHP 7 及 libxml < 2.9 需要显式
         LIBXML_NOENT 才可读文件——看到 LIBXML_NOENT 或 LIBXML_DTDLOAD 直接判成立。
-        simplexml_load_string 在旧版本同样受影响。解析固定字符串的判误报。
+        simplexml_load_string、new SimpleXMLElement、XMLReader::XML/open 在旧版本同样
+        受影响；方法名不区分大小写。解析固定字符串的判误报。
     mode: taint
     pattern-sources:
       - pattern-either:
@@ -329,11 +808,85 @@ rules:
           - pattern: $_FILES[...]
           - pattern: $_SERVER
           - pattern: $_SERVER[...]
-    pattern-sinks:
+          - pattern: filter_input(INPUT_GET, ...)
+          - pattern: filter_input(INPUT_POST, ...)
+          - pattern: filter_input(INPUT_COOKIE, ...)
+          - pattern: filter_input(INPUT_SERVER, ...)
+          - pattern: filter_input_array(INPUT_GET, ...)
+          - pattern: filter_input_array(INPUT_POST, ...)
+          - pattern: filter_input_array(INPUT_COOKIE, ...)
+          - pattern: filter_input_array(INPUT_SERVER, ...)
+          # 原始请求体：仅放在无 file_get_contents sink 的规则里；path 规则自身有该 sink，
+          # 加入会自命中（见 semgrep/README.md 的源/sink 同形约束）。
+          - pattern: file_get_contents("php://input")
+          - pattern: file_get_contents('php://input')
+      # Laravel / Symfony 的 Request 对象：$request->input(...) / query->get(...)。
+      # 用变量名白名单避免把任意对象的 input()/get() 当成请求输入。
       - patterns:
           - pattern-either:
-              - pattern: $DOM->loadXML($SINK, ...)
-              - pattern: $DOM->load($SINK, ...)
+              - pattern: $REQUEST->input(...)
+              - pattern: $REQUEST->all()
+              - pattern: $REQUEST->query(...)
+              - pattern: $REQUEST->post(...)
+              - pattern: $REQUEST->file(...)
+              - pattern: $REQUEST->route(...)
+              - pattern: $REQUEST->query->get(...)
+              - pattern: $REQUEST->request->get(...)
+              - pattern: $REQUEST->header(...)
+              - pattern: $REQUEST->cookie(...)
+              - pattern: $REQUEST->get(...)
+              - pattern: $REQUEST->headers->get(...)
+              - pattern: $REQUEST->cookies->get(...)
+              - pattern: $REQUEST->files->get(...)
+              - pattern: $REQUEST->attributes->get(...)
+              - pattern: $REQUEST->query->all()
+              - pattern: $REQUEST->request->all()
+              - pattern: $REQUEST->json(...)
+              - pattern: $REQUEST->getContent()
+              - pattern: $REQUEST->getQueryString()
+              - pattern: $REQUEST->getPathInfo()
+              - pattern: $REQUEST->getRequestUri()
+          - metavariable-regex:
+              metavariable: $REQUEST
+              regex: (?i)^\$?(request|req|httpRequest|formRequest|laravelRequest|symfonyRequest|.*Request)$
+    pattern-sinks:
+      # DOMDocument 接收者按名称收敛：$model->load($_POST) 等 ORM/框架 load 不报；
+      # 方法名大小写不敏感（PHP 方法名不区分大小写）。
+      - patterns:
+          - pattern: $DOM->$M($SINK, ...)
+          - metavariable-regex:
+              metavariable: $DOM
+              regex: (?i)^\$?(?:dom|doc|document|xmldoc|domdocument|xml|xmlparser|xml_doc|xml_document|parser|sxe|sxml|domParser|xmlDoc)$
+          - metavariable-regex:
+              metavariable: $M
+              regex: (?i)^(?:load|loadxml)$
+          - focus-metavariable: $SINK
+      # XMLReader 接收者按名称收敛：$zip->open($_GET['f']) 等不报。
+      - patterns:
+          - pattern: $XR->$M($SINK, ...)
+          - metavariable-regex:
+              metavariable: $XR
+              regex: (?i)^\$?(?:xmlreader|xml_reader|xr|reader|xmlReader|parser|sxe|sxml)$
+          - metavariable-regex:
+              metavariable: $M
+              regex: (?i)^(?:xml|open)$
+          - focus-metavariable: $SINK
+      # 静态调用：XMLReader::XML($xml) / XMLReader::open($uri)。
+      - patterns:
+          - pattern-either:
+              - pattern: XMLReader::$M($SINK, ...)
+              - pattern: \XMLReader::$M($SINK, ...)
+          - metavariable-regex:
+              metavariable: $M
+              regex: (?i)^(?:xml|open)$
+          - focus-metavariable: $SINK
+      - patterns:
+          - pattern-either:
+              - pattern: new SimpleXMLElement($SINK, ...)
+              - pattern: new \SimpleXMLElement($SINK, ...)
+          - focus-metavariable: $SINK
+      - patterns:
+          - pattern-either:
               - pattern: simplexml_load_string($SINK, ...)
               - pattern: simplexml_load_file($SINK, ...)
           - focus-metavariable: $SINK
@@ -348,9 +901,10 @@ rules:
       confidence: MEDIUM
       impact: 模板注入可直接 RCE（Twig/Smarty 的 PHP 函数）
       audit-hint: >-
-        只有"输入变成模板源码"才成立：Twig 的 createTemplate、Smarty 的
-        fetch/eval 语义、或把输入拼进 eval 的模板编译器。render('固定模板',
-        ['v' => 输入]) 是正常用法，判误报。验证用 {{7*7}}。
+        只有"输入变成模板源码"才成立：Twig 的 createTemplate、Smarty 的 string
+        resource（'string:' . 输入）、Blade::render 第一参（模板源码）才是模板源码。
+        Smarty fetch/display 默认参数是模板名（按 LFI/路径穿越另行确认），不是 SSTI。
+        render('固定模板', ['v' => 输入]) 是正常用法，判误报。验证用 {{7*7}}。
     mode: taint
     pattern-sources:
       - pattern-either:
@@ -366,16 +920,68 @@ rules:
           - pattern: $_FILES[...]
           - pattern: $_SERVER
           - pattern: $_SERVER[...]
-    pattern-sinks:
+          - pattern: filter_input(INPUT_GET, ...)
+          - pattern: filter_input(INPUT_POST, ...)
+          - pattern: filter_input(INPUT_COOKIE, ...)
+          - pattern: filter_input(INPUT_SERVER, ...)
+          - pattern: filter_input_array(INPUT_GET, ...)
+          - pattern: filter_input_array(INPUT_POST, ...)
+          - pattern: filter_input_array(INPUT_COOKIE, ...)
+          - pattern: filter_input_array(INPUT_SERVER, ...)
+          # 原始请求体：仅放在无 file_get_contents sink 的规则里；path 规则自身有该 sink，
+          # 加入会自命中（见 semgrep/README.md 的源/sink 同形约束）。
+          - pattern: file_get_contents("php://input")
+          - pattern: file_get_contents('php://input')
+      # Laravel / Symfony 的 Request 对象：$request->input(...) / query->get(...)。
+      # 用变量名白名单避免把任意对象的 input()/get() 当成请求输入。
       - patterns:
           - pattern-either:
-              - pattern: $TWIG->createTemplate($SINK, ...)
-              - pattern: $SMARTY->fetch($SINK, ...)
-              - pattern: $SMARTY->display($SINK, ...)
+              - pattern: $REQUEST->input(...)
+              - pattern: $REQUEST->all()
+              - pattern: $REQUEST->query(...)
+              - pattern: $REQUEST->post(...)
+              - pattern: $REQUEST->file(...)
+              - pattern: $REQUEST->route(...)
+              - pattern: $REQUEST->query->get(...)
+              - pattern: $REQUEST->request->get(...)
+              - pattern: $REQUEST->header(...)
+              - pattern: $REQUEST->cookie(...)
+              - pattern: $REQUEST->get(...)
+              - pattern: $REQUEST->headers->get(...)
+              - pattern: $REQUEST->cookies->get(...)
+              - pattern: $REQUEST->files->get(...)
+              - pattern: $REQUEST->attributes->get(...)
+              - pattern: $REQUEST->query->all()
+              - pattern: $REQUEST->request->all()
+              - pattern: $REQUEST->json(...)
+              - pattern: $REQUEST->getContent()
+              - pattern: $REQUEST->getQueryString()
+              - pattern: $REQUEST->getPathInfo()
+              - pattern: $REQUEST->getRequestUri()
+          - metavariable-regex:
+              metavariable: $REQUEST
+              regex: (?i)^\$?(request|req|httpRequest|formRequest|laravelRequest|symfonyRequest|.*Request)$
+    pattern-sinks:
+      # Blade::render 第一参是模板源码（不是模板文件名），输入可控即 SSTI。
+      - patterns:
+          - pattern-either:
+              - pattern: Blade::render($SINK, ...)
+              - pattern: \Blade::render($SINK, ...)
           - focus-metavariable: $SINK
-    pattern-sanitizers:
-      - pattern-either:
-          - pattern: in_array($X, $WHITELIST)
+      - patterns:
+          - pattern: $TWIG->createTemplate($SINK, ...)
+          - metavariable-regex:
+              metavariable: $TWIG
+              regex: (?i)^\$?(twig|twigenv|twigenvironment|template|templateengine|.*twig.*)$
+          - focus-metavariable: $SINK
+      - patterns:
+          - pattern-either:
+              # Smarty 只有 string resource 才是模板源码；普通 fetch/display 是模板名。
+              - pattern: $SMARTY->fetch("string:" . $SINK, ...)
+              - pattern: $SMARTY->fetch('string:' . $SINK, ...)
+              - pattern: $SMARTY->display("string:" . $SINK, ...)
+              - pattern: $SMARTY->display('string:' . $SINK, ...)
+          - focus-metavariable: $SINK
 
   - id: audit.php.open-redirect-taint
     languages: [php]
@@ -389,7 +995,9 @@ rules:
       audit-hint: >-
         看 Location 的值是否被限制为同站相对路径：以 / 开头且拒绝了 //evil.com、
         或过域名白名单时判误报。header("X-Foo: " + 输入) 是响应头注入而非跳转，
-        按 header injection 处理（同样成立，危害不同）。
+        本规则只匹配 Location，不报 X-Foo 头，需另行人工确认；$loc = "Location: " .
+        $x; header($loc) 的变量形式也在规则内；$response->header('Location', ...) 与
+        sprintf 拼接 Location 同型。
     mode: taint
     pattern-sources:
       - pattern-either:
@@ -405,12 +1013,92 @@ rules:
           - pattern: $_FILES[...]
           - pattern: $_SERVER
           - pattern: $_SERVER[...]
-    pattern-sinks:
+          - pattern: filter_input(INPUT_GET, ...)
+          - pattern: filter_input(INPUT_POST, ...)
+          - pattern: filter_input(INPUT_COOKIE, ...)
+          - pattern: filter_input(INPUT_SERVER, ...)
+          - pattern: filter_input_array(INPUT_GET, ...)
+          - pattern: filter_input_array(INPUT_POST, ...)
+          - pattern: filter_input_array(INPUT_COOKIE, ...)
+          - pattern: filter_input_array(INPUT_SERVER, ...)
+          # 原始请求体：仅放在无 file_get_contents sink 的规则里；path 规则自身有该 sink，
+          # 加入会自命中（见 semgrep/README.md 的源/sink 同形约束）。
+          - pattern: file_get_contents("php://input")
+          - pattern: file_get_contents('php://input')
+      # Laravel / Symfony 的 Request 对象：$request->input(...) / query->get(...)。
+      # 用变量名白名单避免把任意对象的 input()/get() 当成请求输入。
       - patterns:
           - pattern-either:
-              - pattern: header($SINK, ...)
+              - pattern: $REQUEST->input(...)
+              - pattern: $REQUEST->all()
+              - pattern: $REQUEST->query(...)
+              - pattern: $REQUEST->post(...)
+              - pattern: $REQUEST->file(...)
+              - pattern: $REQUEST->route(...)
+              - pattern: $REQUEST->query->get(...)
+              - pattern: $REQUEST->request->get(...)
+              - pattern: $REQUEST->header(...)
+              - pattern: $REQUEST->cookie(...)
+              - pattern: $REQUEST->get(...)
+              - pattern: $REQUEST->headers->get(...)
+              - pattern: $REQUEST->cookies->get(...)
+              - pattern: $REQUEST->files->get(...)
+              - pattern: $REQUEST->attributes->get(...)
+              - pattern: $REQUEST->query->all()
+              - pattern: $REQUEST->request->all()
+              - pattern: $REQUEST->json(...)
+              - pattern: $REQUEST->getContent()
+              - pattern: $REQUEST->getQueryString()
+              - pattern: $REQUEST->getPathInfo()
+              - pattern: $REQUEST->getRequestUri()
+          - metavariable-regex:
+              metavariable: $REQUEST
+              regex: (?i)^\$?(request|req|httpRequest|formRequest|laravelRequest|symfonyRequest|.*Request)$
+    pattern-sinks:
+      # 只有 Location 头才是开放重定向；X-Foo 头注入另行人工确认，避免每条 header 都报。
+      - patterns:
+          - pattern: header($SINK, ...)
+          - metavariable-regex:
+              metavariable: $SINK
+              regex: '(?is)^["\x27]?location\s*:'
+          - focus-metavariable: $SINK
+      # sprintf 拼 Location：header(sprintf("Location: %s", $x))。
+      - patterns:
+          - pattern-either:
+              - pattern: 'header(sprintf("Location: %s", $SINK, ...), ...)'
+              - pattern: "header(sprintf('Location: %s', $SINK, ...), ...)"
+          - focus-metavariable: $SINK
+      # 变量形式：$loc = "Location: " . $x; header($loc);
+      - patterns:
+          - pattern-inside: |
+              $LOC = "Location: " . $X;
+              ...
+          - pattern: header($LOC, ...)
+          - focus-metavariable: $LOC
+      - patterns:
+          - pattern-either:
               - pattern: $RESP->redirect($SINK, ...)
               - pattern: $RESP->withHeader("Location", $SINK)
+              - pattern: $RESP->withHeader('Location', $SINK)
+              - pattern: $RESP->withHeader("location", $SINK)
+              - pattern: $RESP->withHeader('location', $SINK)
+              - pattern: $RESP->header("Location", $SINK)
+              - pattern: $RESP->header('Location', $SINK)
+              - pattern: $RESP->header("location", $SINK)
+              - pattern: $RESP->header('location', $SINK)
+              - pattern: $RESP->headers->set("Location", $SINK)
+              - pattern: $RESP->headers->set('Location', $SINK)
+              - pattern: $RESP->headers->set("location", $SINK)
+              - pattern: $RESP->headers->set('location', $SINK)
+              - pattern: redirect($SINK, ...)
+              - pattern: redirect()->away($SINK)
+              - pattern: redirect()->to($SINK)
+              - pattern: redirect()->to($SINK, ...)
+              - pattern: redirect()->intended($SINK, ...)
+              - pattern: new RedirectResponse($SINK)
+              - pattern: new RedirectResponse($SINK, ...)
+              - pattern: wp_redirect($SINK)
+              - pattern: wp_redirect($SINK, ...)
           - focus-metavariable: $SINK
 
   # 变量覆盖：extract($_GET) 把请求参数直接变成局部变量，能顶掉同函数里稍后赋值的
@@ -434,3 +1122,20 @@ rules:
           - pattern: extract($_POST)
           - pattern: extract($_REQUEST)
           - pattern: extract($_COOKIE)
+          - pattern: extract($_GET, ...)
+          - pattern: extract($_POST, ...)
+          - pattern: extract($_REQUEST, ...)
+          - pattern: extract($_COOKIE, ...)
+          - pattern: parse_str($_GET[...], ...)
+          - pattern: parse_str($_POST[...], ...)
+          - pattern: parse_str($_REQUEST[...], ...)
+          - pattern: parse_str($_SERVER["QUERY_STRING"], ...)
+          - pattern: parse_str($_COOKIE[...], ...)
+          - pattern: parse_str($_SERVER["REQUEST_URI"], ...)
+      # EXTR_SKIP / EXTR_PREFIX_* 不覆盖已有变量，按 hint 判误报并排除。
+      - pattern-not: extract($ARR, EXTR_SKIP)
+      - pattern-not: extract($ARR, EXTR_SKIP, ...)
+      - pattern-not: extract($ARR, EXTR_PREFIX_SAME, ...)
+      - pattern-not: extract($ARR, EXTR_PREFIX_ALL, ...)
+      - pattern-not: extract($ARR, EXTR_PREFIX_INVALID, ...)
+      - pattern-not: extract($ARR, EXTR_PREFIX_IF_EXISTS, ...)

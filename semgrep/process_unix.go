@@ -14,7 +14,7 @@ import (
 // semgrep-core running (burning CPU, holding the source tree open). With Setpgid the
 // group id equals the child's pid, and a single kill(-pid) takes the whole tree down.
 func configureProcessGroup(cmd *exec.Cmd) {
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.SysProcAttr = newUnixSysProcAttr()
 }
 
 // killProcessTree kills the process group started by configureProcessGroup, falling
